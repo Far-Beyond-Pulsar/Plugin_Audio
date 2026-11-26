@@ -1,0 +1,34 @@
+[package]
+name = "audio_plugin"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Audio (`pulsar.audio`): the plugin's root crate, the one place it registers everything it contributes"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+name = "audio_plugin"
+
+[features]
+# The plugin as a library of its own, loaded by the editor from plugins/editor:
+# cargo build -p <this package> --release --features dll
+dll = ["editor", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
+# The editor's registrations. A game links the root without it.
+editor = []
+
+[dependencies]
+# The plugin library's editor plugin entry point (feature `dll`).
+plugin_editor_api = { workspace = true, optional = true }
+# The plugin gate and the registrations' collection.
+pulsar_plugins = { workspace = true }
+# The plugin's crates.
+audio_component = { workspace = true }
+# The engine seams the plugin registers into.
+engine_backend = { path = "../../../crates/core/engine_backend", default-features = false, features = ["render"] }
+pulsar_world_registry = { workspace = true }
+# The icon join's types.
+helio-scene-join = { workspace = true }
+wgpu = { workspace = true }
+
+[lints]
+workspace = true

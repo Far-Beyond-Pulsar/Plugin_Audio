@@ -1,0 +1,40 @@
+# The audio plugin's rows of the SceneDB closure ledger (Pulsar-Native#1035).
+# A plugin owns the rows of what it ships (Pulsar-Native#1606); `cargo test -p
+# scene_inventory` in a Pulsar-Native checkout recomputes every fact column and
+# fails on a missing, stale or misplaced row. The columns are described in
+# Pulsar-Native's crates/core/scene_inventory/ledger.toml.
+
+# ── Exposed component classes ───────────────────────────────────
+
+[[class]]
+name = "AmbientSoundComponent"
+category = "Audio"
+world_registered = true
+own_gpu_columns = false
+owner = "audio_component::component"
+disposition = "no GPU rows: read by the pulsar.audio.update system"
+target_contract = "10-actor-plugin-and-schedule-boundaries.md"
+test = "plugins/vendor/audio/component (cargo test -p audio_component)"
+status = "unverified"
+
+[[class]]
+name = "AudioSourceComponent"
+category = "Audio"
+world_registered = true
+own_gpu_columns = false
+owner = "audio_component::component"
+disposition = "no GPU rows: read by the pulsar.audio.update system"
+target_contract = "10-actor-plugin-and-schedule-boundaries.md"
+test = "plugins/vendor/audio/component (cargo test -p audio_component)"
+status = "unverified"
+
+[[class]]
+name = "SoundEffectComponent"
+category = "Audio"
+world_registered = true
+own_gpu_columns = false
+owner = "audio_component::component"
+disposition = "no GPU rows: read by the pulsar.audio.update system"
+target_contract = "10-actor-plugin-and-schedule-boundaries.md"
+test = "plugins/vendor/audio/component component::tests (play queues a request that outlives the object)"
+status = "unverified"

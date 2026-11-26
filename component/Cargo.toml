@@ -1,0 +1,44 @@
+[package]
+name = "audio_component"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Audio (pulsar.audio): the sound source components, their script methods, the audio system and the audio service thread"
+
+# The plugin's root crate (`audio_plugin`) submits what this crate defines.
+[lib]
+name = "audio_component"
+
+[features]
+# `#[derive(SceneStore)]` checks the deriving crate's own `gpu` feature.
+default = ["gpu"]
+gpu = []
+
+[dependencies]
+engine_class_derive = { workspace = true }
+pulsar_reflection = { workspace = true }
+pulsar_scenedb = { workspace = true }
+pulsar_world_registry = { workspace = true }
+pulsar_scene_model = { workspace = true }
+# The audio thread is a service in the engine's thread registry.
+editor_task_queue = { workspace = true }
+# Sound files are read through the virtual file system (packaged games too),
+# relative to the open project.
+engine_fs = { workspace = true }
+engine_state = { workspace = true }
+profiling = { workspace = true }
+# Device output and the WAV, Ogg Vorbis, MP3 and FLAC decoders.
+rodio = { version = "0.21.1", default-features = false, features = ["playback", "wav", "vorbis", "mp3", "flac"] }
+# The editor's speaker icons: their rows and the join that places them.
+view-icons-api = { workspace = true }
+helio-scene-join = { workspace = true }
+pulsar_scenedb_derive = { workspace = true }
+bytemuck = { workspace = true, features = ["derive"] }
+wgpu = { workspace = true }
+# The engine-class derive logs through it.
+tracing = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

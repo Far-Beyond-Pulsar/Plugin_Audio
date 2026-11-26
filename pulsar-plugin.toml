@@ -1,0 +1,20 @@
+# The `pulsar.audio` plugin's descriptor. A project enables or disables it in
+# its Pulsar.toml (`[plugins]`); disabled, its components are absent (see
+# crates/core/pulsar_plugins). Its root crate carries this file
+# (`pulsar_plugins::installed!`).
+id = "pulsar.audio"
+name = "Audio"
+description = "Sound: positional sources, ambient beds and zones, and sound effects, played on their own audio thread"
+enabled_by_default = true
+provides = [
+  { id = "pulsar.audio.classes", kind = "class", members = ["AudioSourceComponent", "AmbientSoundComponent", "SoundEffectComponent"], version = 1 },
+]
+# Draws the speaker icons in the editor; without it sound still plays.
+requires = [
+  { id = "pulsar.view_icons.api", optional = true },
+]
+
+# The plugin's root crate (the package in this directory): the one place it
+# registers everything it contributes. A game links it without its `editor`
+# feature; the editor links it with.
+root = "audio_plugin"
