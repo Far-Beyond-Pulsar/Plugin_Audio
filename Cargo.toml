@@ -14,7 +14,7 @@ name = "audio_plugin"
 # cargo build -p <this package> --release --features dll
 dll = ["editor", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
 # The editor's registrations. A game links the root without it.
-editor = []
+editor = ["audio_component/editor"]
 
 [dependencies]
 # The plugin library's editor plugin entry point (feature `dll`).

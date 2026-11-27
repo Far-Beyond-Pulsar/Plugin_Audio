@@ -23,6 +23,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         .class::<AmbientSoundComponent>(ClassSpec::default())
         .class::<SoundEffectComponent>(ClassSpec::default());
 
+    // A level switch stops what the old level was playing.
+    p.add(engine_backend::scene::game_hooks::LevelEndRegistration {
+        origin: p.origin(),
+        name: "audio.level",
+        level_ended: audio_component::system::level_ended,
+    });
+
     // ── Editor icons ────────────────────────────────────────────────────────
 
     // Places each source's speaker icon at its object, in the editor only.

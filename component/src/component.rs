@@ -19,6 +19,11 @@ pub const AUDIO_SOURCE_CLASS_NAME: &str = "AudioSourceComponent";
 pub const AMBIENT_SOUND_CLASS_NAME: &str = "AmbientSoundComponent";
 pub const SOUND_EFFECT_CLASS_NAME: &str = "SoundEffectComponent";
 
+pulsar_world_registry::asset_path_type! {
+    /// A sound file, project-relative. The formats the audio thread decodes.
+    pub SoundAssetPath, empty = "No sound", extensions = ["wav", "ogg", "mp3", "flac"]
+}
+
 /// A sound at its object's position: quieter with distance and placed left or
 /// right of the view.
 #[engine_class(category = "Audio", clone, debug, serialize, deserialize)]
@@ -30,7 +35,7 @@ pub struct AudioSourceComponent {
     pub enabled: bool,
     /// The sound file (.wav, .ogg, .mp3 or .flac), project-relative.
     #[property(category = "Sound")]
-    pub sound_asset: String,
+    pub sound_asset: SoundAssetPath,
     #[property(min = 0.0, max = 4.0, step = 0.05, category = "Sound")]
     pub volume: f32,
     /// Playback speed and pitch: 2 is an octave up and half as long.
@@ -53,7 +58,7 @@ impl Default for AudioSourceComponent {
     fn default() -> Self {
         Self {
             enabled: true,
-            sound_asset: String::new(),
+            sound_asset: SoundAssetPath::default(),
             volume: 1.0,
             pitch: 1.0,
             looping: true,
@@ -75,7 +80,7 @@ pub struct AmbientSoundComponent {
     pub enabled: bool,
     /// The sound file (.wav, .ogg, .mp3 or .flac), project-relative.
     #[property(category = "Sound")]
-    pub sound_asset: String,
+    pub sound_asset: SoundAssetPath,
     #[property(min = 0.0, max = 4.0, step = 0.05, category = "Sound")]
     pub volume: f32,
     /// Start when the game starts.
@@ -96,7 +101,7 @@ impl Default for AmbientSoundComponent {
     fn default() -> Self {
         Self {
             enabled: true,
-            sound_asset: String::new(),
+            sound_asset: SoundAssetPath::default(),
             volume: 0.5,
             play_on_start: true,
             fade_in: 2.0,
@@ -115,7 +120,7 @@ pub struct SoundEffectComponent {
     pub enabled: bool,
     /// The sound file (.wav, .ogg, .mp3 or .flac), project-relative.
     #[property(category = "Sound")]
-    pub sound_asset: String,
+    pub sound_asset: SoundAssetPath,
     #[property(min = 0.0, max = 4.0, step = 0.05, category = "Sound")]
     pub volume: f32,
     #[property(min = 0.05, max = 4.0, step = 0.05, category = "Sound")]
@@ -126,7 +131,7 @@ impl Default for SoundEffectComponent {
     fn default() -> Self {
         Self {
             enabled: true,
-            sound_asset: String::new(),
+            sound_asset: SoundAssetPath::default(),
             volume: 1.0,
             pitch: 1.0,
         }
@@ -225,7 +230,7 @@ pub fn position_of(world: &World, instance: Entity) -> [f64; 3] {
 impl AudioSourceComponent {
     pub fn sound(&self, world: &World, instance: Entity) -> Sound {
         Sound {
-            asset: self.sound_asset.clone(),
+            asset: self.sound_asset.0.clone(),
             volume: self.volume,
             pitch: self.pitch,
             looping: self.looping,
@@ -242,7 +247,7 @@ impl AudioSourceComponent {
 impl AmbientSoundComponent {
     pub fn sound(&self, world: &World, instance: Entity) -> Sound {
         Sound {
-            asset: self.sound_asset.clone(),
+            asset: self.sound_asset.0.clone(),
             volume: self.volume,
             pitch: 1.0,
             looping: true,
@@ -259,7 +264,7 @@ impl AmbientSoundComponent {
 impl SoundEffectComponent {
     pub fn sound(&self, _world: &World, _instance: Entity) -> Sound {
         Sound {
-            asset: self.sound_asset.clone(),
+            asset: self.sound_asset.0.clone(),
             volume: self.volume,
             pitch: self.pitch,
             looping: false,

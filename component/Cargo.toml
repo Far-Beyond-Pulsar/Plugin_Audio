@@ -13,8 +13,12 @@ name = "audio_component"
 # `#[derive(SceneStore)]` checks the deriving crate's own `gpu` feature.
 default = ["gpu"]
 gpu = []
+# The asset pickers of this crate's path properties.
+editor = ["dep:gpui-ce", "dep:ui_common", "pulsar_reflection/prims-gpui"]
 
 [dependencies]
+gpui-ce = { workspace = true, optional = true }
+ui_common = { workspace = true, optional = true }
 engine_class_derive = { workspace = true }
 pulsar_reflection = { workspace = true }
 pulsar_scenedb = { workspace = true }

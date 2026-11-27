@@ -154,6 +154,26 @@ impl AudioSession {
     }
 }
 
+/// The game left a level for another one, with the level's objects gone: what
+/// they were playing stops (one-shots included) and what they asked for is
+/// dropped. Sounds of objects that persist (the game instance's) play on.
+pub fn level_ended(world: &mut World, scope: &mut pulsar_world_registry::SessionScope) {
+    let requests = take_requests(world);
+    for request in requests {
+        let (AudioRequest::Play { instance, .. } | AudioRequest::Stop { instance }) = &request;
+        if world.is_alive(*instance) {
+            crate::component::request(world, request);
+        }
+    }
+    let Some(session) = scope.resource_mut::<AudioSession>() else {
+        return;
+    };
+    for voice in session.voices.iter().filter(|v| !world.is_alive(v.instance)) {
+        voice.control.stop();
+    }
+    session.started.retain(|instance| world.is_alive(*instance));
+}
+
 /// The `pulsar.audio.update` system.
 pub fn update(ctx: &mut SystemContext<'_>) {
     let kind = ctx.runtime.kind();
