@@ -10,9 +10,9 @@
 name = "AmbientSoundComponent"
 category = "Audio"
 world_registered = true
-own_gpu_columns = false
+own_gpu_columns = true
 owner = "audio_component::component"
-disposition = "no GPU rows: read by the pulsar.audio.update system"
+disposition = "read by the pulsar.audio.update system; every write derives its speaker icon row (zero while disabled), which the speaker icon join draws at its object in the editor"
 target_contract = "10-actor-plugin-and-schedule-boundaries.md"
 test = "plugins/vendor/audio/component (cargo test -p audio_component)"
 status = "unverified"
@@ -21,9 +21,9 @@ status = "unverified"
 name = "AudioSourceComponent"
 category = "Audio"
 world_registered = true
-own_gpu_columns = false
+own_gpu_columns = true
 owner = "audio_component::component"
-disposition = "no GPU rows: read by the pulsar.audio.update system"
+disposition = "read by the pulsar.audio.update system; every write derives its speaker icon row (zero while disabled), which the speaker icon join draws at its object in the editor"
 target_contract = "10-actor-plugin-and-schedule-boundaries.md"
 test = "plugins/vendor/audio/component (cargo test -p audio_component)"
 status = "unverified"
@@ -32,9 +32,95 @@ status = "unverified"
 name = "SoundEffectComponent"
 category = "Audio"
 world_registered = true
-own_gpu_columns = false
+own_gpu_columns = true
 owner = "audio_component::component"
-disposition = "no GPU rows: read by the pulsar.audio.update system"
+disposition = "read by the pulsar.audio.update system; every write derives its speaker icon row (zero while disabled), which the speaker icon join draws at its object in the editor"
 target_contract = "10-actor-plugin-and-schedule-boundaries.md"
 test = "plugins/vendor/audio/component component::tests (play queues a request that outlives the object)"
+status = "unverified"
+
+# ── GPU-bearing schemas ─────────────────────────────────────────
+
+[[schema]]
+type = "AudioSourceComponent"
+path = "audio_component::component::AudioSourceComponent"
+buffers = []
+clears_on_remove = true
+releases_var_len = false
+registered = false
+writer = "none: the authored component has no column of its own; its GPU registration derives AudioSourceIconRow on every insert, write, removal and replay, and removal clears it"
+owner = "audio_component::component"
+disposition = "keep: the authored sound; its only GPU row is the derived editor icon"
+target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
+test = "none: no test mirrors a sound component"
+status = "unverified"
+
+[[schema]]
+type = "AudioSourceIconRow"
+path = "audio_component::icons::AudioSourceIconRow"
+buffers = []
+clears_on_remove = true
+releases_var_len = false
+registered = true
+writer = "AudioSourceComponent's derived GPU registration (zero while disabled)"
+owner = "audio_component::icons"
+disposition = "keep: the editor's speaker icon row, mirrored to audio_source_icon_sources and placed at its owner by the icon join. The buffer is named through the icon_source! macro, so the source scan lists none"
+target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
+test = "none: audio_component::icons tests the row's contents (a_disabled_source_has_an_inert_icon_row), not its upload"
+status = "unverified"
+
+[[schema]]
+type = "AmbientSoundComponent"
+path = "audio_component::component::AmbientSoundComponent"
+buffers = []
+clears_on_remove = true
+releases_var_len = false
+registered = false
+writer = "none: the authored component has no column of its own; its GPU registration derives AmbientSoundIconRow on every insert, write, removal and replay, and removal clears it"
+owner = "audio_component::component"
+disposition = "keep: the authored sound; its only GPU row is the derived editor icon"
+target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
+test = "none: no test mirrors a sound component"
+status = "unverified"
+
+[[schema]]
+type = "AmbientSoundIconRow"
+path = "audio_component::icons::AmbientSoundIconRow"
+buffers = []
+clears_on_remove = true
+releases_var_len = false
+registered = true
+writer = "AmbientSoundComponent's derived GPU registration (zero while disabled)"
+owner = "audio_component::icons"
+disposition = "keep: the editor's speaker icon row, mirrored to ambient_sound_icon_sources and placed at its owner by the icon join. The buffer is named through the icon_source! macro, so the source scan lists none"
+target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
+test = "none: audio_component::icons tests the row's contents (a_disabled_source_has_an_inert_icon_row), not its upload"
+status = "unverified"
+
+[[schema]]
+type = "SoundEffectComponent"
+path = "audio_component::component::SoundEffectComponent"
+buffers = []
+clears_on_remove = true
+releases_var_len = false
+registered = false
+writer = "none: the authored component has no column of its own; its GPU registration derives SoundEffectIconRow on every insert, write, removal and replay, and removal clears it"
+owner = "audio_component::component"
+disposition = "keep: the authored sound; its only GPU row is the derived editor icon"
+target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
+test = "none: no test mirrors a sound component"
+status = "unverified"
+
+[[schema]]
+type = "SoundEffectIconRow"
+path = "audio_component::icons::SoundEffectIconRow"
+buffers = []
+clears_on_remove = true
+releases_var_len = false
+registered = true
+writer = "SoundEffectComponent's derived GPU registration (zero while disabled)"
+owner = "audio_component::icons"
+disposition = "keep: the editor's speaker icon row, mirrored to sound_effect_icon_sources and placed at its owner by the icon join. The buffer is named through the icon_source! macro, so the source scan lists none"
+target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
+test = "none: audio_component::icons tests the row's contents (a_disabled_source_has_an_inert_icon_row), not its upload"
 status = "unverified"
