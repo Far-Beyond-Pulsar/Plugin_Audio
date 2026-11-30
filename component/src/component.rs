@@ -14,6 +14,8 @@ use engine_class_derive::{engine_class, world_component};
 use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Entity, World};
 
+use crate::settings::Bus;
+
 /// The class names scripts and level files use.
 pub const AUDIO_SOURCE_CLASS_NAME: &str = "AudioSourceComponent";
 pub const AMBIENT_SOUND_CLASS_NAME: &str = "AmbientSoundComponent";
@@ -165,6 +167,8 @@ pub struct Sound {
     pub looping: bool,
     pub fade_in: f32,
     pub place: Place,
+    /// Which of the project's volumes it plays at.
+    pub bus: Bus,
 }
 
 /// Where a sound is.
@@ -230,6 +234,7 @@ pub fn position_of(world: &World, instance: Entity) -> [f64; 3] {
 impl AudioSourceComponent {
     pub fn sound(&self, world: &World, instance: Entity) -> Sound {
         Sound {
+            bus: Bus::Source,
             asset: self.sound_asset.0.clone(),
             volume: self.volume,
             pitch: self.pitch,
@@ -247,6 +252,7 @@ impl AudioSourceComponent {
 impl AmbientSoundComponent {
     pub fn sound(&self, world: &World, instance: Entity) -> Sound {
         Sound {
+            bus: Bus::Ambient,
             asset: self.sound_asset.0.clone(),
             volume: self.volume,
             pitch: 1.0,
@@ -264,6 +270,7 @@ impl AmbientSoundComponent {
 impl SoundEffectComponent {
     pub fn sound(&self, _world: &World, _instance: Entity) -> Sound {
         Sound {
+            bus: Bus::Effect,
             asset: self.sound_asset.0.clone(),
             volume: self.volume,
             pitch: self.pitch,

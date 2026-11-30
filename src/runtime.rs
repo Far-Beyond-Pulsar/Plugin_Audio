@@ -30,6 +30,15 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         level_ended: audio_component::system::level_ended,
     });
 
+    // ── Settings ────────────────────────────────────────────────────────────
+
+    // The project's `audio` settings (volumes, falloff, limits).
+    p.add(pulsar_settings::project::ProjectSettingsRegistration {
+        origin: p.origin(),
+        name: "audio.mix",
+        register: audio_component::settings::register,
+    });
+
     // ── Editor icons ────────────────────────────────────────────────────────
 
     // Places each source's speaker icon at its object, in the editor only.

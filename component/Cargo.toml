@@ -26,6 +26,8 @@ pulsar_world_registry = { workspace = true }
 pulsar_scene_model = { workspace = true }
 # The audio thread is a service in the engine's thread registry.
 editor_task_queue = { workspace = true }
+# The `project.audio` settings.
+pulsar_settings = { workspace = true }
 # Sound files are read through the virtual file system (packaged games too),
 # relative to the open project.
 engine_fs = { workspace = true }

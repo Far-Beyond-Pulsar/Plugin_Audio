@@ -12,15 +12,14 @@ use std::sync::Arc;
 
 use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Component, Entity, World};
+use pulsar_settings::project::Watch;
 use pulsar_world_registry::{SessionKind, SystemContext, ViewPose};
 
 use crate::component::*;
 use crate::engine::{AudioEngine, PlayCommand};
+use crate::settings::AudioConfig;
 use crate::spatial::{StereoGain, positional_gain, zone_level};
 use crate::voice::VoiceControl;
-
-/// Most voices playing at once; past it the quietest one-shot gives way.
-pub const MAX_VOICES: usize = 64;
 
 struct Playing {
     instance: Entity,
@@ -31,6 +30,9 @@ struct Playing {
 /// One session's audio.
 struct AudioSession {
     engine: AudioEngine,
+    /// The project's mix, re-read when `settings` reports a change.
+    config: AudioConfig,
+    settings: Watch,
     voices: Vec<Playing>,
     /// Sources whose play-on-start has been taken.
     started: HashSet<Entity>,
@@ -42,15 +44,23 @@ struct Source {
     play_on_start: bool,
 }
 
-/// What `sound` is heard as from `listener`.
-fn gain(listener: Option<&ViewPose>, sound: &Sound) -> StereoGain {
+/// What `sound` is heard as from `listener`, mixed as `config` says.
+fn gain(config: &AudioConfig, listener: Option<&ViewPose>, sound: &Sound) -> StereoGain {
+    let volume = sound.volume * config.volume(sound.bus);
     match sound.place {
-        Place::Screen => StereoGain::centred(sound.volume),
+        Place::Screen => StereoGain::centred(volume),
         Place::Point {
             position,
             min_distance,
             max_distance,
-        } => positional_gain(listener, position, sound.volume, min_distance, max_distance),
+        } => positional_gain(
+            listener,
+            position,
+            volume,
+            min_distance,
+            max_distance,
+            config,
+        ),
         Place::Zone {
             position,
             radius,
@@ -62,7 +72,7 @@ fn gain(listener: Option<&ViewPose>, sound: &Sound) -> StereoGain {
                     .sum::<f32>()
                     .sqrt()
             });
-            StereoGain::centred(sound.volume * zone_level(distance, radius, fade))
+            StereoGain::centred(volume * zone_level(distance, radius, fade))
         }
     }
 }
@@ -107,13 +117,18 @@ impl AudioSession {
     fn new(kind: SessionKind) -> Self {
         Self {
             engine: AudioEngine::start(kind != SessionKind::Headless),
+            config: AudioConfig::default(),
+            settings: Watch::new(
+                engine_state::settings::global_config(),
+                crate::settings::OWNER,
+            ),
             voices: Vec::new(),
             started: HashSet::new(),
         }
     }
 
     fn start(&mut self, instance: Entity, sound: Sound, listener: Option<&ViewPose>) {
-        if self.voices.len() >= MAX_VOICES {
+        if self.voices.len() >= self.config.max_voices {
             let quietest = self
                 .voices
                 .iter()
@@ -132,7 +147,7 @@ impl AudioSession {
                 None => return,
             }
         }
-        let control = VoiceControl::new(gain(listener, &sound));
+        let control = VoiceControl::new(gain(&self.config, listener, &sound));
         self.engine.play(PlayCommand {
             asset: sound.asset.clone(),
             control: Arc::clone(&control),
@@ -145,6 +160,14 @@ impl AudioSession {
             control,
             sound,
         });
+    }
+
+    /// Take the project's settings when they changed.
+    fn apply_settings(&mut self, config: &engine_state::settings::ConfigManager) {
+        if self.settings.take() {
+            self.config = AudioConfig::from_config(config);
+            self.engine.set_clip_budget(self.config.clip_cache_bytes);
+        }
     }
 
     fn stop(&mut self, instance: Entity) {
@@ -168,7 +191,11 @@ pub fn level_ended(world: &mut World, scope: &mut pulsar_world_registry::Session
     let Some(session) = scope.resource_mut::<AudioSession>() else {
         return;
     };
-    for voice in session.voices.iter().filter(|v| !world.is_alive(v.instance)) {
+    for voice in session
+        .voices
+        .iter()
+        .filter(|v| !world.is_alive(v.instance))
+    {
         voice.control.stop();
     }
     session.started.retain(|instance| world.is_alive(*instance));
@@ -190,6 +217,7 @@ pub fn update(ctx: &mut SystemContext<'_>) {
     let listener = scope.resource::<ViewPose>().copied();
     let listener = listener.as_ref();
     let session = scope.get_or_insert_with(|| AudioSession::new(kind));
+    session.apply_settings(engine_state::settings::global_config());
     session.engine.tick();
 
     // Sources that start with the game.
@@ -225,7 +253,9 @@ pub fn update(ctx: &mut SystemContext<'_>) {
             None if voice.sound.looping => voice.control.stop(),
             None => {}
         }
-        voice.control.set_gain(gain(listener, &voice.sound));
+        voice
+            .control
+            .set_gain(gain(&session.config, listener, &voice.sound));
     }
     session.voices.retain(|v| !v.control.is_finished());
 }

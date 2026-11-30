@@ -23,6 +23,8 @@ plugin_editor_api = { workspace = true, optional = true }
 pulsar_plugins = { workspace = true }
 # The plugin's crates.
 audio_component = { workspace = true }
+# The `project.audio` settings' registration.
+pulsar_settings = { workspace = true }
 # The engine seams the plugin registers into.
 engine_backend = { path = "../../../crates/core/engine_backend", default-features = false, features = ["render"] }
 pulsar_world_registry = { workspace = true }

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -33,10 +33,6 @@ enum Command {
     Shutdown,
 }
 
-/// Decoded sounds kept for reuse, up to this many bytes; sounds no voice
-/// plays are dropped first.
-const CLIP_BUDGET: usize = 256 * 1024 * 1024;
-
 /// How long the game may go without a tick before every voice is held: a
 /// paused or stalled game must not keep playing.
 const HOLD_AFTER: Duration = Duration::from_millis(500);
@@ -47,6 +43,8 @@ struct Shared {
     held: Arc<AtomicBool>,
     /// Milliseconds since the engine started at the game's last tick.
     last_tick: AtomicU64,
+    /// Decoded sounds are kept up to this many bytes (`set_clip_budget`).
+    clip_budget: AtomicUsize,
 }
 
 /// A handle to the audio thread. Dropping it stops every sound and joins.
@@ -63,6 +61,10 @@ impl AudioEngine {
     pub fn start(audible: bool) -> Self {
         let (commands, inbox) = channel();
         let shared = Arc::new(Shared::default());
+        shared.clip_budget.store(
+            crate::settings::AudioConfig::default().clip_cache_bytes,
+            Ordering::Relaxed,
+        );
         let worker = Arc::clone(&shared);
         let started = Instant::now();
         let thread = editor_task_queue::spawn_service(
@@ -86,6 +88,12 @@ impl AudioEngine {
         if self.thread.is_none() || self.commands.send(Command::Play(command)).is_err() {
             control.finish();
         }
+    }
+
+    /// Keep decoded sounds up to `bytes`; sounds no voice plays are dropped
+    /// first.
+    pub fn set_clip_budget(&self, bytes: usize) {
+        self.shared.clip_budget.store(bytes, Ordering::Relaxed);
     }
 
     /// The game ticked: voices keep playing.
@@ -167,7 +175,7 @@ fn audio_thread(
                     }
                     _ => play.control.finish(),
                 }
-                trim(&mut clips);
+                trim(&mut clips, shared.clip_budget.load(Ordering::Relaxed));
             }
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
@@ -178,14 +186,14 @@ fn audio_thread(
     }
 }
 
-/// Drop decoded sounds nothing is playing while the cache is over budget.
-fn trim(clips: &mut HashMap<String, Option<Arc<Clip>>>) {
+/// Drop decoded sounds nothing is playing while the cache is over `budget`.
+fn trim(clips: &mut HashMap<String, Option<Arc<Clip>>>, budget: usize) {
     let mut held: usize = clips.values().flatten().map(|clip| clip.bytes()).sum();
-    if held <= CLIP_BUDGET {
+    if held <= budget {
         return;
     }
     clips.retain(|_, clip| match clip {
-        Some(clip) if held > CLIP_BUDGET && Arc::strong_count(clip) == 1 => {
+        Some(clip) if held > budget && Arc::strong_count(clip) == 1 => {
             held -= clip.bytes();
             false
         }
@@ -237,4 +245,29 @@ pub fn decode(bytes: Vec<u8>) -> Result<Clip, String> {
         channels,
         sample_rate,
     })
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn the_cache_drops_idle_sounds_over_its_budget_and_keeps_playing_ones() {
+        let clip = || {
+            Some(Arc::new(Clip {
+                samples: vec![0.0; 1000],
+                channels: 1,
+                sample_rate: 48_000,
+            }))
+        };
+        let playing = clip();
+        let mut clips = HashMap::from([
+            ("idle".to_owned(), clip()),
+            ("playing".to_owned(), playing.clone()),
+        ]);
+        trim(&mut clips, usize::MAX);
+        assert_eq!(clips.len(), 2);
+        trim(&mut clips, 0);
+        assert_eq!(clips.keys().collect::<Vec<_>>(), ["playing"]);
+    }
 }

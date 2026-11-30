@@ -5,6 +5,7 @@
 //! - The system ([`system`]): once a tick, what to start and how loud each
 //!   voice is from the view.
 //! - The audio thread ([`engine`]): the output device, loading and decoding.
+//! - The project's audio settings ([`settings`]).
 //! - The editor's speaker icons ([`icons`]), one image per kind of source.
 //! - The mixer's voice ([`voice`]) and the hearing model ([`spatial`]).
 //!
@@ -14,6 +15,7 @@
 pub mod component;
 pub mod engine;
 pub mod icons;
+pub mod settings;
 pub mod spatial;
 pub mod system;
 pub mod voice;
