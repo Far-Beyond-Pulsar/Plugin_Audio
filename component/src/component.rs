@@ -195,8 +195,12 @@ pub enum Place {
 #[derive(Default)]
 pub struct AudioRequests(pub Vec<AudioRequest>);
 
-/// Queue `request` for the audio system.
+/// Queue `request` for the audio system. A build without playback has none:
+/// nothing would ever take the request.
 pub fn request(world: &mut World, request: AudioRequest) {
+    if cfg!(not(feature = "playback")) {
+        return;
+    }
     let queue = world.query::<&AudioRequests>().next().map(|(e, _)| e);
     let queue = queue.unwrap_or_else(|| {
         let entity = world.spawn();
