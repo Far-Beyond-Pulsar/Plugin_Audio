@@ -10,11 +10,28 @@ description = "Audio (pulsar.audio): the sound source components, their script m
 name = "audio_component"
 
 [features]
-# `#[derive(SceneStore)]` checks the deriving crate's own `gpu` feature.
-default = ["gpu"]
-gpu = []
+default = ["gpu", "playback"]
+# Playing sounds: the audio thread, its device and the decoders. A dedicated
+# server has no ears and builds without it: what asks for a sound asks nobody.
+playback = [
+    "dep:audio_mixer",
+    "dep:cpal",
+    "dep:editor_task_queue",
+    "dep:profiling",
+    "dep:pulsar_component_lifecycle",
+]
+# The rendering half: the rows, the passes and their settings. A dedicated
+# server builds the components without it.
+gpu = [
+    "dep:helio-scene-join",
+    "dep:view-icons-api",
+    "dep:bytemuck",
+    "dep:wgpu",
+    "pulsar_scenedb/gpu",
+    "pulsar_scene_model/gpu",
+]
 # The asset pickers of this crate's path properties.
-editor = ["dep:gpui-ce", "dep:ui_common", "pulsar_reflection/prims-gpui"]
+editor = ["gpu", "playback", "dep:gpui-ce", "dep:ui_common", "pulsar_reflection/prims-gpui"]
 
 [dependencies]
 gpui-ce = { workspace = true, optional = true }
@@ -24,30 +41,30 @@ pulsar_reflection = { workspace = true }
 pulsar_scenedb = { workspace = true }
 pulsar_world_registry = { workspace = true }
 # The classes' begin, change and end.
-pulsar_component_lifecycle = { workspace = true }
+pulsar_component_lifecycle = { workspace = true, optional = true }
 pulsar_scene_model = { workspace = true }
 # The audio threads are services in the engine's thread registry.
-editor_task_queue = { workspace = true }
+editor_task_queue = { workspace = true, optional = true }
 # The `project.audio` settings.
 pulsar_settings = { workspace = true }
 # Sound files are read through the virtual file system (packaged games too),
 # relative to the open project.
 engine_fs = { workspace = true }
 engine_state = { workspace = true }
-profiling = { workspace = true }
+profiling = { workspace = true, optional = true }
 # The `audio::` functions of scripts and Blueprints.
 pulsar_script_vm = { workspace = true }
 glam = { workspace = true }
 # Playback: decoding, streaming and mixing.
-audio_mixer = { workspace = true }
+audio_mixer = { workspace = true, optional = true }
 # The output device.
-cpal = "0.16"
+cpal = { version = "0.16", optional = true }
 # The editor's speaker icons: their rows and the join that places them.
-view-icons-api = { workspace = true }
-helio-scene-join = { workspace = true }
+view-icons-api = { workspace = true, optional = true }
+helio-scene-join = { workspace = true, optional = true }
 pulsar_scenedb_derive = { workspace = true }
-bytemuck = { workspace = true, features = ["derive"] }
-wgpu = { workspace = true }
+bytemuck = { workspace = true, features = ["derive"], optional = true }
+wgpu = { workspace = true, optional = true }
 # The engine-class derive logs through it.
 tracing = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -56,6 +73,10 @@ serde_json = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[[example]]
+name = "play"
+required-features = ["playback"]
 
 [lints]
 workspace = true

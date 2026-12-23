@@ -10,11 +10,21 @@ crate-type = ["cdylib", "rlib"]
 name = "audio_plugin"
 
 [features]
+default = ["gpu", "playback"]
+playback = ["audio_component/playback"]
+# What draws the plugin's components. A dedicated server builds the plugin
+# without it: the components are there, with nothing to show them.
+gpu = [
+    "dep:helio-scene-join",
+    "dep:wgpu",
+    "audio_component/gpu",
+    "engine_backend/render",
+]
 # The plugin as a library of its own, loaded by the editor from plugins/editor:
 # cargo build -p <this package> --release --features dll
 dll = ["editor", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
 # The editor's registrations. A game links the root without it.
-editor = ["audio_component/editor", "dep:audio_editor", "dep:plugin_manager"]
+editor = ["gpu", "playback", "audio_component/editor", "dep:audio_editor", "dep:plugin_manager"]
 
 [dependencies]
 # The plugin library's editor plugin entry point (feature `dll`).
@@ -22,19 +32,19 @@ plugin_editor_api = { workspace = true, optional = true }
 # The plugin gate and the registrations' collection.
 pulsar_plugins = { workspace = true }
 # The plugin's crates.
-audio_component = { workspace = true }
+audio_component = { path = "component", default-features = false }
 # The editor's sound tab.
 audio_editor = { workspace = true, optional = true }
 plugin_manager = { workspace = true, optional = true }
 # The `project.audio` settings' registration.
 pulsar_settings = { workspace = true }
 # The engine seams the plugin registers into.
-engine_backend = { path = "../../../crates/core/engine_backend", default-features = false, features = ["render"] }
+engine_backend = { path = "../../../crates/core/engine_backend", default-features = false }
 pulsar_world_registry = { workspace = true }
 pulsar_component_lifecycle = { workspace = true }
 # The icon join's types.
-helio-scene-join = { workspace = true }
-wgpu = { workspace = true }
+helio-scene-join = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
 engine_fs = { workspace = true }
@@ -42,6 +52,11 @@ pulsar_events = { workspace = true }
 pulsar_scene_model = { workspace = true }
 pulsar_scenedb = { workspace = true }
 tempfile = { workspace = true }
+
+# It listens to what plays.
+[[test]]
+name = "session"
+required-features = ["playback"]
 
 [lints]
 workspace = true

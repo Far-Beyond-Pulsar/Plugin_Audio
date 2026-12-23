@@ -34,6 +34,8 @@ An input a Blueprint leaves empty is 0, so the play nodes take only what means s
   registered service. WAV, Ogg Vorbis, MP3 and FLAC, read through `virtual_fs`, so a packaged game streams from its pak.
 - **The device**: when it fails, is unplugged, or the system's default changes, the sounds move to the new one. While
   there is none they go on in silence. A headless session opens no device.
+- **A dedicated server** builds without the feature `playback`: the components and the `audio::` nodes are there, and
+  what asks for a sound asks nobody.
 - **Pause**: sounds are held as the game is paused, and half a second after its ticks stop for another reason.
 - **`editor/` (`audio_editor`, feature `editor`)**: the tab a sound file opens in: its wave, play, seek, loop, volume.
 

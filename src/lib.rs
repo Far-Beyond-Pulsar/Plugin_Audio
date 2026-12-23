@@ -4,6 +4,8 @@
 pulsar_plugins::installed!("pulsar-plugin.toml", build);
 
 pub use audio_component;
+#[cfg(feature = "gpu")]
+mod rendering;
 mod runtime;
 
 /// Everything the plugin registers.

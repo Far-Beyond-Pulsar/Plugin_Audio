@@ -15,11 +15,15 @@
 //! (`audio_plugin`) submits the classes, the functions and the system.
 
 pub mod component;
+#[cfg(feature = "playback")]
 pub mod engine;
+#[cfg(feature = "gpu")]
 pub mod icons;
 pub mod natives;
 pub mod settings;
+#[cfg(feature = "playback")]
 pub mod spatial;
+#[cfg(feature = "playback")]
 pub mod system;
 
 pub use component::*;

@@ -1,52 +1,60 @@
 //! What the audio plugin registers for a game (and the editor).
 
-use audio_component::icons;
 use audio_component::{AmbientSoundComponent, AudioSourceComponent, SoundEffectComponent};
-use engine_backend::scene::{
-    ClassSpec, ComponentsBuilder, ObjectJoinContext, ObjectJoinRegistration,
-};
-use engine_backend::subsystems::render::helio_renderer::{
-    ViewIconImageRegistration, ViewIconRegistration,
-};
-use pulsar_component_lifecycle::{ActorTable, WorldActor};
-use pulsar_world_registry::{System, systems::COMPONENTS};
+use engine_backend::scene::{ClassSpec, ComponentsBuilder};
+use pulsar_component_lifecycle::ActorTable;
+use pulsar_world_registry::System;
+#[cfg(feature = "playback")]
+use pulsar_world_registry::systems::COMPONENTS;
 
 /// Starts and mixes sounds, once a tick, after the component lifecycles.
-const UPDATE: System =
-    System::new("pulsar.audio.update", audio_component::system::update).after(&[COMPONENTS]);
+#[cfg(feature = "playback")]
+const SYSTEMS: &[System] =
+    &[System::new("pulsar.audio.update", audio_component::system::update).after(&[COMPONENTS])];
+/// A dedicated server plays nothing.
+#[cfg(not(feature = "playback"))]
+const SYSTEMS: &[System] = &[];
 
 /// What a sound component's class does as an instance begins, changes and
 /// ends. What plays is followed by the system, so an instance has no tick.
-fn lifecycle<T: WorldActor>() -> ActorTable {
-    ActorTable {
+#[cfg(feature = "playback")]
+fn lifecycle<T: pulsar_component_lifecycle::WorldActor>() -> Option<ActorTable> {
+    Some(ActorTable {
         tick: None,
         ..ActorTable::of_world::<T>()
-    }
+    })
+}
+/// With nothing to play, nothing follows them.
+#[cfg(not(feature = "playback"))]
+fn lifecycle<T>() -> Option<ActorTable> {
+    None
 }
 
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.components()
         .class::<AudioSourceComponent>(ClassSpec {
-            systems: &[UPDATE],
-            actor: Some(lifecycle::<AudioSourceComponent>()),
+            systems: SYSTEMS,
+            actor: lifecycle::<AudioSourceComponent>(),
             ..ClassSpec::default()
         })
         .class::<AmbientSoundComponent>(ClassSpec {
-            actor: Some(lifecycle::<AmbientSoundComponent>()),
+            actor: lifecycle::<AmbientSoundComponent>(),
             ..ClassSpec::default()
         })
         .class::<SoundEffectComponent>(ClassSpec {
-            actor: Some(lifecycle::<SoundEffectComponent>()),
+            actor: lifecycle::<SoundEffectComponent>(),
             ..ClassSpec::default()
         });
 
     // A level switch stops what the old level was playing.
+    #[cfg(feature = "playback")]
     p.add(engine_backend::scene::game_hooks::LevelEndRegistration {
         origin: p.origin(),
         name: "audio.level",
         level_ended: audio_component::system::level_ended,
     });
     // A paused game is silent at once.
+    #[cfg(feature = "playback")]
     p.add(engine_backend::scene::game_hooks::PauseRegistration {
         origin: p.origin(),
         name: "audio.pause",
@@ -79,47 +87,8 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         create: || std::sync::Arc::new(audio_editor::SoundProvider),
     });
 
-    // ── Editor icons ────────────────────────────────────────────────────────
-
-    // Places each source's speaker icon at its object, in the editor only.
-    p.add(ObjectJoinRegistration {
-        origin: p.origin(),
-        name: "audio.icons",
-        order: 200,
-        owner_bounds: None,
-        register_columns: icons::register_columns,
-        derivation: icon_join,
-    });
-    // One image per kind of source, drawn by the viewport icon plugin.
-    for icon in icons::SPEAKER_ICONS {
-        p.add(ViewIconImageRegistration {
-            origin: p.origin(),
-            name: icon.name,
-            rows: icon.rows,
-            png: icon.png,
-        });
-    }
-    // Clicking a sound object picks its icon.
-    p.add(ViewIconRegistration {
-        origin: p.origin(),
-        name: "audio.picking",
-        icon: icons::picking_icon,
-    });
-}
-
-fn icon_join(
-    device: &wgpu::Device,
-    context: &ObjectJoinContext,
-) -> Box<dyn helio_scene_join::SceneDerivation> {
-    let keys = helio_scene_join::RowJoinKeys {
-        owners: context.owners,
-        generations: context.generations,
-        hidden: context.hidden,
-        transforms: context.transforms,
-        owner_bounds: engine_backend::scene::helio_bridge::NO_OWNER_BOUNDS,
-        directional_light: None,
-    };
-    icons::icon_join(device, keys, context.editor)
+    #[cfg(feature = "gpu")]
+    crate::rendering::build(p);
 }
 
 #[cfg(test)]

@@ -245,7 +245,12 @@ fn requests_entity(world: &World) -> Option<Entity> {
     world.query::<&AudioRequests>().next().map(|(e, _)| e)
 }
 
+/// Change the queue. A build without playback has none: nothing would ever
+/// take what is asked for.
 fn with_requests<R>(world: &mut World, change: impl FnOnce(&mut AudioRequests) -> R) -> Option<R> {
+    if cfg!(not(feature = "playback")) {
+        return None;
+    }
     let entity = requests_entity(world).unwrap_or_else(|| {
         let entity = world.spawn();
         world.insert(entity, AudioRequests::default());
@@ -290,6 +295,7 @@ pub fn request(world: &mut World, request: AudioRequest) {
 }
 
 /// Play `sound` for a script: the handle it can be changed by until it ends.
+/// 0, which names no sound, in a build without playback.
 pub fn play(world: &mut World, sound: Sound) -> i64 {
     with_requests(world, |requests| {
         requests.last_handle += 1;
@@ -324,6 +330,7 @@ pub fn take_requests(world: &mut World) -> Vec<AudioRequest> {
 }
 
 /// The sounds of `handles` have ended.
+#[cfg(feature = "playback")]
 pub(crate) fn ended(world: &mut World, handles: &[i64]) {
     if !handles.is_empty() {
         with_requests(world, |requests| {
