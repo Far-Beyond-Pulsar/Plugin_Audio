@@ -10,7 +10,7 @@ use glam::Vec3;
 use pulsar_script_vm::{Host, NativeBuilder, NativeFn, Obj, ScriptError};
 
 use crate::component::{self, AudioRequest, AudioSourceComponent, Place, Player, Sound};
-use crate::settings::Bus;
+use crate::mixer::{EFFECTS, INTERFACE};
 
 /// What the plugin's root registers.
 pub fn all() -> Vec<NativeFn> {
@@ -20,7 +20,13 @@ pub fn all() -> Vec<NativeFn> {
         stop_sound(),
         set_sound_volume(),
         set_sound_pitch(),
+        set_sound_bus(),
         is_sound_playing(),
+        set_bus_volume(),
+        bus_volume(),
+        start_mix(),
+        stop_mix(),
+        is_mix_on(),
     ]
 }
 
@@ -29,6 +35,11 @@ fn node(name: &str, title: &str, doc: &str) -> NativeBuilder {
         .doc(doc)
         .attr("category", "Audio")
         .attr("display_name", title)
+}
+
+/// How [`component::Wanted`] knows a bus or a mix.
+fn key(name: &str) -> String {
+    name.trim().to_lowercase()
 }
 
 /// Queue `request` for the audio system.
@@ -42,7 +53,7 @@ fn play(
     host: &mut Host,
     asset: String,
     looping: bool,
-    bus: Bus,
+    bus: &str,
     place: Place,
 ) -> Result<i64, ScriptError> {
     if asset.trim().is_empty() {
@@ -57,7 +68,7 @@ fn play(
         looping,
         fade_in: 0.0,
         place,
-        bus,
+        bus: bus.to_owned(),
     };
     Ok(component::play(host.world_mut()?, sound))
 }
@@ -74,7 +85,7 @@ fn play_sound() -> NativeFn {
     .attr("pin_type.sound", "SoundAssetPath")
     .params(["sound", "looping"])
     .build(|host: &mut Host, sound: String, looping: bool| {
-        play(host, sound, looping, Bus::Effect, Place::Screen)
+        play(host, sound, looping, INTERFACE, Place::Screen)
     })
 }
 
@@ -101,7 +112,7 @@ fn play_sound_at() -> NativeFn {
                 min_distance: usual.min_distance.min(radius),
                 max_distance: radius,
             };
-            play(host, sound, looping, Bus::Source, place)
+            play(host, sound, looping, EFFECTS, place)
         },
     )
 }
@@ -144,6 +155,105 @@ fn set_sound_pitch() -> NativeFn {
     .build(|host: &mut Host, handle: i64, pitch: f64| {
         let pitch = pitch as f32;
         ask(host, AudioRequest::SetPitch { handle, pitch })
+    })
+}
+
+fn set_sound_bus() -> NativeFn {
+    node(
+        "audio::set_sound_bus",
+        "Set Sound Bus",
+        "The bus of the project's mixer a playing sound goes through, by the sound's handle.",
+    )
+    .attr("pin_type.bus", "BusName")
+    .params(["handle", "bus"])
+    .build(|host: &mut Host, handle: i64, bus: String| {
+        ask(host, AudioRequest::SetBus { handle, bus })
+    })
+}
+
+fn set_bus_volume() -> NativeFn {
+    node(
+        "audio::set_bus_volume",
+        "Set Bus Volume",
+        "How loud a bus of the project's mixer is, on top of its fader: 1 leaves it as it was \
+         made, 0 is silent. For the volume settings of a player. It holds until the game ends.",
+    )
+    .attr("pin_type.bus", "BusName")
+    .params(["bus", "volume"])
+    .build(|host: &mut Host, bus: String, volume: f64| {
+        let volume = if volume.is_finite() {
+            volume.max(0.0) as f32
+        } else {
+            1.0
+        };
+        component::want(host.world_mut()?, |wanted| {
+            wanted.volumes.insert(key(&bus), volume);
+        });
+        Ok::<_, ScriptError>(())
+    })
+}
+
+fn bus_volume() -> NativeFn {
+    node(
+        "audio::bus_volume",
+        "Bus Volume",
+        "The volume Set Bus Volume gave a bus, or 1.",
+    )
+    .attr("pin_type.bus", "BusName")
+    .params(["bus"])
+    .side_effect_free()
+    .build(|host: &mut Host, bus: String| {
+        let wanted = component::wanted(host.world());
+        wanted
+            .and_then(|wanted| wanted.volumes.get(&key(&bus)))
+            .map_or(1.0, |volume| f64::from(*volume))
+    })
+}
+
+fn start_mix() -> NativeFn {
+    node(
+        "audio::start_mix",
+        "Start Mix",
+        "Fade in a saved mix of the project's mixer, such as the one of a pause menu. Mixes \
+         that are on together add up. It is on until Stop Mix, or the end of the level.",
+    )
+    .attr("pin_type.mix", "MixName")
+    .params(["mix"])
+    .build(|host: &mut Host, mix: String| {
+        component::want(host.world_mut()?, |wanted| {
+            wanted.mixes.insert(key(&mix));
+        });
+        Ok::<_, ScriptError>(())
+    })
+}
+
+fn stop_mix() -> NativeFn {
+    node(
+        "audio::stop_mix",
+        "Stop Mix",
+        "Fade out a saved mix that Start Mix switched on.",
+    )
+    .attr("pin_type.mix", "MixName")
+    .params(["mix"])
+    .build(|host: &mut Host, mix: String| {
+        component::want(host.world_mut()?, |wanted| {
+            wanted.mixes.remove(&key(&mix));
+        });
+        Ok::<_, ScriptError>(())
+    })
+}
+
+fn is_mix_on() -> NativeFn {
+    node(
+        "audio::is_mix_on",
+        "Is Mix On",
+        "Whether a saved mix is switched on.",
+    )
+    .attr("pin_type.mix", "MixName")
+    .params(["mix"])
+    .side_effect_free()
+    .build(|host: &mut Host, mix: String| {
+        component::wanted(host.world()).is_some_and(|wanted| wanted.mixes.contains(&key(&mix)))
     })
 }
 

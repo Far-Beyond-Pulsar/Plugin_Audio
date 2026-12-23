@@ -69,6 +69,8 @@ wgpu = { workspace = true, optional = true }
 tracing = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+# The volumes projects saved before mixers were files.
+toml = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

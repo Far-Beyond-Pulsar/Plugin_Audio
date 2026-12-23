@@ -21,8 +21,10 @@ use pulsar_world_registry::{SessionKind, SessionScope, SystemContext, ViewPose};
 
 use crate::component::*;
 use crate::engine::{AudioEngine, Listening, PlayCommand};
+use crate::live::{self, LiveSession, PlayingSound, Snapshot};
+use crate::mixing::Mixing;
 use crate::settings::AudioConfig;
-use crate::spatial::{positional_gain, zone_level};
+use crate::spatial::{distance, positional_gain, zone_level};
 
 struct Playing {
     player: Player,
@@ -36,6 +38,8 @@ struct AudioSession {
     /// The project's mix, re-read when `settings` reports a change.
     config: AudioConfig,
     settings: Watch,
+    mixing: Mixing,
+    live: Arc<LiveSession>,
     playing: Vec<Playing>,
     /// Sources whose play-on-start has been taken.
     started: HashSet<Entity>,
@@ -45,9 +49,9 @@ struct AudioSession {
     ended: Vec<Entity>,
 }
 
-/// What `sound` is heard as from `listener`, mixed as `config` says.
+/// What `sound` is heard as from `listener`, before its bus.
 fn gain(config: &AudioConfig, listener: Option<&ViewPose>, sound: &Sound) -> StereoGain {
-    let volume = sound.volume * config.volume(sound.bus);
+    let volume = sound.volume;
     match sound.place {
         Place::Screen => StereoGain::centred(volume),
         Place::Point {
@@ -67,12 +71,7 @@ fn gain(config: &AudioConfig, listener: Option<&ViewPose>, sound: &Sound) -> Ste
             radius,
             fade,
         } => {
-            let distance = listener.map_or(0.0, |l| {
-                (0..3)
-                    .map(|i| ((position[i] - l.position[i]) as f32).powi(2))
-                    .sum::<f32>()
-                    .sqrt()
-            });
+            let distance = listener.map_or(0.0, |l| distance(l, position));
             StereoGain::centred(volume * zone_level(distance, radius, fade))
         }
     }
@@ -97,8 +96,11 @@ fn source(world: &World, instance: Entity) -> Option<(Sound, bool)> {
 
 impl AudioSession {
     fn new(listening: Listening) -> Self {
+        let engine = AudioEngine::start(listening);
         Self {
-            engine: AudioEngine::start(listening),
+            live: LiveSession::new(engine.mixer().clone()),
+            engine,
+            mixing: Mixing::new(),
             config: AudioConfig::default(),
             settings: Watch::new(
                 engine_state::settings::global_config(),
@@ -126,6 +128,9 @@ impl AudioSession {
         listener: Option<&ViewPose>,
     ) {
         self.apply_settings(engine_state::settings::global_config());
+        if let Some(wanted) = take_wanted(world) {
+            self.mixing.want(wanted);
+        }
         self.engine.tick();
         self.take_ended();
         self.take_changed(world, listener);
@@ -134,6 +139,49 @@ impl AudioSession {
         }
         let ended = self.follow(world, listener);
         crate::component::ended(world, &ended);
+        if self.live.is_watched() {
+            self.live.tell(self.snapshot(world, listener));
+        }
+    }
+
+    /// What plays, for whoever watches.
+    fn snapshot(&self, world: &World, listener: Option<&ViewPose>) -> Snapshot {
+        let mixing = &self.mixing;
+        let sounds = self.playing.iter().map(|playing| {
+            let (sound, control) = (&playing.sound, &playing.control);
+            let seen = live::Seen {
+                sound,
+                gain: control.gain().peak(),
+                listener,
+                is_mixed: control.is_mixed(),
+                is_loading: self.engine.is_loading(&sound.asset, sound.looping),
+            };
+            let (level, state) = live::state(&seen, mixing);
+            PlayingSound {
+                asset: sound.asset.clone(),
+                object: match playing.player {
+                    Player::Component(instance) => name_of(world, instance),
+                    Player::Handle(_) => None,
+                },
+                bus: sound.bus.clone(),
+                looping: sound.looping,
+                seconds: control.seconds(),
+                level,
+                state,
+            }
+        });
+        let buses = mixing.file.buses.iter().enumerate();
+        let mixes = mixing.file.mixes.iter();
+        Snapshot {
+            most_heard: self.config.max_voices,
+            sounds: sounds.collect(),
+            buses: buses
+                .map(|(at, bus)| (bus.name.clone(), Arc::clone(mixing.bus(at))))
+                .collect(),
+            mixes: mixes
+                .filter_map(|mix| Some((mix.name.clone(), Arc::clone(mixing.mix(&mix.name)?))))
+                .collect(),
+        }
     }
 
     fn start(&mut self, player: Player, sound: Sound, listener: Option<&ViewPose>) {
@@ -142,6 +190,7 @@ impl AudioSession {
             sound.pitch,
             sound.priority,
         );
+        control.set_bus(self.mixing.id(&sound.bus));
         self.engine.play(PlayCommand {
             asset: sound.asset.clone(),
             control: Arc::clone(&control),
@@ -165,12 +214,15 @@ impl AudioSession {
         }
     }
 
-    /// Take the project's settings when they changed.
+    /// Take the project's settings and its mixer when they changed.
     fn apply_settings(&mut self, config: &engine_state::settings::ConfigManager) {
         if self.settings.take() {
             self.config = AudioConfig::from_config(config);
             self.engine.set_clip_budget(self.config.clip_cache_bytes);
             self.engine.set_most_heard(self.config.max_voices);
+        }
+        if let Some(desk) = self.mixing.follow(&self.config.mixer) {
+            self.engine.set_desk(desk);
         }
     }
 
@@ -209,6 +261,7 @@ impl AudioSession {
             {
                 playing.control.set_pitch(sound.pitch);
                 playing.control.set_priority(sound.priority);
+                playing.control.set_bus(self.mixing.id(&sound.bus));
                 // What it plays, and how it started, stay.
                 playing.sound = Sound {
                     asset: std::mem::take(&mut playing.sound.asset),
@@ -243,6 +296,13 @@ impl AudioSession {
             AudioRequest::SetVolume { handle, volume } => {
                 for playing in self.of_handle(handle) {
                     playing.sound.volume = volume;
+                }
+            }
+            AudioRequest::SetBus { handle, bus } => {
+                let id = self.mixing.id(&bus);
+                for playing in self.of_handle(handle) {
+                    playing.control.set_bus(id);
+                    playing.sound.bus.clone_from(&bus);
                 }
             }
             AudioRequest::SetPitch { handle, pitch } => {
@@ -332,9 +392,13 @@ lifecycle!(SoundEffectComponent);
 
 /// The game left a level for another one, with the level's objects gone: what
 /// they were playing stops (one-shots included), and so does what scripts
-/// started by a function. What was asked for is dropped with them. Sounds of
-/// objects that persist (the game instance's) play on.
+/// started by a function. What was asked for is dropped with them, and the
+/// saved mixes it switched on are off: no level begins behind a pause menu.
+/// Sounds of objects that persist (the game instance's) play on.
 pub fn level_ended(world: &mut World, scope: &mut SessionScope) {
+    if wanted(world).is_some_and(|wanted| !wanted.mixes.is_empty()) {
+        want(world, |wanted| wanted.mixes.clear());
+    }
     let gone = |world: &World, player: Player| match player {
         Player::Component(instance) => !world.is_alive(instance),
         Player::Handle(_) => true,
@@ -403,6 +467,8 @@ mod tests {
 
     use super::*;
     use crate::engine::tests::{tone, until};
+    use crate::live::State;
+    use crate::mixer::MixerFile;
 
     /// A world and its session, heard by the test.
     struct Game {
@@ -433,7 +499,7 @@ mod tests {
                 looping,
                 fade_in: 0.0,
                 place,
-                bus: crate::settings::Bus::Source,
+                bus: crate::mixer::EFFECTS.to_owned(),
             };
             play(&mut self.world, sound)
         }
@@ -534,5 +600,133 @@ mod tests {
         game.tick();
         game.tick();
         assert!(!is_playing(&game.world, handle));
+    }
+
+    /// A project whose mixer is the file at `path`, played by `game`.
+    fn play_through(game: &mut Game, path: &std::path::Path, mixer: &MixerFile) {
+        engine_fs::virtual_fs::write_file(path, mixer.to_text().as_bytes()).unwrap();
+        crate::mixer::file_changed(path);
+        game.session.config.mixer = path.to_string_lossy().into_owned();
+        game.session.settings.take();
+    }
+
+    fn loudest(heard: &[[f32; 2]]) -> f32 {
+        heard
+            .iter()
+            .flatten()
+            .fold(0.0, |most, s| most.max(s.abs()))
+    }
+
+    /// How loud it is once what changed has settled.
+    fn level(game: &mut Game) -> f32 {
+        (0..40).for_each(|_| _ = game.tick());
+        (0..4).fold(0.0, |most, _| loudest(&game.tick()).max(most))
+    }
+
+    fn near(heard: f32, want: f32) {
+        assert!((heard / want - 1.0).abs() < 0.03, "{heard}, want {want}");
+    }
+
+    #[test]
+    fn a_sound_is_heard_through_the_projects_mixer_and_scripts_change_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let asset = tone(dir.path(), "hum.wav", 0.5);
+        let mut game = Game::new();
+        let path = dir.path().join("game.mixer");
+        let mut mixer = MixerFile::default();
+        play_through(&mut game, &path, &mixer);
+        let hum = game.play(&asset, 0.5, true, Place::Screen);
+        until("it is heard", || {
+            game.tick();
+            game.is_heard(hum)
+        });
+        let full = level(&mut game);
+
+        // The file changes under the running game, and then is edited.
+        let effects = mixer.bus("effects").unwrap();
+        mixer.buses[effects].volume = -6.02;
+        play_through(&mut game, &path, &mixer);
+        near(level(&mut game), full / 2.0);
+        mixer.buses[effects].volume = -12.04;
+        crate::mixer::preview(&path, Some(Arc::new(mixer.clone())));
+        near(level(&mut game), full / 4.0);
+        crate::mixer::preview(&path, None);
+        near(level(&mut game), full / 2.0);
+
+        want(&mut game.world, |w| {
+            _ = w.volumes.insert("effects".into(), 0.5)
+        });
+        near(level(&mut game), full / 4.0);
+        let bus = "Music".to_owned();
+        request(&mut game.world, AudioRequest::SetBus { handle: hum, bus });
+        near(level(&mut game), full);
+
+        let told = |game: &mut Game| {
+            game.session.live.watch();
+            std::thread::sleep(std::time::Duration::from_millis(110));
+            game.tick();
+            game.session.live.watch()
+        };
+        let snapshot = told(&mut game);
+        assert_eq!(snapshot.buses.len(), 6);
+        assert_eq!(snapshot.sounds[0].bus, "Music");
+        assert_eq!(snapshot.sounds[0].state, State::Heard);
+
+        // The pause menu of the default mixer.
+        let effect = AudioRequest::SetBus {
+            handle: hum,
+            bus: "Effects".into(),
+        };
+        request(&mut game.world, effect);
+        want(&mut game.world, |w| _ = w.mixes.insert("paused".into()));
+        assert!(level(&mut game) < 1e-3);
+        let snapshot = told(&mut game);
+        assert_eq!(snapshot.sounds[0].state, State::BusPaused("Effects".into()));
+        want(&mut game.world, |w| w.mixes.clear());
+        assert!(level(&mut game) > 0.01);
+    }
+
+    /// Why each sound of a scene is not heard, in words the editor shows.
+    #[test]
+    fn a_silent_sound_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let asset = tone(dir.path(), "hum.wav", 0.5);
+        let mut game = Game::new();
+        let mut mixer = MixerFile::default();
+        let ambience = mixer.bus("Ambience").unwrap();
+        mixer.buses[ambience].muted = true;
+        play_through(&mut game, &dir.path().join("game.mixer"), &mixer);
+        game.session.config.max_voices = 1;
+        game.session.engine.set_most_heard(1);
+        let far = Place::Point {
+            position: [40.0, 0.0, 0.0],
+            min_distance: 2.0,
+            max_distance: 30.0,
+        };
+        let loud = game.play(&asset, 1.0, true, Place::Screen);
+        game.play(&asset, 0.5, true, Place::Screen);
+        game.play(&asset, 0.0, true, Place::Screen);
+        game.play(&asset, 1.0, true, far);
+        let muted = game.play(&asset, 1.0, true, Place::Screen);
+        let bus = "Ambience".to_owned();
+        request(&mut game.world, AudioRequest::SetBus { handle: muted, bus });
+        game.session.live.watch();
+        until("it is heard", || {
+            game.tick();
+            game.is_heard(loud)
+        });
+        until("it is told", || {
+            game.tick();
+            let snapshot = game.session.live.watch();
+            let states: Vec<State> = snapshot.sounds.iter().map(|s| s.state.clone()).collect();
+            states
+                == [
+                    State::Heard,
+                    State::Crowded,
+                    State::NoVolume,
+                    State::OutOfRange(40.0, 30.0),
+                    State::BusSilent("Ambience".into()),
+                ]
+        });
     }
 }

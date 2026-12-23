@@ -5,7 +5,10 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
 
-use audio_mixer::{Clip, Mixer, Output, RATE, Sound, Start, StereoGain, Voice, VoiceControl};
+use audio_mixer::{
+    Bus, BusControl, Change, Clip, Compressor, Desk, Mix, MixControl, Mixer, Output, RATE, Range,
+    Sound, Start, StereoGain, Voice, VoiceControl,
+};
 
 thread_local! {
     /// Calls to the allocator while it is watched.
@@ -39,6 +42,34 @@ fn mixing_never_calls_the_allocator() {
     let (mut mixer, handle) = Mixer::new(512);
     handle.set_most_heard(32);
     let clip = Arc::new(Clip::new(&[&vec![0.1; RATE as usize / 20]]));
+    let speech = BusControl::new(1);
+    let quiet = Arc::new(MixControl::default());
+    let desk = || {
+        let mut bus = Bus::new(Arc::clone(&speech), 0);
+        bus.range.low_pass = 3_000.0;
+        bus.compressor = Some(Compressor {
+            above: -20.0,
+            ratio: 4.0,
+            attack: 0.01,
+            release: 0.1,
+            makeup: 3.0,
+        });
+        let buses = vec![Bus::new(BusControl::new(0), 0), bus];
+        let changes = vec![Change {
+            bus: 1,
+            volume: -12.0,
+            range: Range::default(),
+            pauses: true,
+        }];
+        let mix = Mix {
+            control: Arc::clone(&quiet),
+            changes,
+            fade_in: 0.1,
+            fade_out: 0.1,
+        };
+        Desk::new(buses, vec![mix], Vec::new())
+    };
+    let mut heard = None;
     let mut controls = Vec::new();
     let mut output = Output::new(44_100, 2);
     let mut out = vec![0.0; 2048];
@@ -53,6 +84,17 @@ fn mixing_never_calls_the_allocator() {
             controls.push(Arc::clone(&control));
             handle.play(Voice::new(control, Sound::Clip(Arc::clone(&clip)), start));
         }
+        controls
+            .iter()
+            .step_by(2)
+            .for_each(|c| c.set_bus(round % 3));
+        if round % 8 == 0 {
+            handle.set_desk(desk());
+            quiet.set_on(round % 16 == 0);
+        }
+        if round % 50 == 0 {
+            heard = handle.tap(1024);
+        }
         if round % 10 == 9 {
             controls.drain(..10).for_each(|control| control.stop(0.0));
         }
@@ -60,4 +102,5 @@ fn mixing_never_calls_the_allocator() {
         output.fill(&mut mixer, &mut out);
         assert_eq!(CALLS.take(), Some(0), "round {round}");
     }
+    assert!(heard.is_some_and(|heard| !heard.is_empty()));
 }

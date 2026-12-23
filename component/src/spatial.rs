@@ -44,8 +44,8 @@ pub fn positional_gain(
     let Some(listener) = listener else {
         return StereoGain::centred(volume);
     };
-    let to: [f32; 3] = std::array::from_fn(|i| (source[i] - listener.position[i]) as f32);
-    let distance = (to[0] * to[0] + to[1] * to[1] + to[2] * to[2]).sqrt();
+    let to = towards(listener, source);
+    let distance = length(to);
     let level = volume * attenuation(distance, min_distance, max_distance, config.falloff);
     if !config.stereo_panning {
         return StereoGain::centred(level);
@@ -79,6 +79,19 @@ pub fn zone_level(distance: f32, radius: f32, fade: f32) -> f32 {
     (1.0 - (distance - radius) / fade).clamp(0.0, 1.0)
 }
 
+/// Metres from `listener` to `source`.
+pub fn distance(listener: &ViewPose, source: [f64; 3]) -> f32 {
+    length(towards(listener, source))
+}
+
+fn towards(listener: &ViewPose, source: [f64; 3]) -> [f32; 3] {
+    std::array::from_fn(|i| (source[i] - listener.position[i]) as f32)
+}
+
+fn length(v: [f32; 3]) -> f32 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
@@ -88,7 +101,7 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 }
 
 fn normalized(v: [f32; 3]) -> [f32; 3] {
-    let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let length = length(v);
     if length > 1e-6 {
         v.map(|c| c / length)
     } else {

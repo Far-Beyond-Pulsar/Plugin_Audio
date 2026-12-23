@@ -1,0 +1,651 @@
+//! The mixer: its file's controls and the buses above, and one of its pages
+//! below.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use audio_component::live::{self, LiveSession, Snapshot};
+use audio_component::mixer::MixerFile;
+use audio_mixer::{Loudness, RATE, Reading, SpscConsumer};
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
+use plugin_editor_api::{Redo, Undo};
+use rust_i18n::t;
+use ui::button::{Button, ButtonVariants as _};
+use ui::confirm::{ConfirmHost, Confirmation};
+use ui::dock::{Panel, PanelEvent};
+use ui::menu::PopupMenuItem;
+use ui::tab::{Tab as TabButton, TabBar};
+use ui::{
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, TitleBar, h_flex,
+    v_flex,
+};
+
+use super::document::Document;
+use super::fields::Fields;
+
+/// How often the meters move, and how often a session is looked for while
+/// none plays.
+const FRAME: Duration = Duration::from_millis(50);
+const IDLE: Duration = Duration::from_millis(400);
+
+/// What is shown under the buses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Page {
+    Bus,
+    Mixes,
+    Ducking,
+    Playing,
+}
+
+const PAGES: [(Page, &str); 4] = [
+    (Page::Bus, "Audio.Mixer.Page.Bus"),
+    (Page::Mixes, "Audio.Mixer.Page.Mixes"),
+    (Page::Ducking, "Audio.Mixer.Page.Ducking"),
+    (Page::Playing, "Audio.Mixer.Page.Playing"),
+];
+
+/// The session that is watched.
+pub(super) struct Live {
+    session: Arc<LiveSession>,
+    pub shown: Arc<Snapshot>,
+    tapped: Option<SpscConsumer<[f32; 2]>>,
+    loudness: Option<Loudness>,
+    reading: Option<Reading>,
+}
+
+impl Live {
+    fn new(session: Arc<LiveSession>) -> Self {
+        Self {
+            shown: session.watch(),
+            session,
+            tapped: None,
+            loudness: Loudness::new(RATE, 2).ok(),
+            reading: None,
+        }
+    }
+
+    fn follow(&mut self) {
+        self.shown = self.session.watch();
+        // A session's mixer starts with its first sound.
+        if self.tapped.is_none() {
+            self.tapped = self.session.mixer().tap(RATE as usize / 2);
+        }
+        let (Some(tapped), Some(loudness)) = (&mut self.tapped, &mut self.loudness) else {
+            return;
+        };
+        loudness.add(std::iter::from_fn(|| tapped.pop()).flatten());
+        self.reading = Some(loudness.read());
+    }
+}
+
+pub struct MixerPanel {
+    pub(super) document: Entity<Document>,
+    pub(super) fields: Fields,
+    /// The bus whose page is shown, by its place in the file.
+    pub(super) bus: usize,
+    pub(super) live: Option<Live>,
+    /// The Playing page leaves out what is heard.
+    pub(super) only_silent: bool,
+    page: Page,
+    /// It is the Audio Mixer window and not a file's tab.
+    is_window: bool,
+    failed: Option<String>,
+    focus: FocusHandle,
+    confirm: ConfirmHost,
+    _changes: Subscription,
+    _follow: Task<()>,
+}
+
+impl MixerPanel {
+    /// The tab of the file at `path`.
+    pub fn of_file(path: &Path, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let document = Document::open(path, window, cx);
+        Self::new(document, false, cx)
+    }
+
+    /// The Audio Mixer window: the project's own mixer.
+    pub fn of_project(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let document = Document::of_project(window, cx);
+        Self::new(document, true, cx)
+    }
+
+    fn new(document: Entity<Document>, is_window: bool, cx: &mut Context<Self>) -> Self {
+        let follow = cx.spawn(async move |this, cx| {
+            let mut wait = FRAME;
+            loop {
+                cx.background_executor().timer(wait).await;
+                match this.update(cx, |this, cx| this.follow(cx)) {
+                    Ok(true) => wait = FRAME,
+                    Ok(false) => wait = IDLE,
+                    Err(_) => return,
+                }
+            }
+        });
+        Self {
+            _changes: cx.observe(&document, |_, _, cx| cx.notify()),
+            document,
+            fields: Fields::default(),
+            bus: 0,
+            live: None,
+            only_silent: false,
+            page: Page::Bus,
+            is_window,
+            failed: None,
+            focus: cx.focus_handle(),
+            confirm: ConfirmHost::new(cx),
+            _follow: follow,
+        }
+    }
+
+    /// Bring the meters to what plays. `false` when nothing does.
+    fn follow(&mut self, cx: &mut Context<Self>) -> bool {
+        // The one that began last is the one someone is playing.
+        let session = live::sessions().pop();
+        let had = self.live.is_some();
+        match session {
+            Some(session) => {
+                let known = self.live.take();
+                let known = known.filter(|live| Arc::ptr_eq(&live.session, &session));
+                let live = self
+                    .live
+                    .insert(known.unwrap_or_else(|| Live::new(session)));
+                live.follow();
+            }
+            None => self.live = None,
+        }
+        if had || self.live.is_some() {
+            cx.notify();
+        }
+        self.live.is_some()
+    }
+
+    /// Give the project a mixer, and show it here.
+    fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match Document::create(window, cx) {
+            Ok(document) => {
+                self._changes = cx.observe(&document, |_, _, cx| cx.notify());
+                self.document = document;
+                self.fields = Fields::default();
+                self.failed = None;
+            }
+            Err(error) => {
+                self.failed = Some(t!("Audio.Mixer.NotMade", why = error).to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn show_bus(&mut self, bus: usize, cx: &mut Context<Self>) {
+        (self.bus, self.page) = (bus, Page::Bus);
+        cx.notify();
+    }
+
+    pub(super) fn edit(
+        &self,
+        what: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut MixerFile),
+    ) {
+        self.document
+            .update(cx, |document, cx| document.edit(what, cx, change));
+    }
+
+    fn revert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ask = Confirmation::new(t!("Audio.Mixer.RevertTitle").to_string())
+            .message(t!("Audio.Mixer.RevertText").to_string())
+            .danger();
+        self.confirm.ask(ask, window, cx, |this, _, cx| {
+            this.document.update(cx, |document, cx| document.revert(cx));
+        });
+    }
+
+    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let document = self.document.read(cx);
+        let (name, changed) = (document.name(), document.is_changed());
+        let (can_undo, can_redo) = (document.can_undo(), document.can_redo());
+        h_flex()
+            .flex_none()
+            .h(px(40.0))
+            .px_2()
+            .gap_1()
+            .bg(cx.theme().secondary)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                Button::new("mixer-save")
+                    .icon(IconName::FloppyDisk)
+                    .small()
+                    .when(changed, |button| button.primary())
+                    .when(!changed, |button| button.ghost())
+                    .disabled(!changed)
+                    .tooltip(t!("Audio.Mixer.Save").to_string())
+                    .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+            )
+            .child(
+                Button::new("mixer-revert")
+                    .icon(IconName::Refresh)
+                    .ghost()
+                    .small()
+                    .disabled(!changed)
+                    .tooltip(t!("Audio.Mixer.Revert").to_string())
+                    .on_click(cx.listener(|this, _, window, cx| this.revert(window, cx))),
+            )
+            .child(
+                Button::new("mixer-undo")
+                    .icon(IconName::Undo)
+                    .ghost()
+                    .small()
+                    .disabled(!can_undo)
+                    .tooltip(t!("Audio.Mixer.Undo").to_string())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.document.update(cx, |document, cx| document.undo(cx));
+                    })),
+            )
+            .child(
+                Button::new("mixer-redo")
+                    .icon(IconName::Redo)
+                    .ghost()
+                    .small()
+                    .disabled(!can_redo)
+                    .tooltip(t!("Audio.Mixer.Redo").to_string())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.document.update(cx, |document, cx| document.redo(cx));
+                    })),
+            )
+            .child(div().px_2().text_sm().font_semibold().child(name))
+            .child(div().flex_1())
+            .child(self.output(cx))
+    }
+
+    /// What the whole game puts out: how loud it is and how many sounds.
+    fn output(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let quiet = cx.theme().muted_foreground;
+        let row = h_flex().gap_4().px_2().text_xs().text_color(quiet);
+        let Some(live) = &self.live else {
+            return row.child(t!("Audio.Mixer.NothingPlays").to_string());
+        };
+        let stats = live.session.stats();
+        let sounds = t!(
+            "Audio.Mixer.Sounds",
+            heard = stats.mixed,
+            playing = stats.playing
+        );
+        let row = row.child(sounds.to_string());
+        let Some(reading) = live.reading else {
+            return row;
+        };
+        let figure = |label: &str, value: f32, unit: &str, color: Hsla| {
+            h_flex().gap_1().child(label.to_owned()).child(
+                div()
+                    .text_color(color)
+                    .child(format!("{} {unit}", decibels(value))),
+            )
+        };
+        let plain = cx.theme().foreground;
+        let peak = if reading.true_peak > -1.0 {
+            cx.theme().danger
+        } else {
+            plain
+        };
+        row.child(figure(
+            &t!("Audio.Mixer.Loudness"),
+            reading.short_term,
+            "LUFS",
+            plain,
+        ))
+        .child(figure(
+            &t!("Audio.Mixer.LoudnessWhole"),
+            reading.whole,
+            "LUFS",
+            plain,
+        ))
+        .child(figure(
+            &t!("Audio.Mixer.TruePeak"),
+            reading.true_peak,
+            "dB",
+            peak,
+        ))
+        .child(
+            Button::new("mixer-measure-again")
+                .icon(IconName::RefreshCircle)
+                .ghost()
+                .xsmall()
+                .tooltip(t!("Audio.Mixer.MeasureAgain").to_string())
+                .on_click(cx.listener(|this, _, _, _| {
+                    if let Some(live) = &mut this.live {
+                        live.loudness = Loudness::new(RATE, 2).ok();
+                    }
+                })),
+        )
+    }
+
+    /// What has to be said about the file.
+    fn banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let document = self.document.read(cx);
+        let trouble = self.failed.clone().or_else(|| document.trouble());
+        let has_none = document.path().is_none();
+        let said = trouble
+            .clone()
+            .or_else(|| has_none.then(|| t!("Audio.Mixer.HasNone").to_string()))?;
+        let color = if trouble.is_some() {
+            cx.theme().danger
+        } else {
+            cx.theme().info
+        };
+        let banner = h_flex()
+            .flex_none()
+            .px_3()
+            .py_2()
+            .gap_3()
+            .text_sm()
+            .bg(color.opacity(0.12))
+            .child(div().flex_1().child(said))
+            .when(has_none, |banner| {
+                banner.child(
+                    Button::new("mixer-create")
+                        .debug_selector(|| "mixer-create".to_owned())
+                        .label(t!("Audio.Mixer.Create").to_string())
+                        .primary()
+                        .small()
+                        .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
+                )
+            });
+        Some(banner.into_any_element())
+    }
+
+    fn save(&self, cx: &mut Context<Self>) {
+        self.document.update(cx, |document, cx| document.save(cx));
+    }
+
+    fn tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let labels = PAGES.map(|(_, label)| (Some(t!(label).to_string().into()), false));
+        TabBar::new("mixer-pages")
+            .mini()
+            .flex_none()
+            .selected_index(
+                PAGES
+                    .iter()
+                    .position(|(page, _)| *page == self.page)
+                    .unwrap_or(0),
+            )
+            .on_click(cx.listener(|this, picked: &usize, _, cx| {
+                this.page = PAGES[*picked].0;
+                cx.notify();
+            }))
+            .build_tabs(PAGES.len(), labels.to_vec(), |i, _, _| {
+                TabButton::new(t!(PAGES[i].1).to_string())
+            })
+    }
+
+    #[cfg(test)]
+    pub(super) fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        cx.notify();
+    }
+}
+
+/// `-12.0`, and a line for silence.
+pub(crate) fn decibels(value: f32) -> String {
+    if value <= -80.0 {
+        "-\u{221e}".to_owned()
+    } else {
+        // Adding 0 turns -0.0 into 0.0.
+        format!("{:.1}", (value * 10.0).round() / 10.0 + 0.0)
+    }
+}
+
+/// A named control on a page.
+pub(super) fn row(label: impl Into<SharedString>, control: impl IntoElement, cx: &App) -> Div {
+    h_flex()
+        .gap_2()
+        .min_h(px(28.0))
+        .child(
+            div()
+                .w(px(120.0))
+                .flex_none()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(label.into()),
+        )
+        .child(control)
+}
+
+/// A group of rows with a heading.
+pub(super) fn group(heading: impl Into<SharedString>) -> Div {
+    v_flex()
+        .gap_1()
+        .child(div().pb_1().text_sm().font_semibold().child(heading.into()))
+}
+
+/// One of `names`, picked from a menu.
+pub(super) fn choice(
+    id: impl Into<SharedString>,
+    current: &str,
+    names: Vec<String>,
+    enabled: bool,
+    pick: impl Fn(&str, &mut App) + 'static,
+) -> AnyElement {
+    let pick = std::rc::Rc::new(pick);
+    let shown = current.to_owned();
+    Button::new(id.into())
+        .label(shown.clone())
+        .dropdown_caret(true)
+        .outline()
+        .small()
+        .disabled(!enabled)
+        .dropdown_menu_with_anchor(Corner::TopLeft, move |menu, _, _| {
+            names.iter().fold(menu, |menu, name| {
+                let (pick, name) = (std::rc::Rc::clone(&pick), name.clone());
+                let item = PopupMenuItem::new(name.clone())
+                    .checked(audio_component::mixer::same(&name, &shown));
+                menu.item(item.on_click(move |_, _, cx| pick(&name, cx)))
+            })
+        })
+        .into_any_element()
+}
+
+impl EventEmitter<PanelEvent> for MixerPanel {}
+
+impl Focusable for MixerPanel {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        let asks = self.confirm.focus_handle(cx);
+        asks.unwrap_or_else(|| self.focus.clone())
+    }
+}
+
+impl Panel for MixerPanel {
+    fn panel_name(&self) -> &'static str {
+        "audio-mixer"
+    }
+
+    fn title(&self, _: &Window, cx: &App) -> AnyElement {
+        self.document.read(cx).name().into_any_element()
+    }
+
+    fn tab_name(&self, cx: &App) -> Option<SharedString> {
+        Some(self.document.read(cx).name().into())
+    }
+
+    fn tab_icon(&self, _: &App) -> Option<IconName> {
+        Some(IconName::ControlSlider)
+    }
+
+    fn tab_unsaved(&self, cx: &App) -> bool {
+        self.document.read(cx).is_changed()
+    }
+
+    fn panel_file_path(&self, cx: &App) -> Option<PathBuf> {
+        self.document.read(cx).path().map(PathBuf::from)
+    }
+}
+
+impl Render for MixerPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let buses = self.document.read(cx).mixer().buses.len();
+        self.bus = self.bus.min(buses.saturating_sub(1));
+        let title = self.is_window.then(|| {
+            let text = t!("Audio.Mixer.Tool").to_string();
+            TitleBar::new().child(div().child(text))
+        });
+        let (toolbar, banner) = (self.toolbar(cx).into_any_element(), self.banner(cx));
+        let strips = self.strips(window, cx).into_any_element();
+        let tabs = self.tabs(cx).into_any_element();
+        let page = match self.page {
+            Page::Bus => self.bus_page(window, cx),
+            Page::Mixes => self.mixes_page(window, cx),
+            Page::Ducking => self.ducking_page(window, cx),
+            Page::Playing => self.playing_page(cx),
+        };
+        let content = v_flex()
+            .size_full()
+            .key_context("AudioMixer")
+            .track_focus(&self.focus)
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .on_action(cx.listener(|this, _: &Undo, _, cx| {
+                this.document.update(cx, |document, cx| document.undo(cx));
+            }))
+            .on_action(cx.listener(|this, _: &Redo, _, cx| {
+                this.document.update(cx, |document, cx| document.redo(cx));
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.modifiers.secondary() && event.keystroke.key == "s" {
+                    cx.stop_propagation();
+                    this.save(cx);
+                }
+            }))
+            .children(title)
+            .child(toolbar)
+            .children(banner)
+            .child(strips)
+            .child(tabs)
+            .child(div().flex_1().min_h_0().child(page));
+        self.confirm.wrap(content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // GPUI's glob brings a `test` of its own.
+    use core::prelude::v1::test;
+
+    use audio_component::mixer;
+
+    use super::*;
+
+    fn open<'a>(
+        path: &Path,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<MixerPanel>, &'a mut VisualTestContext) {
+        cx.update(|cx| {
+            ui::init(cx);
+            ui::themes::init(cx);
+        });
+        let mut made = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let panel = cx.new(|cx| MixerPanel::of_file(path, window, cx));
+            made = Some(panel.clone());
+            ui::Root::new(panel.into(), window, cx)
+        });
+        draw(cx);
+        (made.unwrap(), cx)
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear());
+    }
+
+    #[gpui::test]
+    fn an_edit_is_heard_before_it_is_saved_and_can_be_undone(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Game.mixer");
+        let text = MixerFile::default().to_text();
+        engine_fs::virtual_fs::write_file(&path, text.as_bytes()).unwrap();
+        let (panel, cx) = open(&path, cx);
+        let reference = path.to_string_lossy().into_owned();
+        let music = MixerFile::default().bus("Music").unwrap();
+        let heard = || mixer::load(&reference).buses[music].volume;
+
+        // A click on a strip shows its bus.
+        let strip = cx.debug_bounds("mixer-strip-1").expect("the bus is drawn");
+        cx.simulate_click(
+            strip.origin + point(px(20.0), px(12.0)),
+            Modifiers::default(),
+        );
+        assert_eq!(panel.read_with(cx, |panel, _| panel.bus), music);
+
+        // Two steps of one drag are undone together.
+        for volume in [-3.0, -9.0] {
+            panel.update(cx, |panel, cx| {
+                panel.edit("bus.1.volume", cx, |mixer| {
+                    mixer.buses[music].volume = volume;
+                });
+            });
+        }
+        draw(cx);
+        assert_eq!(heard(), -9.0, "sessions play what is shown");
+        assert_eq!(mixer::read(&path).unwrap().buses[music].volume, 0.0);
+        cx.update(|_, cx| assert!(panel.read(cx).tab_unsaved(cx)));
+        panel.update(cx, |panel, cx| panel.save(cx));
+        assert_eq!(mixer::read(&path).unwrap().buses[music].volume, -9.0);
+        cx.update(|_, cx| assert!(!panel.read(cx).tab_unsaved(cx)));
+
+        let document = panel.read_with(cx, |panel, _| panel.document.clone());
+        document.update(cx, |document, cx| document.undo(cx));
+        assert_eq!(heard(), 0.0);
+        document.update(cx, |document, cx| document.redo(cx));
+        assert_eq!(heard(), -9.0);
+
+        // Hearing a bus alone is no edit.
+        document.update(cx, |document, cx| document.toggle_solo("Voice", cx));
+        assert!(mixer::load(&reference).buses[music].muted);
+        document.update(cx, |document, cx| document.toggle_tried("paused", cx));
+        assert!(mixer::load(&reference).mixes[0].tried);
+        cx.update(|_, cx| assert!(!panel.read(cx).tab_unsaved(cx)));
+    }
+
+    #[gpui::test]
+    fn every_page_is_drawn_and_its_buttons_change_the_file(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Pages.mixer");
+        let mut mixer = MixerFile::default();
+        mixer.buses[1].compressor = Some(Default::default());
+        engine_fs::virtual_fs::write_file(&path, mixer.to_text().as_bytes()).unwrap();
+        let (panel, cx) = open(&path, cx);
+        panel.update(cx, |panel, cx| panel.show_bus(1, cx));
+        draw(cx);
+        for (page, button) in [
+            (Page::Mixes, Some("mixer-add-mix")),
+            (Page::Ducking, Some("mixer-add-duck")),
+            (Page::Playing, None),
+        ] {
+            panel.update(cx, |panel, cx| panel.show_page(page, cx));
+            draw(cx);
+            if let Some(button) = button {
+                let bounds = cx.debug_bounds(button).expect("the button is drawn");
+                cx.simulate_click(bounds.center(), Modifiers::default());
+            }
+        }
+        let now = panel.read_with(cx, |panel, cx| panel.document.read(cx).mixer().clone());
+        assert_eq!((now.mixes.len(), now.ducking.len()), (2, 2));
+        // Drawing it changed nothing else.
+        assert_eq!(now.buses, mixer.buses);
+    }
+
+    #[gpui::test]
+    fn a_file_that_is_no_mixer_is_left_alone(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Broken.mixer");
+        engine_fs::virtual_fs::write_file(&path, b"{").unwrap();
+        let (panel, cx) = open(&path, cx);
+        panel.update(cx, |panel, cx| {
+            panel.edit("bus.0.volume", cx, |mixer| mixer.buses[0].volume = -9.0);
+            panel.save(cx);
+        });
+        draw(cx);
+        assert_eq!(engine_fs::virtual_fs::read_file(&path).unwrap(), b"{");
+    }
+}

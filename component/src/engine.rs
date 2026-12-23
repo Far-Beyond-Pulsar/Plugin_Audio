@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use audio_mixer::{
-    BLOCK, Clip, Mixer, MixerHandle, MixerStats, Output, RATE, Sound, SoundReader, Start,
+    BLOCK, Clip, Desk, Mixer, MixerHandle, MixerStats, Output, RATE, Sound, SoundReader, Start,
     StreamFeeder, StreamStep, Voice, VoiceControl, stream,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -299,6 +299,22 @@ impl AudioEngine {
     pub fn set_clip_budget(&self, bytes: usize) {
         self.shared.clip_budget.store(bytes, Ordering::Relaxed);
         lock(&self.shared.sounds).trim(bytes);
+    }
+
+    /// Whether the file is still being read.
+    pub fn is_loading(&self, asset: &str, looping: bool) -> bool {
+        let sounds = lock(&self.shared.sounds);
+        let entry = sounds.entries.get(&(asset.to_owned(), looping));
+        entry.is_some_and(|entry| matches!(entry.loaded, Loaded::Loading(_)))
+    }
+
+    /// Play every sound through `desk`.
+    pub fn set_desk(&self, desk: Desk) {
+        self.shared.handle.set_desk(desk);
+    }
+
+    pub fn mixer(&self) -> &MixerHandle {
+        &self.shared.handle
     }
 
     /// Mix at most this many sounds at once.
