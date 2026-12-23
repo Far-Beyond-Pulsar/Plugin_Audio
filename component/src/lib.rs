@@ -13,11 +13,16 @@
 //! system.
 
 pub mod component;
+#[cfg(feature = "playback")]
 pub mod engine;
+#[cfg(feature = "gpu")]
 pub mod icons;
 pub mod settings;
+#[cfg(feature = "playback")]
 pub mod spatial;
+#[cfg(feature = "playback")]
 pub mod system;
+#[cfg(feature = "playback")]
 pub mod voice;
 
 pub use component::*;
