@@ -37,6 +37,7 @@ helio-scene-join = { workspace = true }
 wgpu = { workspace = true }
 
 [dev-dependencies]
+engine_fs = { workspace = true }
 pulsar_events = { workspace = true }
 pulsar_scene_model = { workspace = true }
 pulsar_scenedb = { workspace = true }

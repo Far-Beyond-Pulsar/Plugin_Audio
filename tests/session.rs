@@ -29,7 +29,7 @@ fn sound(dir: &Path, name: &str, seconds: f32) -> String {
     file.extend(bytes.to_le_bytes());
     file.resize(file.len() + bytes as usize, 0);
     let path = dir.join(name);
-    std::fs::write(&path, file).unwrap();
+    engine_fs::virtual_fs::write_file(&path, &file).unwrap();
     path.to_string_lossy().into_owned()
 }
 

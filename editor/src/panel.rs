@@ -460,7 +460,7 @@ mod tests {
         file.extend(b"data");
         file.extend(bytes.to_le_bytes());
         file.resize(file.len() + bytes as usize, 0);
-        std::fs::write(path, file).unwrap();
+        engine_fs::virtual_fs::write_file(path, &file).unwrap();
     }
 
     fn until(

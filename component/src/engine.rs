@@ -389,9 +389,10 @@ fn play_long(
         move || open(&asset)
     });
     // Without its feeder the sound would wait for ever.
-    match streams.map(|streams| streams.send((asset, feeder))) {
-        Some(Ok(())) => shared.start(command, Sound::Stream(reader)),
-        _ => command.control.finish(),
+    if streams.is_some_and(|streams| streams.send((asset, feeder)).is_ok()) {
+        shared.start(command, Sound::Stream(reader));
+    } else {
+        command.control.finish();
     }
 }
 
@@ -720,7 +721,7 @@ pub(crate) mod tests {
             ((turn.sin() * 16_000.0) as i16).to_le_bytes()
         }));
         let path = dir.join(name);
-        std::fs::write(&path, file).unwrap();
+        engine_fs::virtual_fs::write_file(&path, &file).unwrap();
         path.to_string_lossy().into_owned()
     }
 
@@ -779,7 +780,7 @@ pub(crate) mod tests {
     fn what_cannot_be_read_ends_and_nothing_waits_for_it() {
         let dir = tempfile::tempdir().unwrap();
         let junk = dir.path().join("junk.ogg");
-        std::fs::write(&junk, b"no sound at all").unwrap();
+        engine_fs::virtual_fs::write_file(&junk, b"no sound at all").unwrap();
         let engine = AudioEngine::start(Listening::Caller);
         for asset in ["/nowhere/gone.wav", junk.to_str().unwrap()] {
             let sound = play(&engine, asset, true);
