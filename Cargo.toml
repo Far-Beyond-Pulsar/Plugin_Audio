@@ -28,6 +28,7 @@ pulsar_settings = { workspace = true }
 # The engine seams the plugin registers into.
 engine_backend = { path = "../../../crates/core/engine_backend", default-features = false, features = ["render"] }
 pulsar_world_registry = { workspace = true }
+pulsar_component_lifecycle = { workspace = true }
 # The icon join's types.
 helio-scene-join = { workspace = true }
 wgpu = { workspace = true }

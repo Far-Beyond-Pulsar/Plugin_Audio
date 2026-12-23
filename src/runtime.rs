@@ -8,26 +8,56 @@ use engine_backend::scene::{
 use engine_backend::subsystems::render::helio_renderer::{
     ViewIconImageRegistration, ViewIconRegistration,
 };
+use pulsar_component_lifecycle::{ActorTable, WorldActor};
 use pulsar_world_registry::{System, systems::COMPONENTS};
 
 /// Starts and mixes sounds, once a tick, after the component lifecycles.
 const UPDATE: System =
     System::new("pulsar.audio.update", audio_component::system::update).after(&[COMPONENTS]);
 
+/// What a sound component's class does as an instance begins, changes and
+/// ends. What plays is followed by the system, so an instance has no tick.
+fn lifecycle<T: WorldActor>() -> ActorTable {
+    ActorTable {
+        tick: None,
+        ..ActorTable::of_world::<T>()
+    }
+}
+
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.components()
         .class::<AudioSourceComponent>(ClassSpec {
             systems: &[UPDATE],
+            actor: Some(lifecycle::<AudioSourceComponent>()),
             ..ClassSpec::default()
         })
-        .class::<AmbientSoundComponent>(ClassSpec::default())
-        .class::<SoundEffectComponent>(ClassSpec::default());
+        .class::<AmbientSoundComponent>(ClassSpec {
+            actor: Some(lifecycle::<AmbientSoundComponent>()),
+            ..ClassSpec::default()
+        })
+        .class::<SoundEffectComponent>(ClassSpec {
+            actor: Some(lifecycle::<SoundEffectComponent>()),
+            ..ClassSpec::default()
+        });
 
     // A level switch stops what the old level was playing.
     p.add(engine_backend::scene::game_hooks::LevelEndRegistration {
         origin: p.origin(),
         name: "audio.level",
         level_ended: audio_component::system::level_ended,
+    });
+    // A paused game is silent at once.
+    p.add(engine_backend::scene::game_hooks::PauseRegistration {
+        origin: p.origin(),
+        name: "audio.pause",
+        paused: audio_component::system::paused,
+    });
+
+    // The `audio::` functions of scripts and Blueprints.
+    p.add(pulsar_world_registry::ScriptFunctionsRegistration {
+        origin: p.origin(),
+        namespace: "audio",
+        functions: audio_component::natives::all,
     });
 
     // ── Settings ────────────────────────────────────────────────────────────

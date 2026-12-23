@@ -23,8 +23,10 @@ engine_class_derive = { workspace = true }
 pulsar_reflection = { workspace = true }
 pulsar_scenedb = { workspace = true }
 pulsar_world_registry = { workspace = true }
+# The classes' begin, change and end.
+pulsar_component_lifecycle = { workspace = true }
 pulsar_scene_model = { workspace = true }
-# The audio thread is a service in the engine's thread registry.
+# The audio threads are services in the engine's thread registry.
 editor_task_queue = { workspace = true }
 # The `project.audio` settings.
 pulsar_settings = { workspace = true }
@@ -33,8 +35,13 @@ pulsar_settings = { workspace = true }
 engine_fs = { workspace = true }
 engine_state = { workspace = true }
 profiling = { workspace = true }
-# Device output and the WAV, Ogg Vorbis, MP3 and FLAC decoders.
-rodio = { version = "0.21.1", default-features = false, features = ["playback", "wav", "vorbis", "mp3", "flac"] }
+# The `audio::` functions of scripts and Blueprints.
+pulsar_script_vm = { workspace = true }
+glam = { workspace = true }
+# Playback: decoding, streaming and mixing.
+audio_mixer = { workspace = true }
+# The output device.
+cpal = "0.16"
 # The editor's speaker icons: their rows and the join that places them.
 view-icons-api = { workspace = true }
 helio-scene-join = { workspace = true }

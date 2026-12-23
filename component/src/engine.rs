@@ -1,205 +1,339 @@
-//! The audio thread: a registered engine service that owns the output device,
-//! reads and decodes sound files, and hands voices to the mixer.
+//! The engine's end of the mixer: the output device, and the threads that
+//! read and decode sound files.
 //!
-//! The game thread only sends commands and writes each voice's atomics, so a
-//! slow disk or a long decode never stalls a tick. The mixing itself runs on
-//! the device's own callback thread (`rodio`), which pulls [`Voice`]s.
+//! - The game's thread asks for sounds and changes them through their
+//!   [`VoiceControl`]. It never waits for a disk, a decoder or a device.
+//! - Loader threads read short sounds whole, several files at once, and keep
+//!   them for the next time ([`Sounds`]).
+//! - The streaming thread decodes long sounds while they play.
+//! - The device thread owns the output. A device that fails or is no longer
+//!   the system's default is replaced under the playing sounds; while there
+//!   is none, time passes for them all the same.
+//!
+//! Every thread is a service in the engine's thread registry. Dropping the
+//! [`AudioEngine`] silences everything and joins them.
 
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
+use audio_mixer::voice::Start;
+use audio_mixer::{
+    BLOCK, Clip, Mixer, MixerHandle, MixerStats, Output, RATE, Sound, SoundReader, StreamFeeder,
+    StreamStep, Voice, VoiceControl, stream,
+};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use editor_task_queue::{ServiceDescription, ServiceHandle, TaskContext, ThreadRole};
-use rodio::Source;
 
-use crate::voice::{Clip, Voice, VoiceControl};
+/// Sounds that can play at once, heard or not. Each costs a few hundred
+/// bytes and tens of nanoseconds a block while it is not heard.
+const MOST_PLAYING: usize = 4096;
+/// A sound up to this long is decoded whole; a longer one while it plays.
+const WHOLE_SECONDS: f64 = 10.0;
+/// How long the game may go without a tick before every sound is held: a
+/// stalled game must not keep playing.
+const HOLD_AFTER: Duration = Duration::from_millis(500);
+/// How often the system's default device is looked at.
+const DEVICE_CHECK: Duration = Duration::from_secs(2);
+/// The longest wait before trying again to open a device.
+const DEVICE_RETRY: Duration = Duration::from_secs(30);
+/// How often streams are looked at: well under what they decode ahead.
+const STREAM_CHECK: Duration = Duration::from_millis(15);
+/// A service with nothing to do still shows that it is alive.
+const IDLE: Duration = Duration::from_secs(1);
 
 /// A sound to start.
 pub struct PlayCommand {
     /// The authored reference: project-relative, or absolute.
     pub asset: String,
     pub control: Arc<VoiceControl>,
-    pub looping: bool,
-    pub pitch: f32,
-    pub fade_seconds: f32,
+    pub start: Start,
 }
 
-enum Command {
-    Play(PlayCommand),
-    Shutdown,
+/// A sound file as it is asked for: a loop is decoded for its seam.
+type Key = (String, bool);
+
+/// What is known of a sound file.
+enum Loaded {
+    /// A loader has it; these play once it is done.
+    Loading(Vec<PlayCommand>),
+    Whole(Arc<Clip>),
+    /// Too long to keep: decoded while it plays.
+    Long,
+    /// Not heard (there is no output): only its length in frames matters.
+    Unheard(u64),
+    /// It cannot be read or decoded. That was logged, once.
+    Failed,
 }
 
-/// How long the game may go without a tick before every voice is held: a
-/// paused or stalled game must not keep playing.
-const HOLD_AFTER: Duration = Duration::from_millis(500);
+struct Entry {
+    loaded: Loaded,
+    /// When it was last asked for, for dropping the oldest.
+    used: u64,
+}
 
+/// The sound files of a session.
 #[derive(Default)]
-struct Shared {
-    /// Voices output silence and keep their place while set.
-    held: Arc<AtomicBool>,
-    /// Milliseconds since the engine started at the game's last tick.
-    last_tick: AtomicU64,
-    /// Decoded sounds are kept up to this many bytes (`set_clip_budget`).
-    clip_budget: AtomicUsize,
+struct Sounds {
+    entries: HashMap<Key, Entry>,
+    clock: u64,
+    bytes: usize,
 }
 
-/// A handle to the audio thread. Dropping it stops every sound and joins.
-pub struct AudioEngine {
-    commands: Sender<Command>,
-    shared: Arc<Shared>,
+impl Sounds {
+    fn get(&mut self, key: &Key) -> Option<&mut Loaded> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.entries.get_mut(key).map(|entry| {
+            entry.used = clock;
+            &mut entry.loaded
+        })
+    }
+
+    fn insert(&mut self, key: Key, loaded: Loaded) {
+        self.clock += 1;
+        if let Loaded::Whole(clip) = &loaded {
+            self.bytes += clip.bytes();
+        }
+        let used = self.clock;
+        self.entries.insert(key, Entry { loaded, used });
+    }
+
+    /// Drop whole sounds nothing is playing, the longest unused first, while
+    /// they take more than `budget` bytes.
+    fn trim(&mut self, budget: usize) {
+        if self.bytes <= budget {
+            return;
+        }
+        let mut idle: Vec<(u64, Key, usize)> = self
+            .entries
+            .iter()
+            .filter_map(|(key, entry)| match &entry.loaded {
+                Loaded::Whole(clip) if Arc::strong_count(clip) == 1 => {
+                    Some((entry.used, key.clone(), clip.bytes()))
+                }
+                _ => None,
+            })
+            .collect();
+        idle.sort_unstable();
+        for (_, key, bytes) in idle {
+            if self.bytes <= budget {
+                break;
+            }
+            self.entries.remove(&key);
+            self.bytes -= bytes;
+        }
+    }
+}
+
+struct Shared {
+    /// The device's thread mixes with it. Others take it only while no
+    /// device plays, so the device never finds it taken for long.
+    mixer: Mutex<Mixer>,
+    handle: MixerHandle,
+    sounds: Mutex<Sounds>,
+    /// Decoded sounds are kept up to this many bytes.
+    clip_budget: AtomicUsize,
+    /// Milliseconds since `started` at the game's last tick; `NEVER` before
+    /// the first.
+    last_tick: AtomicU64,
     started: Instant,
-    thread: Option<ServiceHandle<()>>,
+    /// Sounds are heard: a session with no output only keeps their time.
+    audible: bool,
+    closing: AtomicBool,
+}
+
+const NEVER: u64 = u64::MAX;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Shared {
+    fn closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
+    fn start(&self, command: PlayCommand, sound: Sound) {
+        self.handle
+            .play(Voice::new(command.control, sound, command.start));
+    }
+}
+
+/// What wakes the device's thread.
+enum DeviceEvent {
+    Failed(cpal::StreamError),
+    Close,
+}
+
+/// A handle to a session's audio. Dropping it stops every sound.
+pub struct AudioEngine {
+    shared: Arc<Shared>,
+    /// `None` once closing: the loaders and the streaming thread end.
+    files: Option<Sender<Key>>,
+    streams: Option<Sender<(String, StreamFeeder)>>,
+    device: Sender<DeviceEvent>,
+    services: Vec<ServiceHandle<()>>,
 }
 
 impl AudioEngine {
-    /// Start the audio thread. With `audible` false (a headless run) no
-    /// device is opened: sounds are still loaded, and end at once.
+    /// Start the audio threads. With `audible` false (a headless run) no
+    /// device is opened and nothing is decoded, but every sound still takes
+    /// its time.
     pub fn start(audible: bool) -> Self {
-        let (commands, inbox) = channel();
-        let shared = Arc::new(Shared::default());
-        shared.clip_budget.store(
-            crate::settings::AudioConfig::default().clip_cache_bytes,
-            Ordering::Relaxed,
-        );
-        let worker = Arc::clone(&shared);
-        let started = Instant::now();
-        let thread = editor_task_queue::spawn_service(
-            ServiceDescription::new("Audio", "audio", "Pulsar-Audio", ThreadRole::Service)
-                .owner("audio_plugin")
-                .heartbeat(Duration::from_secs(5)),
-            move |ctx| audio_thread(inbox, worker, started, audible, ctx),
-        )
-        .map_err(|error| tracing::error!("could not start the audio thread: {error}"))
-        .ok();
-        Self {
-            commands,
+        let (mixer, handle) = Mixer::new(MOST_PLAYING);
+        let shared = Arc::new(Shared {
+            mixer: Mutex::new(mixer),
+            handle,
+            sounds: Mutex::default(),
+            clip_budget: AtomicUsize::new(crate::settings::AudioConfig::default().clip_cache_bytes),
+            last_tick: AtomicU64::new(NEVER),
+            started: Instant::now(),
+            audible,
+            closing: AtomicBool::new(false),
+        });
+        let (files, wanted) = channel();
+        let (streams, new_streams) = channel();
+        let (device, events) = channel();
+        let mut engine = Self {
             shared,
-            started,
-            thread,
+            files: Some(files),
+            streams: Some(streams),
+            device,
+            services: Vec::new(),
+        };
+        let failed = engine.device.clone();
+        engine.service("Audio output", "Pulsar-Audio", ThreadRole::Service, {
+            let shared = Arc::clone(&engine.shared);
+            move |ctx| device_thread(&shared, &events, &failed, ctx)
+        });
+        engine.service("Audio streaming", "Pulsar-Audio-Stream", ThreadRole::Io, {
+            move |ctx| stream_thread(&new_streams, ctx)
+        });
+        let wanted = Arc::new(Mutex::new(wanted));
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        for n in 1..=(cores / 4).clamp(1, 4) {
+            let shared = Arc::clone(&engine.shared);
+            let wanted = Arc::clone(&wanted);
+            let streams = engine.streams.clone();
+            let name = format!("Pulsar-Audio-Load-{n}");
+            engine.service("Audio loading", &name, ThreadRole::Io, move |ctx| {
+                load_thread(&shared, &wanted, streams.as_ref(), ctx);
+            });
+        }
+        engine
+    }
+
+    fn service(
+        &mut self,
+        title: &str,
+        thread: &str,
+        role: ThreadRole,
+        work: impl FnOnce(&TaskContext) + Send + 'static,
+    ) {
+        let name = thread.to_owned();
+        let started = editor_task_queue::spawn_service(
+            ServiceDescription::new(title, "audio", thread, role)
+                .owner("audio_plugin")
+                .heartbeat(Duration::from_secs(30)),
+            move |ctx| {
+                profiling::set_thread_name(&name);
+                work(ctx);
+            },
+        );
+        match started {
+            Ok(service) => self.services.push(service),
+            Err(error) => tracing::error!("could not start the {thread} thread: {error}"),
         }
     }
 
+    /// Start a sound: now when its file is decoded, else once it is.
     pub fn play(&self, command: PlayCommand) {
-        let control = Arc::clone(&command.control);
-        if self.thread.is_none() || self.commands.send(Command::Play(command)).is_err() {
-            control.finish();
+        let key = (command.asset.clone(), command.start.looping);
+        let mut sounds = lock(&self.shared.sounds);
+        let sound = match sounds.get(&key) {
+            Some(Loaded::Whole(clip)) => Sound::Clip(Arc::clone(clip)),
+            Some(Loaded::Unheard(frames)) => Sound::Silence(*frames),
+            Some(Loaded::Long) => {
+                drop(sounds);
+                return play_long(&self.shared, self.streams.as_ref(), command);
+            }
+            Some(Loaded::Failed) => return command.control.finish(),
+            Some(Loaded::Loading(waiting)) => return waiting.push(command),
+            None => return self.load(&mut sounds, key, vec![command]),
+        };
+        drop(sounds);
+        self.shared.start(command, sound);
+    }
+
+    /// Decode a sound ahead of its first use, while there is room to keep it.
+    pub fn preload(&self, asset: &str, looping: bool) {
+        let key = (asset.to_owned(), looping);
+        let mut sounds = lock(&self.shared.sounds);
+        let room = sounds.bytes < self.shared.clip_budget.load(Ordering::Relaxed);
+        if self.shared.audible && room && sounds.get(&key).is_none() {
+            self.load(&mut sounds, key, Vec::new());
         }
     }
 
-    /// Keep decoded sounds up to `bytes`; sounds no voice plays are dropped
-    /// first.
+    fn load(&self, sounds: &mut Sounds, key: Key, waiting: Vec<PlayCommand>) {
+        sounds.insert(key.clone(), Loaded::Loading(waiting));
+        if let Some(files) = &self.files {
+            // The loaders end only after this sender is gone.
+            let _ = files.send(key);
+        }
+    }
+
+    /// Keep decoded sounds up to `bytes`.
     pub fn set_clip_budget(&self, bytes: usize) {
         self.shared.clip_budget.store(bytes, Ordering::Relaxed);
+        lock(&self.shared.sounds).trim(bytes);
     }
 
-    /// The game ticked: voices keep playing.
+    /// Mix at most this many sounds at once.
+    pub fn set_most_heard(&self, count: usize) {
+        self.shared.handle.set_most_heard(count);
+    }
+
+    /// The game ticked: sounds go on. Once ticked, the engine holds them
+    /// whenever the ticks stop for long.
     pub fn tick(&self) {
-        let now = self.started.elapsed().as_millis() as u64;
+        let now = self.shared.started.elapsed().as_millis() as u64;
         self.shared.last_tick.store(now, Ordering::Relaxed);
-        self.shared.held.store(false, Ordering::Relaxed);
+        self.shared.handle.hold(false);
+        self.shared.handle.sweep();
+    }
+
+    /// Silence every sound where it is, until the next [`tick`](Self::tick).
+    pub fn hold(&self) {
+        self.shared.handle.hold(true);
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.shared.handle.is_held()
+    }
+
+    pub fn stats(&self) -> MixerStats {
+        self.shared.handle.stats()
     }
 }
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
-        let _ = self.commands.send(Command::Shutdown);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        self.shared.closing.store(true, Ordering::Release);
+        self.files = None;
+        self.streams = None;
+        let _ = self.device.send(DeviceEvent::Close);
+        for service in self.services.drain(..) {
+            let _ = service.join();
         }
     }
 }
 
-fn audio_thread(
-    inbox: Receiver<Command>,
-    shared: Arc<Shared>,
-    started: Instant,
-    audible: bool,
-    ctx: &TaskContext,
-) {
-    profiling::set_thread_name("Pulsar-Audio");
-    ctx.set_phase("Playing");
-    // The stream is created and dropped on this thread: it is not `Send`
-    // everywhere.
-    let stream = audible
-        .then(rodio::OutputStreamBuilder::open_default_stream)
-        .and_then(|opened| match opened {
-            Ok(mut stream) => {
-                stream.log_on_drop(false);
-                tracing::info!("audio: output device open");
-                Some(stream)
-            }
-            Err(error) => {
-                tracing::warn!("audio: no output device, sounds are silent: {error}");
-                None
-            }
-        });
-    let mut clips: HashMap<String, Option<Arc<Clip>>> = HashMap::new();
-    loop {
-        ctx.set_idle(true);
-        let command = inbox.recv_timeout(Duration::from_millis(100));
-        ctx.set_idle(false);
-        ctx.heartbeat();
-        let silence = started.elapsed().saturating_sub(Duration::from_millis(
-            shared.last_tick.load(Ordering::Relaxed),
-        ));
-        if silence > HOLD_AFTER {
-            shared.held.store(true, Ordering::Relaxed);
-        }
-        match command {
-            Ok(Command::Play(play)) => {
-                profiling::profile_scope!("Audio::Play");
-                let clip = clips
-                    .entry(play.asset.clone())
-                    .or_insert_with(|| load(&play.asset).map(Arc::new))
-                    .clone();
-                match (clip, stream.as_ref()) {
-                    (Some(clip), Some(stream)) => {
-                        tracing::info!(
-                            "audio: playing {} ({:.1} s{})",
-                            play.asset,
-                            clip.frames() as f32 / clip.sample_rate.max(1) as f32,
-                            if play.looping { ", looping" } else { "" }
-                        );
-                        stream.mixer().add(Voice::new(
-                            clip,
-                            play.control,
-                            Arc::clone(&shared.held),
-                            play.looping,
-                            play.pitch,
-                            play.fade_seconds,
-                        ));
-                    }
-                    _ => play.control.finish(),
-                }
-                trim(&mut clips, shared.clip_budget.load(Ordering::Relaxed));
-            }
-            Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) => {}
-        }
-        if ctx.is_cancelled() {
-            break;
-        }
-    }
-}
-
-/// Drop decoded sounds nothing is playing while the cache is over `budget`.
-fn trim(clips: &mut HashMap<String, Option<Arc<Clip>>>, budget: usize) {
-    let mut held: usize = clips.values().flatten().map(|clip| clip.bytes()).sum();
-    if held <= budget {
-        return;
-    }
-    clips.retain(|_, clip| match clip {
-        Some(clip) if held > budget && Arc::strong_count(clip) == 1 => {
-            held -= clip.bytes();
-            false
-        }
-        _ => true,
-    });
-}
+// ── Files ───────────────────────────────────────────────────────────────────
 
 /// The file an authored reference names.
 fn resolve(asset: &str) -> PathBuf {
@@ -213,61 +347,365 @@ fn resolve(asset: &str) -> PathBuf {
     }
 }
 
-/// Read and decode a whole sound. A failure is logged once (the cache keeps
-/// the miss).
-fn load(asset: &str) -> Option<Clip> {
-    profiling::profile_scope!("Audio::Decode");
+/// Open the sound file `asset` names, through the virtual file system
+/// (packaged games too).
+pub fn open(asset: &str) -> Result<SoundReader, String> {
     let path = resolve(asset);
-    let bytes = match engine_fs::virtual_fs::read_file(&path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            tracing::warn!("audio: cannot read '{}': {error}", path.display());
-            return None;
-        }
-    };
-    decode(bytes)
-        .map_err(|error| tracing::warn!("audio: cannot decode '{}': {error}", path.display()))
-        .ok()
+    let named = |error: String| format!("'{}': {error}", path.display());
+    let file = engine_fs::virtual_fs::open_read(&path).map_err(|e| named(e.to_string()))?;
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    SoundReader::open(file, extension).map_err(named)
 }
 
-/// Decode a WAV, Ogg Vorbis, MP3 or FLAC file held in memory.
-pub fn decode(bytes: Vec<u8>) -> Result<Clip, String> {
-    let decoder =
-        rodio::Decoder::try_from(Cursor::new(bytes)).map_err(|error| error.to_string())?;
-    let channels = decoder.channels();
-    let sample_rate = decoder.sample_rate();
-    let samples: Vec<f32> = decoder.collect();
-    if samples.is_empty() {
-        return Err("the file holds no samples".to_owned());
+fn play_long(
+    shared: &Shared,
+    streams: Option<&Sender<(String, StreamFeeder)>>,
+    command: PlayCommand,
+) {
+    let asset = command.asset.clone();
+    let (reader, feeder) = stream(command.start.looping, {
+        let asset = asset.clone();
+        move || open(&asset)
+    });
+    // Without its feeder the sound would wait for ever.
+    match streams.map(|streams| streams.send((asset, feeder))) {
+        Some(Ok(())) => shared.start(command, Sound::Stream(reader)),
+        _ => command.control.finish(),
     }
-    Ok(Clip {
-        samples,
-        channels,
-        sample_rate,
+}
+
+fn load_thread(
+    shared: &Shared,
+    wanted: &Mutex<Receiver<Key>>,
+    streams: Option<&Sender<(String, StreamFeeder)>>,
+    ctx: &TaskContext,
+) {
+    loop {
+        ctx.heartbeat();
+        ctx.set_idle(true);
+        let key = lock(wanted).recv_timeout(IDLE);
+        ctx.set_idle(false);
+        let key = match key {
+            Ok(key) => key,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        if shared.closing() {
+            return;
+        }
+        profiling::profile_scope!("Audio::Load");
+        let loaded = load(&key, shared.audible).unwrap_or_else(|error| {
+            tracing::warn!("audio: cannot play {error}");
+            Loaded::Failed
+        });
+        let mut sounds = lock(&shared.sounds);
+        let waiting = match sounds.get(&key) {
+            Some(Loaded::Loading(waiting)) => std::mem::take(waiting),
+            _ => Vec::new(),
+        };
+        for command in waiting {
+            match &loaded {
+                Loaded::Whole(clip) => shared.start(command, Sound::Clip(Arc::clone(clip))),
+                Loaded::Unheard(frames) => shared.start(command, Sound::Silence(*frames)),
+                Loaded::Long => play_long(shared, streams, command),
+                Loaded::Failed | Loaded::Loading(_) => command.control.finish(),
+            }
+        }
+        sounds.insert(key, loaded);
+        sounds.trim(shared.clip_budget.load(Ordering::Relaxed));
+    }
+}
+
+fn load((asset, looping): &Key, audible: bool) -> Result<Loaded, String> {
+    let reader = open(asset)?;
+    let info = reader.info();
+    if !audible {
+        // A length the file does not tell counts as a second.
+        return Ok(Loaded::Unheard(info.frames.unwrap_or(RATE.into())));
+    }
+    if info.seconds().is_none_or(|seconds| seconds > WHOLE_SECONDS) {
+        return Ok(Loaded::Long);
+    }
+    let clip = reader
+        .read_all(*looping)
+        .map_err(|error| format!("'{asset}': {error}"))?;
+    Ok(Loaded::Whole(Arc::new(clip)))
+}
+
+fn stream_thread(new: &Receiver<(String, StreamFeeder)>, ctx: &TaskContext) {
+    let mut streams: Vec<(String, StreamFeeder)> = Vec::new();
+    let mut busy = false;
+    loop {
+        ctx.heartbeat();
+        // One piece of each in turn, so a slow file holds up the others for
+        // no more than a piece; then wait for the mixer to use some.
+        let wait = match (busy, streams.is_empty()) {
+            (true, _) => Duration::ZERO,
+            (false, false) => STREAM_CHECK,
+            (false, true) => IDLE,
+        };
+        ctx.set_idle(!busy);
+        match new.recv_timeout(wait) {
+            Ok(stream) => streams.push(stream),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        ctx.set_idle(false);
+        busy = false;
+        streams.retain_mut(|(asset, feeder)| match feeder.feed() {
+            Ok(StreamStep::Fed) => {
+                busy = true;
+                true
+            }
+            Ok(StreamStep::Full) => true,
+            Ok(StreamStep::Closed) => false,
+            Err(error) => {
+                tracing::warn!("audio: '{asset}' stopped: {error}");
+                false
+            }
+        });
+    }
+}
+
+// ── The device ──────────────────────────────────────────────────────────────
+
+/// An open output. Dropping it closes the device.
+struct Device {
+    _stream: cpal::Stream,
+    name: String,
+}
+
+/// The system's default output and its name.
+fn default_device() -> Result<(cpal::Device, String), String> {
+    let device = cpal::default_host()
+        .default_output_device()
+        .ok_or("the system has none")?;
+    let name = device.name().unwrap_or_else(|_| "unnamed".to_owned());
+    Ok((device, name))
+}
+
+fn open_device(shared: &Arc<Shared>, failed: &Sender<DeviceEvent>) -> Result<Device, String> {
+    let (device, name) = default_device()?;
+    let config = device
+        .default_output_config()
+        .map_err(|error| error.to_string())?;
+    use cpal::SampleFormat as Format;
+    let build = match config.sample_format() {
+        Format::F32 => build_stream::<f32>,
+        Format::F64 => build_stream::<f64>,
+        Format::I8 => build_stream::<i8>,
+        Format::I16 => build_stream::<i16>,
+        Format::I24 => build_stream::<cpal::I24>,
+        Format::I32 => build_stream::<i32>,
+        Format::U8 => build_stream::<u8>,
+        Format::U16 => build_stream::<u16>,
+        Format::U32 => build_stream::<u32>,
+        other => return Err(format!("'{name}' takes {other} samples")),
+    };
+    let stream = build(&device, &config.config(), shared, failed.clone())
+        .map_err(|error| error.to_string())?;
+    stream.play().map_err(|error| error.to_string())?;
+    tracing::info!(
+        "audio: playing on '{name}', {} channels at {} Hz",
+        config.channels(),
+        config.sample_rate().0
+    );
+    Ok(Device {
+        _stream: stream,
+        name,
     })
 }
 
+/// Samples converted at a time for a device that does not take `f32`.
+const CONVERT: usize = 1024;
+
+fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    shared: &Arc<Shared>,
+    failed: Sender<DeviceEvent>,
+) -> Result<cpal::Stream, cpal::BuildStreamError> {
+    let channels = usize::from(config.channels.max(1));
+    let mut output = Output::new(config.sample_rate.0, channels);
+    let shared = Arc::clone(shared);
+    let mut mixed = vec![0.0f32; CONVERT / channels * channels];
+    device.build_output_stream(
+        config,
+        move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
+            profiling::profile_scope!("Audio::Mix");
+            // Taken by another thread only while a device is being replaced.
+            let mut mixer = match shared.mixer.try_lock() {
+                Ok(mixer) => mixer,
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => return out.fill(T::from_sample(0.0)),
+            };
+            for piece in out.chunks_mut(mixed.len().max(1)) {
+                let mixed = &mut mixed[..piece.len()];
+                output.fill(&mut mixer, mixed);
+                for (out, sample) in piece.iter_mut().zip(mixed) {
+                    *out = T::from_sample(*sample);
+                }
+            }
+        },
+        move |error| {
+            let _ = failed.send(DeviceEvent::Failed(error));
+        },
+        None,
+    )
+}
+
+/// Keeps an output open while there is one to open, and the sounds' time
+/// going while there is not.
+fn device_thread(
+    shared: &Arc<Shared>,
+    events: &Receiver<DeviceEvent>,
+    failed: &Sender<DeviceEvent>,
+    ctx: &TaskContext,
+) {
+    let mut device: Option<Device> = None;
+    let mut retry = DEVICE_CHECK;
+    let mut check = Instant::now();
+    let mut silence = Silence::new();
+    loop {
+        ctx.heartbeat();
+        if shared.audible && Instant::now() >= check {
+            let gone = device
+                .as_ref()
+                .is_some_and(|open| default_device().is_ok_and(|(_, name)| name != open.name));
+            if gone {
+                tracing::info!("audio: the system's output changed");
+                device = None;
+            }
+            if device.is_none() {
+                match open_device(shared, failed) {
+                    Ok(open) => {
+                        device = Some(open);
+                        retry = DEVICE_CHECK;
+                    }
+                    Err(error) => {
+                        if retry == DEVICE_CHECK {
+                            tracing::warn!("audio: no output, sounds are silent: {error}");
+                        }
+                        retry = (retry * 2).min(DEVICE_RETRY);
+                    }
+                }
+            }
+            check = Instant::now()
+                + if device.is_some() {
+                    DEVICE_CHECK
+                } else {
+                    retry
+                };
+        }
+        ctx.set_phase(if device.is_some() {
+            "Playing"
+        } else {
+            "No output"
+        });
+
+        if device.is_some() {
+            silence.restart();
+        } else {
+            silence.pass(&mut lock(&shared.mixer));
+        }
+        let wait = if device.is_some() {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(10)
+        };
+        ctx.set_idle(true);
+        let event = events.recv_timeout(wait);
+        ctx.set_idle(false);
+        match event {
+            Ok(DeviceEvent::Failed(error)) => {
+                // One left over from a device already replaced only costs a
+                // reopening.
+                tracing::warn!("audio: the output failed, reopening: {error}");
+                device = None;
+                retry = DEVICE_CHECK;
+                check = Instant::now();
+            }
+            Ok(DeviceEvent::Close) | Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+
+        let last = shared.last_tick.load(Ordering::Relaxed);
+        if last != NEVER
+            && shared
+                .started
+                .elapsed()
+                .saturating_sub(Duration::from_millis(last))
+                > HOLD_AFTER
+        {
+            shared.handle.hold(true);
+        }
+    }
+}
+
+/// The clock sounds run on while no device asks for them.
+struct Silence {
+    since: Instant,
+    blocks: u64,
+}
+
+impl Silence {
+    /// More is not caught up on (the machine slept).
+    const CATCH_UP: u64 = RATE as u64 / BLOCK as u64;
+
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            blocks: 0,
+        }
+    }
+
+    fn restart(&mut self) {
+        *self = Self::new();
+    }
+
+    fn pass(&mut self, mixer: &mut Mixer) {
+        let due = (self.since.elapsed().as_secs_f64() * f64::from(RATE) / BLOCK as f64) as u64;
+        if due - self.blocks > Self::CATCH_UP {
+            return self.restart();
+        }
+        for _ in self.blocks..due {
+            mixer.pass();
+        }
+        self.blocks = due;
+    }
+}
+
 #[cfg(test)]
-mod cache_tests {
+mod tests {
     use super::*;
 
+    fn whole(frames: usize) -> Loaded {
+        Loaded::Whole(Arc::new(Clip::new(&[&vec![0.1; frames]])))
+    }
+
+    fn key(name: &str) -> Key {
+        (name.to_owned(), false)
+    }
+
     #[test]
-    fn the_cache_drops_idle_sounds_over_its_budget_and_keeps_playing_ones() {
-        let clip = || {
-            Some(Arc::new(Clip {
-                samples: vec![0.0; 1000],
-                channels: 1,
-                sample_rate: 48_000,
-            }))
+    fn over_its_budget_the_cache_drops_the_longest_unused_and_keeps_what_plays() {
+        let mut sounds = Sounds::default();
+        for name in ["playing", "old", "used"] {
+            sounds.insert(key(name), whole(1000));
+        }
+        let one = sounds.bytes / 3;
+        let playing = match sounds.get(&key("playing")) {
+            Some(Loaded::Whole(clip)) => Arc::clone(clip),
+            _ => unreachable!(),
         };
-        let playing = clip();
-        let mut clips = HashMap::from([
-            ("idle".to_owned(), clip()),
-            ("playing".to_owned(), playing.clone()),
-        ]);
-        trim(&mut clips, usize::MAX);
-        assert_eq!(clips.len(), 2);
-        trim(&mut clips, 0);
-        assert_eq!(clips.keys().collect::<Vec<_>>(), ["playing"]);
+        sounds.get(&key("used"));
+        sounds.trim(2 * one);
+        assert!(sounds.get(&key("old")).is_none());
+        assert!(sounds.get(&key("used")).is_some());
+        sounds.trim(0);
+        assert_eq!(sounds.entries.len(), 1);
+        drop(playing);
+        sounds.trim(0);
+        assert_eq!((sounds.entries.len(), sounds.bytes), (0, 0));
     }
 }
