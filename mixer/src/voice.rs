@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use crate::desk::Wave;
 use crate::stream::StreamReader;
 use crate::{BLOCK, Clip, RATE};
 
@@ -32,11 +33,11 @@ impl StereoGain {
 /// The slowest and fastest a sound plays.
 pub const PITCH: std::ops::RangeInclusive<f32> = 0.05..=4.0;
 
-fn load(bits: &AtomicU32) -> f32 {
+pub(crate) fn load(bits: &AtomicU32) -> f32 {
     f32::from_bits(bits.load(Ordering::Relaxed))
 }
 
-fn store(bits: &AtomicU32, value: f32) {
+pub(crate) fn store(bits: &AtomicU32, value: f32) {
     bits.store(value.to_bits(), Ordering::Relaxed);
 }
 
@@ -48,6 +49,8 @@ pub struct VoiceControl {
     right: AtomicU32,
     pitch: AtomicU32,
     priority: AtomicU32,
+    /// The bus it plays into, by its id.
+    bus: AtomicU32,
     /// Seconds the end fades over.
     stop_fade: AtomicU32,
     stopping: AtomicBool,
@@ -64,6 +67,7 @@ impl VoiceControl {
             right: AtomicU32::new(gain.right.to_bits()),
             pitch: AtomicU32::new(pitch.to_bits()),
             priority: AtomicU32::new(priority.to_bits()),
+            bus: AtomicU32::new(0),
             stop_fade: AtomicU32::new(0),
             stopping: AtomicBool::new(false),
             finished: AtomicBool::new(false),
@@ -102,6 +106,16 @@ impl VoiceControl {
     /// audible than are mixed.
     pub fn set_priority(&self, priority: f32) {
         store(&self.priority, priority);
+    }
+
+    /// Play into the bus `id` ([`BusControl::new`](crate::BusControl::new)),
+    /// or into the desk's first while there is no such bus.
+    pub fn set_bus(&self, id: u32) {
+        self.bus.store(id, Ordering::Relaxed);
+    }
+
+    pub fn bus(&self) -> u32 {
+        self.bus.load(Ordering::Relaxed)
     }
 
     /// What the sound is ranked by when more are audible than are mixed.
@@ -169,12 +183,12 @@ pub struct Start {
 const RAMP: f32 = 0.012;
 
 /// The largest change of level per block for a full swing over `seconds`.
-fn per_block(seconds: f32) -> f32 {
+pub(crate) fn per_block(seconds: f32) -> f32 {
     let seconds = if seconds.is_finite() { seconds } else { 0.0 };
     BLOCK as f32 / (seconds.max(RAMP) * RATE as f32)
 }
 
-fn approach(current: f32, target: f32, step: f32) -> f32 {
+pub(crate) fn approach(current: f32, target: f32, step: f32) -> f32 {
     if (target - current).abs() <= step {
         target
     } else {
@@ -212,6 +226,8 @@ pub struct Voice {
     /// Frames of the sound played; a loop counts on.
     position: f64,
     now: Moment,
+    /// The bus it is in: one it is to change is left silent first.
+    pub(crate) bus: u32,
     /// Chosen to be heard.
     pub(crate) heard: bool,
     begun: bool,
@@ -263,6 +279,7 @@ impl Voice {
                 fade: if start.fade_in > RAMP { 0.0 } else { 1.0 },
                 level: 0.0,
             },
+            bus: control.bus(),
             control,
             sound,
             start,
@@ -282,6 +299,15 @@ impl Voice {
         }
     }
 
+    /// Go where the game wants the sound. Whether it is there.
+    pub(crate) fn follow_bus(&mut self) -> bool {
+        let wanted = self.control.bus();
+        if !self.begun || self.now.level <= 0.0 {
+            self.bus = wanted;
+        }
+        self.bus == wanted
+    }
+
     fn at_end(&self) -> bool {
         match self.length() {
             Some(0) => true,
@@ -291,7 +317,7 @@ impl Voice {
     }
 
     /// Play one block, added to `mix` when the voice is heard.
-    pub(crate) fn play(&mut self, mix: &mut [[f32; BLOCK]; 2], scratch: &mut Scratch) -> Step {
+    pub(crate) fn play(&mut self, mix: &mut Wave, scratch: &mut Scratch) -> Step {
         let step = self.advance(mix, scratch);
         self.control
             .mixed
@@ -305,7 +331,7 @@ impl Voice {
         step
     }
 
-    fn advance(&mut self, mix: &mut [[f32; BLOCK]; 2], scratch: &mut Scratch) -> Step {
+    fn advance(&mut self, mix: &mut Wave, scratch: &mut Scratch) -> Step {
         let stopping = self.control.is_stopping();
         if !self.begun {
             // The first block has nothing to come from.

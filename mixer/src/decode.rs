@@ -14,7 +14,7 @@ use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
-use crate::{Clip, RATE};
+use crate::{Clip, Loudness, RATE, Reading};
 
 /// A file to read a sound from.
 pub trait SoundFile: Read + Seek + Send + 'static {}
@@ -81,6 +81,9 @@ pub struct Overview {
     /// (the last may be shorter).
     pub levels: Vec<[f32; 2]>,
     pub seconds: f64,
+    /// How loud it is to people. `None` for a file at a rate the standard
+    /// does not cover.
+    pub loudness: Option<Reading>,
 }
 
 impl Overview {
@@ -280,8 +283,15 @@ impl SoundReader {
         let mut levels: Vec<[f32; 2]> = Vec::new();
         let (mut level, mut frames) = ([0.0f32; 2], 0u64);
         let mut wave: [Vec<f32>; 2] = Default::default();
+        let mut loudness = Loudness::new(self.info.file_rate, self.info.channels).ok();
         while self.read(&mut wave) {
             let [left, right] = &wave;
+            if let Some(loudness) = &mut loudness {
+                match self.info.channels {
+                    1 => loudness.add(left.iter().copied()),
+                    _ => loudness.add(left.iter().zip(right).flat_map(|(l, r)| [*l, *r])),
+                }
+            }
             for (i, sample) in left.iter().enumerate() {
                 for sample in [Some(sample), right.get(i)].into_iter().flatten() {
                     level = [level[0].min(*sample), level[1].max(*sample)];
@@ -299,6 +309,7 @@ impl SoundReader {
         Overview {
             levels,
             seconds: frames as f64 / f64::from(self.info.file_rate.max(1)),
+            loudness: loudness.map(|loudness| loudness.read()),
         }
     }
 

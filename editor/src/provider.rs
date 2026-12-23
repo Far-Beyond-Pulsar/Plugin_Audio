@@ -1,4 +1,4 @@
-//! The sound file types and the tab they open in.
+//! The sound and mixer file types and the tabs they open in.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,11 +11,13 @@ use rust_i18n::t;
 use ui::IconName;
 use ui::dock::PanelView;
 
+use crate::mixer::MixerPanel;
 use crate::panel::SoundPanel;
 
 /// The provider's id.
 pub const PROVIDER: &str = "com.pulsar.audio";
 const EDITOR: &str = "sound";
+const MIXER: &str = "audio-mixer";
 
 pub struct SoundProvider;
 
@@ -40,31 +42,57 @@ impl BuiltinEditorProvider for SoundProvider {
                 creation_directory: None,
                 cook: copy_file_for_cook,
             })
+            .chain([FileTypeDefinition {
+                id: FileTypeId::new(audio_component::mixer::EXTENSION),
+                extension: audio_component::mixer::EXTENSION.to_string(),
+                display_name: t!("Audio.Mixer.File").to_string(),
+                icon: IconName::ControlSlider,
+                color: gpui::rgb(0x3AA7D9).into(),
+                structure: FileStructure::Standalone,
+                default_content: serde_json::to_value(audio_component::mixer::MixerFile::default())
+                    .unwrap_or_default(),
+                categories: vec![t!("Audio.Category").to_string()],
+                creation_directory: Some("audio".to_string()),
+                cook: copy_file_for_cook,
+            }])
             .collect()
     }
 
     fn editors(&self) -> Vec<EditorMetadata> {
-        vec![EditorMetadata {
+        let mixer = EditorMetadata {
+            id: EditorId::new(MIXER),
+            display_name: t!("Audio.Mixer.Editor").to_string(),
+            supported_file_types: vec![FileTypeId::new(audio_component::mixer::EXTENSION)],
+        };
+        let sound = EditorMetadata {
             id: EditorId::new(EDITOR),
             display_name: t!("Audio.Editor").to_string(),
             supported_file_types: audio_component::SoundAssetPath::EXTENSIONS
                 .iter()
                 .map(|extension| FileTypeId::new(*extension))
                 .collect(),
-        }]
+        };
+        vec![sound, mixer]
     }
 
     fn can_handle(&self, editor_id: &EditorId) -> bool {
-        editor_id.as_str() == EDITOR
+        [EDITOR, MIXER].contains(&editor_id.as_str())
     }
 
     fn create_editor(
         &self,
         file_path: PathBuf,
         _: &EditorContext,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> Result<Arc<dyn PanelView>, PluginError> {
+        let is_mixer = file_path.extension().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case(audio_component::mixer::EXTENSION)
+        });
+        if is_mixer {
+            let panel = cx.new(|cx| MixerPanel::of_file(&file_path, window, cx));
+            return Ok(Arc::new(panel));
+        }
         Ok(Arc::new(cx.new(|cx| SoundPanel::new(file_path, cx))))
     }
 }

@@ -61,6 +61,16 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         paused: audio_component::system::paused,
     });
 
+    // Sessions play through a mixer file as it is saved.
+    #[cfg(feature = "playback")]
+    p.add(
+        engine_backend::scene::game_hooks::AssetChangedRegistration {
+            origin: p.origin(),
+            name: "audio.mixer",
+            on_changed: |_, path| usize::from(audio_component::mixer::file_changed(path)),
+        },
+    );
+
     // The `audio::` functions of scripts and Blueprints.
     p.add(pulsar_world_registry::ScriptFunctionsRegistration {
         origin: p.origin(),
@@ -70,7 +80,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
 
     // ── Settings ────────────────────────────────────────────────────────────
 
-    // The project's `audio` settings (volumes, falloff, limits).
+    // The project's `audio` settings (its mixer, falloff, limits).
     p.add(pulsar_settings::project::ProjectSettingsRegistration {
         origin: p.origin(),
         name: "audio.mix",
@@ -85,6 +95,19 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         id: audio_editor::PROVIDER,
         create: || std::sync::Arc::new(audio_editor::SoundProvider),
+    });
+
+    // The mixer, and what plays through it.
+    #[cfg(feature = "editor")]
+    p.add(ui_shell::editor_tools::EditorToolRegistration {
+        origin: p.origin(),
+        id: "tool.audio_mixer",
+        label: audio_editor::mixer::tool_label,
+        icon: ui::IconName::ControlSlider,
+        order: 55,
+        open: audio_editor::mixer::open,
+        is_open: Some(audio_editor::mixer::is_open),
+        init: None,
     });
 
     #[cfg(feature = "gpu")]

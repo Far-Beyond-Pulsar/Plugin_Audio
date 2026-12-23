@@ -11,13 +11,13 @@
 //! object that is destroyed in the same script still plays. The functions
 //! that play a sound with no component ([`crate::natives`]) ask the same way.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use engine_class_derive::{engine_class, world_component};
 use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Entity, World};
 
-use crate::settings::Bus;
+use crate::mixer::{AMBIENCE, BusName, EFFECTS, INTERFACE};
 
 /// The class names scripts and level files use.
 pub const AUDIO_SOURCE_CLASS_NAME: &str = "AudioSourceComponent";
@@ -43,6 +43,9 @@ pub struct AudioSourceComponent {
     pub sound_asset: SoundAssetPath,
     #[property(min = 0.0, max = 4.0, step = 0.05, category = "Sound")]
     pub volume: f32,
+    /// The bus of the project's mixer it plays into.
+    #[property(category = "Sound")]
+    pub bus: BusName,
     /// Playback speed and pitch: 2 is an octave up and half as long.
     #[property(min = 0.05, max = 4.0, step = 0.05, category = "Sound")]
     pub pitch: f32,
@@ -69,6 +72,7 @@ impl Default for AudioSourceComponent {
             enabled: true,
             sound_asset: SoundAssetPath::default(),
             volume: 1.0,
+            bus: EFFECTS.into(),
             pitch: 1.0,
             looping: true,
             play_on_start: true,
@@ -93,6 +97,9 @@ pub struct AmbientSoundComponent {
     pub sound_asset: SoundAssetPath,
     #[property(min = 0.0, max = 4.0, step = 0.05, category = "Sound")]
     pub volume: f32,
+    /// The bus of the project's mixer it plays into.
+    #[property(category = "Sound")]
+    pub bus: BusName,
     /// Start when the game starts.
     #[property(category = "Sound")]
     pub play_on_start: bool,
@@ -117,6 +124,7 @@ impl Default for AmbientSoundComponent {
             enabled: true,
             sound_asset: SoundAssetPath::default(),
             volume: 0.5,
+            bus: AMBIENCE.into(),
             play_on_start: true,
             fade_in: 2.0,
             priority: 1.0,
@@ -138,6 +146,9 @@ pub struct SoundEffectComponent {
     pub sound_asset: SoundAssetPath,
     #[property(min = 0.0, max = 4.0, step = 0.05, category = "Sound")]
     pub volume: f32,
+    /// The bus of the project's mixer it plays into.
+    #[property(category = "Sound")]
+    pub bus: BusName,
     #[property(min = 0.05, max = 4.0, step = 0.05, category = "Sound")]
     pub pitch: f32,
     /// How many times as loud as it is the sound counts when more sounds are
@@ -152,6 +163,7 @@ impl Default for SoundEffectComponent {
             enabled: true,
             sound_asset: SoundAssetPath::default(),
             volume: 1.0,
+            bus: INTERFACE.into(),
             pitch: 1.0,
             priority: 1.0,
         }
@@ -196,6 +208,20 @@ pub enum AudioRequest {
         handle: i64,
         pitch: f32,
     },
+    SetBus {
+        handle: i64,
+        bus: String,
+    },
+}
+
+/// What scripts want of the project's mixer. Buses and mixes are kept by
+/// their names in lower case.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Wanted {
+    /// The volumes of buses, times their faders: a player's settings.
+    pub volumes: BTreeMap<String, f32>,
+    /// The saved mixes that are on.
+    pub mixes: BTreeSet<String>,
 }
 
 /// A sound as it was when it was asked for.
@@ -208,8 +234,8 @@ pub struct Sound {
     pub looping: bool,
     pub fade_in: f32,
     pub place: Place,
-    /// Which of the project's volumes it plays at.
-    pub bus: Bus,
+    /// The name of the bus it plays into.
+    pub bus: String,
 }
 
 /// Where a sound is.
@@ -239,6 +265,9 @@ pub struct AudioRequests {
     last_handle: i64,
     /// The handles whose sounds have not ended.
     playing: HashSet<i64>,
+    wanted: Wanted,
+    /// `wanted` is not what the audio system took last.
+    wants: bool,
 }
 
 fn requests_entity(world: &World) -> Option<Entity> {
@@ -284,9 +313,46 @@ impl AudioRequests {
                 Some(sound) => sound.pitch = pitch,
                 None => self.queue.push(request),
             },
+            AudioRequest::SetBus {
+                handle,
+                bus: ref name,
+            } => match self.asked(handle) {
+                Some(sound) => sound.bus.clone_from(name),
+                None => self.queue.push(request),
+            },
             _ => self.queue.push(request),
         }
     }
+}
+
+/// What scripts want of the mixer now.
+pub fn wanted(world: &World) -> Option<&Wanted> {
+    requests_entity(world)
+        .and_then(|entity| world.get::<AudioRequests>(entity))
+        .map(|requests| &requests.wanted)
+}
+
+/// Change what scripts want of the mixer.
+pub fn want(world: &mut World, change: impl FnOnce(&mut Wanted)) {
+    with_requests(world, |requests| {
+        change(&mut requests.wanted);
+        requests.wants = true;
+    });
+}
+
+/// What scripts want of the mixer, when it changed since it was last taken.
+#[cfg(feature = "playback")]
+pub(crate) fn take_wanted(world: &mut World) -> Option<Wanted> {
+    let waiting = requests_entity(world)
+        .and_then(|entity| world.get::<AudioRequests>(entity))
+        .is_some_and(|requests| requests.wants);
+    if !waiting {
+        return None;
+    }
+    with_requests(world, |requests| {
+        requests.wants = false;
+        requests.wanted.clone()
+    })
 }
 
 /// Queue `request` for the audio system.
@@ -349,10 +415,18 @@ pub fn position_of(world: &World, instance: Entity) -> [f64; 3] {
         .unwrap_or_default()
 }
 
+/// The name of the object a component instance belongs to.
+#[cfg(feature = "playback")]
+pub(crate) fn name_of(world: &World, instance: Entity) -> Option<String> {
+    let owner = attachments::object_of(world, instance);
+    let name = world.get::<pulsar_scene_model::components::Name>(owner)?;
+    Some(name.0.clone())
+}
+
 impl AudioSourceComponent {
     pub fn sound(&self, world: &World, instance: Entity) -> Sound {
         Sound {
-            bus: Bus::Source,
+            bus: self.bus.0.clone(),
             asset: self.sound_asset.0.clone(),
             volume: self.volume,
             pitch: self.pitch,
@@ -371,7 +445,7 @@ impl AudioSourceComponent {
 impl AmbientSoundComponent {
     pub fn sound(&self, world: &World, instance: Entity) -> Sound {
         Sound {
-            bus: Bus::Ambient,
+            bus: self.bus.0.clone(),
             asset: self.sound_asset.0.clone(),
             volume: self.volume,
             pitch: 1.0,
@@ -390,7 +464,7 @@ impl AmbientSoundComponent {
 impl SoundEffectComponent {
     pub fn sound(&self, _world: &World, _instance: Entity) -> Sound {
         Sound {
-            bus: Bus::Effect,
+            bus: self.bus.0.clone(),
             asset: self.sound_asset.0.clone(),
             volume: self.volume,
             pitch: self.pitch,

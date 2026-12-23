@@ -6,7 +6,7 @@
 | `AmbientSoundComponent` | a looping bed, everywhere or within a radius that fades out | green speaker in rings |
 | `SoundEffectComponent` | a sound with no position, played by `play` | gold speaker with a spark |
 
-Each has `play` and `stop` Blueprint methods and a `priority` (default 1). A call queues a request in the world, which
+Each has `play` and `stop` Blueprint methods, a `priority` (default 1) and the `bus` of the mixer it plays into. A call queues a request in the world, which
 the `pulsar.audio.update` system takes on the next tick, so a sound outlives an object destroyed by the same script.
 The listener is the session's `ViewPose`. The editor's own, unplayed world is silent.
 
@@ -19,8 +19,36 @@ The listener is the session's `ViewPose`. The editor's own, unplayed world is si
 | `stop_sound` | stops it, fading out over `fade` seconds |
 | `set_sound_volume`, `set_sound_pitch` | change it, also before it is first heard |
 | `is_sound_playing` | whether it has yet to end |
+| `set_sound_bus` | the bus it plays into; it fades out before it changes, so nothing clicks |
 
 An input a Blueprint leaves empty is 0, so the play nodes take only what means something at 0.
+
+## The mixer
+
+A `.mixer` file (JSON, `component/src/mixer.rs`) named by the project's `Mixer` audio setting. A project with none has
+the default one: Master with Music, Effects, Ambience, Voice and Interface playing into it, speech that lowers music, and
+the saved mix `Paused`. The **Audio Mixer** window makes the project's own from it, and edits it.
+
+- **Buses** play into another, down to the first. Each has a fader (-80 to 12 dB), mute, a cut below and above, three
+  bands of tone and a compressor. What is left at its default costs nothing.
+- **Saved mixes** change buses while the game has them on: volume, cuts, or a pause. Any number can be on, and they add
+  up. `Pause its sounds` holds a bus and what plays into it once the mix has faded in: a pause menu that stops the world
+  and not its own music.
+- **Ducking** lowers one bus while another is heard.
+
+| Node (`audio::`) | What |
+|---|---|
+| `start_mix`, `stop_mix`, `is_mix_on` | saved mixes; they end with the level |
+| `set_bus_volume`, `bus_volume` | a player's own volume for a bus, times its fader; it stays until the game ends |
+
+A bus or mix is known by its name, in any case. A sound on a bus the mixer lacks is heard through the first, with one
+warning.
+
+In the editor, a change is heard in the running game as it is made, before it is saved. The window also shows each
+bus's level, what ducking and compression take from it, the loudness of the whole game (ITU-R BS.1770 / EBU R 128:
+platforms ask for about -24 LUFS on a television), and under **Playing now** every sound with why it is heard or not:
+too far, muted, held by a mix, still loading, or crowded out by louder ones. A game with Rust code of its own plays in a
+library with its own copy of the plugin, so the window neither shows nor changes what it plays.
 
 ## How it plays
 
@@ -28,7 +56,8 @@ An input a Blueprint leaves empty is 0, so the play nodes take only what means s
   locks and waits for nothing while it mixes (`mixer/tests/realtime.rs`). Every sound keeps its place in time, however
   many there are (up to 4,096). Of them the loudest by volume and priority are heard, `Sounds Heard at Once` at most;
   the rest only advance, and come back where they would have been. A sound that is heard keeps its place until another
-  is a quarter louder, so two alike do not take turns.
+  is a quarter louder, so two alike do not take turns. The buses are a `Desk` (`mixer/src/desk.rs`) that the game thread
+  makes whole and hands over; levels and filters glide from the old one to the new.
 - **`component/src/engine.rs`**: the output device (`Pulsar-Audio`), files up to 10 s decoded whole into a cache with a
   budget (`Pulsar-Audio-Load-n`), and longer ones a second or so ahead of what is heard (`Pulsar-Audio-Stream`), each a
   registered service. WAV, Ogg Vorbis, MP3 and FLAC, read through `virtual_fs`, so a packaged game streams from its pak.
@@ -37,9 +66,12 @@ An input a Blueprint leaves empty is 0, so the play nodes take only what means s
 - **A dedicated server** builds without the feature `playback`: the components and the `audio::` nodes are there, and
   what asks for a sound asks nobody.
 - **Pause**: sounds are held as the game is paused, and half a second after its ticks stop for another reason.
-- **`editor/` (`audio_editor`, feature `editor`)**: the tab a sound file opens in: its wave, play, seek, loop, volume.
+- **`editor/` (`audio_editor`, feature `editor`)**: the tab a sound file opens in (its wave, loudness, play, seek,
+  loop, volume), and the mixer (`editor/src/mixer`): one panel, shown by the Audio Mixer window and by a `.mixer`
+  file's tab, which share one document.
 
 `cargo run --release -p audio_mixer --example crowd` measures 1,000 sounds with 256 heard: 4% of one core of a 2.3 GHz
-Xeon at their own pitch, 7.5% when each has another.
+Xeon at their own pitch, 7.5% when each has another. A third argument adds buses with every effect on: 6 of them cost
+about 1.5% more, 64 about 17%.
 
-Not yet: buses and volume groups, reverb, occlusion, sound cues, loudness.
+Not yet: reverb, occlusion, sound cues.

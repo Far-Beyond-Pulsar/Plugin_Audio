@@ -18,6 +18,8 @@ use ui::{
 };
 use ui_common::in_task::InTask as _;
 
+use crate::mixer::decibels;
+
 /// How often the playhead moves.
 const FRAME: Duration = Duration::from_millis(33);
 
@@ -231,12 +233,23 @@ impl SoundPanel {
 
     fn header(&self, cx: &App) -> impl IntoElement {
         let about = match &self.contents {
-            Contents::Sound(info, _) => {
+            Contents::Sound(info, overview) => {
                 let channels = match info.channels {
                     1 => t!("Audio.Mono"),
                     _ => t!("Audio.Stereo"),
                 };
-                format!("{channels}, {} kHz", info.file_rate as f32 / 1000.0)
+                let about = format!("{channels}, {} kHz", info.file_rate as f32 / 1000.0);
+                match overview.loudness {
+                    Some(loudness) => {
+                        let measured = t!(
+                            "Audio.Loudness",
+                            loudness = decibels(loudness.whole),
+                            peak = decibels(loudness.true_peak)
+                        );
+                        format!("{about}. {measured}")
+                    }
+                    None => about,
+                }
             }
             _ => String::new(),
         };

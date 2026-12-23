@@ -24,7 +24,7 @@ gpu = [
 # cargo build -p <this package> --release --features dll
 dll = ["editor", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
 # The editor's registrations. A game links the root without it.
-editor = ["gpu", "playback", "audio_component/editor", "dep:audio_editor", "dep:plugin_manager"]
+editor = ["gpu", "playback", "audio_component/editor", "dep:audio_editor", "dep:plugin_manager", "dep:ui", "dep:ui_shell"]
 
 [dependencies]
 # The plugin library's editor plugin entry point (feature `dll`).
@@ -33,9 +33,11 @@ plugin_editor_api = { workspace = true, optional = true }
 pulsar_plugins = { workspace = true }
 # The plugin's crates.
 audio_component = { path = "component", default-features = false }
-# The editor's sound tab.
+# The editor's sound tab and mixer.
 audio_editor = { workspace = true, optional = true }
 plugin_manager = { workspace = true, optional = true }
+ui = { workspace = true, optional = true }
+ui_shell = { workspace = true, optional = true }
 # The `project.audio` settings' registration.
 pulsar_settings = { workspace = true }
 # The engine seams the plugin registers into.

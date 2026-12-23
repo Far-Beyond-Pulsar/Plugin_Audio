@@ -4,7 +4,7 @@
 # (`pulsar_plugins::installed!`).
 id = "pulsar.audio"
 name = "Audio"
-description = "Sound: positional sources, ambient beds and zones, and sound effects, played on their own audio thread"
+description = "Sound: positional sources, ambient beds and zones, and sound effects, mixed through the project's own buses on their own audio thread"
 enabled_by_default = true
 provides = [
   { id = "pulsar.audio.classes", kind = "class", members = ["AudioSourceComponent", "AmbientSoundComponent", "SoundEffectComponent"], version = 1 },

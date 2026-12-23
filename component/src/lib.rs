@@ -7,6 +7,9 @@
 //! - The system ([`system`]): once a tick, what to start and how loud each
 //!   sound is from the view.
 //! - The engine ([`engine`]): the output device, loading and streaming.
+//! - The project's mixer ([`mixer`]): its buses, saved mixes and ducking, a
+//!   file. What a running session makes of it is `mixing`'s.
+//! - What plays and why it is not heard ([`live`]), for the editor.
 //! - The project's audio settings ([`settings`]).
 //! - The editor's speaker icons ([`icons`]), one image per kind of source.
 //! - The hearing model ([`spatial`]).
@@ -19,6 +22,11 @@ pub mod component;
 pub mod engine;
 #[cfg(feature = "gpu")]
 pub mod icons;
+#[cfg(feature = "playback")]
+pub mod live;
+pub mod mixer;
+#[cfg(feature = "playback")]
+mod mixing;
 pub mod natives;
 pub mod settings;
 #[cfg(feature = "playback")]

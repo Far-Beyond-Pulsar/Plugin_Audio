@@ -1,17 +1,49 @@
 //! What a crowded scene costs the device's thread: many looping sounds, the
 //! loudest of them mixed.
 //!
-//! `cargo run --release -p audio_mixer --example crowd [playing] [mixed]`
+//! `cargo run --release -p audio_mixer --example crowd [playing] [mixed] [buses]`
+//!
+//! Every bus filters, equalises and compresses what it holds.
 
 use std::sync::Arc;
 use std::time::Instant;
 
-use audio_mixer::{BLOCK, Clip, Mixer, RATE, Sound, Start, StereoGain, Voice, VoiceControl};
+use audio_mixer::{
+    BLOCK, Bus, BusControl, Clip, Compressor, Desk, Mixer, RATE, Range, Sound, Start, StereoGain,
+    Tone, Voice, VoiceControl,
+};
+
+/// `count` buses in a chain of groups of four, each with all it can have.
+fn desk(count: usize) -> Desk {
+    let bus = |at: usize| {
+        let mut bus = Bus::new(BusControl::new(at as u32), at.saturating_sub(1) / 4);
+        bus.range = Range {
+            high_pass: 60.0,
+            low_pass: 12_000.0,
+        };
+        bus.tone = Tone {
+            low: 2.0,
+            middle: -2.0,
+            middle_hz: 800.0,
+            high: 1.0,
+        };
+        bus.compressor = Some(Compressor {
+            above: -18.0,
+            ratio: 3.0,
+            attack: 0.01,
+            release: 0.2,
+            makeup: 2.0,
+        });
+        bus
+    };
+    Desk::new((0..count).map(bus).collect(), Vec::new(), Vec::new())
+}
 
 fn main() {
     let mut args = std::env::args().skip(1).map_while(|arg| arg.parse().ok());
     let playing: usize = args.next().unwrap_or(1000);
     let mixed: usize = args.next().unwrap_or(256);
+    let buses: usize = args.next().unwrap_or(0);
 
     // A few seconds each of 32 different sounds, as a level shares them.
     let clips: Vec<Arc<Clip>> = (0..32)
@@ -27,6 +59,9 @@ fn main() {
     ] {
         let (mut mixer, handle) = Mixer::new(playing.max(1));
         handle.set_most_heard(mixed);
+        if buses > 0 {
+            handle.set_desk(desk(buses));
+        }
         let mut controls = Vec::new();
         for n in 0..playing {
             let gain = StereoGain::centred(0.01 + (n * 7919 % 1000) as f32 / 1.0e4);
@@ -36,6 +71,7 @@ fn main() {
                 1.0
             };
             let control = VoiceControl::new(gain, pitch, 1.0);
+            control.set_bus((n % buses.max(1)) as u32);
             controls.push(Arc::clone(&control));
             let start = Start {
                 looping: true,
@@ -64,7 +100,7 @@ fn main() {
         let mean = times.iter().sum::<f64>() / times.len() as f64;
         times.sort_by(f64::total_cmp);
         println!(
-            "{playing} sounds, {} mixed, {what}: {:.1}% of a core ({:.0} us of {:.0} a block, 99th percentile {:.0} us)",
+            "{playing} sounds, {} mixed, {buses} buses, {what}: {:.1}% of a core ({:.0} us of {:.0} a block, 99th percentile {:.0} us)",
             handle.stats().mixed,
             mean / block * 100.0,
             mean * 1e6,
