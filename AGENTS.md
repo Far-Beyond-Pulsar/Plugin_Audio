@@ -1,6 +1,6 @@
 # Plugin_Audio
 
-`pulsar.audio`: sound source components, their Blueprint methods, the audio thread and their editor speaker icons.
+`pulsar.audio`: sound source components, the play nodes, the mixer and streaming, the editor's sound tab and speaker icons.
 Pulsar-Native vendors this repository at `plugins/vendor/audio`; it builds only
 inside a Pulsar-Native checkout (see `README.md`).
 
@@ -29,7 +29,7 @@ rather than copying rules here.
 ## Key commands (from the Pulsar-Native root)
 
 ```
-cargo test -p audio_component -p audio_plugin
+cargo test -p audio_mixer -p audio_component -p audio_plugin -p audio_editor
 cargo test -p one_owner          every concept has one owner (scans this plugin)
 cargo test -p installed_plugins  the installed set and absent plugins
 ```

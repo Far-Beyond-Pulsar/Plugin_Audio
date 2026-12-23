@@ -440,6 +440,8 @@ impl Render for SoundPanel {
 
 #[cfg(test)]
 mod tests {
+    // GPUI's glob brings a `test` of its own.
+    use core::prelude::v1::test;
     use std::time::Instant;
 
     use super::*;

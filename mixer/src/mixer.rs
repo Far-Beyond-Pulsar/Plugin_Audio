@@ -46,6 +46,8 @@ pub struct MixerStats {
     pub load: f32,
     /// The loudest sample put out so far.
     pub peak: f32,
+    /// Every sound is silent where it is ([`MixerHandle::hold`]).
+    pub held: bool,
 }
 
 /// Where the game reaches the mixer from, on any thread but the mixer's.
@@ -105,6 +107,7 @@ impl MixerHandle {
             mixed: self.shared.mixed.load(Ordering::Relaxed),
             load: f32::from_bits(self.shared.load.load(Ordering::Relaxed)),
             peak: self.meter.peak(),
+            held: self.is_held(),
         }
     }
 }
