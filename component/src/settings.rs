@@ -58,7 +58,7 @@ pub struct AudioConfig {
     pub source_volume: f32,
     pub ambient_volume: f32,
     pub effect_volume: f32,
-    /// Most voices playing at once; past it the quietest one-shot gives way.
+    /// Most sounds mixed at once: the loudest. The others play on unheard.
     pub max_voices: usize,
     pub falloff: Falloff,
     /// Positional sources are placed left and right; off, they only fade
@@ -208,20 +208,20 @@ pub fn register(cfg: &'static ConfigManager) {
         .setting(
             "max_voices",
             SchemaEntry::new(
-                "Most sounds playing at once; past it the quietest one-shot gives way to a \
-                 new sound",
+                "Most sounds heard at once: the loudest, counting their priority. The others \
+                 play on silently and are heard again when there is room",
                 defaults.max_voices as i64,
             )
-            .label("Max Voices")
+            .label("Sounds Heard at Once")
             .page("Limits")
-            .field_type(sizes(&[16, 32, 64, 128, 256], |v| format!("{v} voices")))
+            .field_type(sizes(&[16, 32, 64, 128, 256], |v| format!("{v} sounds")))
             .validator(Validator::int_range(1, 1024)),
         )
         .setting(
             "clip_cache_mb",
             SchemaEntry::new(
-                "Memory for decoded sounds kept for reuse; sounds nothing is playing are \
-                 dropped first",
+                "Memory for decoded short sounds kept for reuse; the longest unused are \
+                 dropped first. Long sounds are decoded while they play",
                 (defaults.clip_cache_bytes >> 20) as i64,
             )
             .label("Decoded Sound Cache")

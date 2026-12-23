@@ -3,31 +3,10 @@
 //! Pure functions of the listener and a source, so they are tested without a
 //! device. Gains are linear amplitude.
 
+use audio_mixer::StereoGain;
 use pulsar_world_registry::ViewPose;
 
 use crate::settings::{AudioConfig, Falloff};
-
-/// A source's left and right gains.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct StereoGain {
-    pub left: f32,
-    pub right: f32,
-}
-
-impl StereoGain {
-    /// The same level in both ears (a sound with no place in the world).
-    pub fn centred(volume: f32) -> Self {
-        Self {
-            left: volume,
-            right: volume,
-        }
-    }
-
-    /// The louder of the two, for ranking voices.
-    pub fn peak(self) -> f32 {
-        self.left.max(self.right)
-    }
-}
 
 /// How loud a source is at `distance`: full inside `min_distance`, then falling
 /// as `falloff` says, and exactly zero from `max_distance` so a source can be

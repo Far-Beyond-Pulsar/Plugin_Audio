@@ -1,0 +1,75 @@
+//! What a crowded scene costs the device's thread: many looping sounds, the
+//! loudest of them mixed.
+//!
+//! `cargo run --release -p audio_mixer --example crowd [playing] [mixed]`
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use audio_mixer::{BLOCK, Clip, Mixer, RATE, Sound, Start, StereoGain, Voice, VoiceControl};
+
+fn main() {
+    let mut args = std::env::args().skip(1).map_while(|arg| arg.parse().ok());
+    let playing: usize = args.next().unwrap_or(1000);
+    let mixed: usize = args.next().unwrap_or(256);
+
+    // A few seconds each of 32 different sounds, as a level shares them.
+    let clips: Vec<Arc<Clip>> = (0..32)
+        .map(|n| {
+            let hum = |i: usize| (i as f32 * (n + 5) as f32 * 0.002).sin() * 0.1;
+            let wave: Vec<f32> = (0..(2 + n % 5) * RATE as usize).map(hum).collect();
+            Arc::new(Clip::new(&[&wave]))
+        })
+        .collect();
+    for (what, pitched) in [
+        ("at their own pitch", false),
+        ("each at another pitch", true),
+    ] {
+        let (mut mixer, handle) = Mixer::new(playing.max(1));
+        handle.set_most_heard(mixed);
+        let mut controls = Vec::new();
+        for n in 0..playing {
+            let gain = StereoGain::centred(0.01 + (n * 7919 % 1000) as f32 / 1.0e4);
+            let pitch = if pitched {
+                0.8 + (n % 41) as f32 * 0.01
+            } else {
+                1.0
+            };
+            let control = VoiceControl::new(gain, pitch, 1.0);
+            controls.push(Arc::clone(&control));
+            let start = Start {
+                looping: true,
+                mono: true,
+                ..Start::default()
+            };
+            let clip = Arc::clone(&clips[n % clips.len()]);
+            handle.play(Voice::new(control, Sound::Clip(clip), start));
+        }
+        let mut times: Vec<f64> = (0..10 * RATE as usize / BLOCK)
+            .map(|block| {
+                // The view moves: every sound's level changes sixty times a second.
+                if block % 3 == 0 {
+                    for (n, control) in controls.iter().enumerate() {
+                        let sway = ((block + n) as f32 * 0.01).sin() * 0.004;
+                        let level = 0.01 + (n * 7919 % 1000) as f32 / 1.0e4 + sway;
+                        control.set_gain(StereoGain::centred(level.max(0.0)));
+                    }
+                }
+                let began = Instant::now();
+                std::hint::black_box(mixer.block());
+                began.elapsed().as_secs_f64()
+            })
+            .collect();
+        let block = BLOCK as f64 / f64::from(RATE);
+        let mean = times.iter().sum::<f64>() / times.len() as f64;
+        times.sort_by(f64::total_cmp);
+        println!(
+            "{playing} sounds, {} mixed, {what}: {:.1}% of a core ({:.0} us of {:.0} a block, 99th percentile {:.0} us)",
+            handle.stats().mixed,
+            mean / block * 100.0,
+            mean * 1e6,
+            block * 1e6,
+            times[times.len() * 99 / 100] * 1e6,
+        );
+    }
+}

@@ -2,6 +2,7 @@
 
 use audio_component::{AmbientSoundComponent, AudioSourceComponent, SoundEffectComponent};
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
+use pulsar_component_lifecycle::ActorTable;
 use pulsar_world_registry::System;
 #[cfg(feature = "playback")]
 use pulsar_world_registry::systems::COMPONENTS;
@@ -14,14 +15,36 @@ const SYSTEMS: &[System] =
 #[cfg(not(feature = "playback"))]
 const SYSTEMS: &[System] = &[];
 
+/// What a sound component's class does as an instance begins, changes and
+/// ends. What plays is followed by the system, so an instance has no tick.
+#[cfg(feature = "playback")]
+fn lifecycle<T: pulsar_component_lifecycle::WorldActor>() -> Option<ActorTable> {
+    Some(ActorTable {
+        tick: None,
+        ..ActorTable::of_world::<T>()
+    })
+}
+/// With nothing to play, nothing follows them.
+#[cfg(not(feature = "playback"))]
+fn lifecycle<T>() -> Option<ActorTable> {
+    None
+}
+
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.components()
         .class::<AudioSourceComponent>(ClassSpec {
             systems: SYSTEMS,
+            actor: lifecycle::<AudioSourceComponent>(),
             ..ClassSpec::default()
         })
-        .class::<AmbientSoundComponent>(ClassSpec::default())
-        .class::<SoundEffectComponent>(ClassSpec::default());
+        .class::<AmbientSoundComponent>(ClassSpec {
+            actor: lifecycle::<AmbientSoundComponent>(),
+            ..ClassSpec::default()
+        })
+        .class::<SoundEffectComponent>(ClassSpec {
+            actor: lifecycle::<SoundEffectComponent>(),
+            ..ClassSpec::default()
+        });
 
     // A level switch stops what the old level was playing.
     #[cfg(feature = "playback")]
@@ -29,6 +52,20 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: "audio.level",
         level_ended: audio_component::system::level_ended,
+    });
+    // A paused game is silent at once.
+    #[cfg(feature = "playback")]
+    p.add(engine_backend::scene::game_hooks::PauseRegistration {
+        origin: p.origin(),
+        name: "audio.pause",
+        paused: audio_component::system::paused,
+    });
+
+    // The `audio::` functions of scripts and Blueprints.
+    p.add(pulsar_world_registry::ScriptFunctionsRegistration {
+        origin: p.origin(),
+        namespace: "audio",
+        functions: audio_component::natives::all,
     });
 
     // ── Settings ────────────────────────────────────────────────────────────
@@ -38,6 +75,16 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: "audio.mix",
         register: audio_component::settings::register,
+    });
+
+    // ── Editor ─────────────────────────────────────────────────────────────
+
+    // A sound file opens in a tab that plays it.
+    #[cfg(feature = "editor")]
+    p.add(plugin_manager::PluginEditorProvider {
+        origin: p.origin(),
+        id: audio_editor::PROVIDER,
+        create: || std::sync::Arc::new(audio_editor::SoundProvider),
     });
 
     #[cfg(feature = "gpu")]

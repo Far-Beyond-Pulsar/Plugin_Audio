@@ -1,0 +1,14 @@
+# audio plugin, sound tab - de
+
+Audio.Category: "Audio"
+Audio.Editor: "Klang"
+Audio.Empty: "sie enthält keinen Klang"
+Audio.File: "%{format}-Klang"
+Audio.Loop: "Schleife"
+Audio.Mono: "Mono"
+Audio.Pause: "Pause (Leertaste)"
+Audio.Play: "Abspielen (Leertaste)"
+Audio.Reading: "Klang wird gelesen…"
+Audio.Stereo: "Stereo"
+Audio.Stop: "Stopp"
+Audio.Unreadable: "Dieser Klang kann nicht abgespielt werden: %{why}"

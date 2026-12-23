@@ -8,7 +8,10 @@
 //! A script's `play` and `stop` do not touch a device: they queue an
 //! [`AudioRequest`] in the world, which the audio system takes on the next
 //! tick. A request carries everything it needs, so a sound asked for by an
-//! object that is destroyed in the same script still plays.
+//! object that is destroyed in the same script still plays. The functions
+//! that play a sound with no component ([`crate::natives`]) ask the same way.
+
+use std::collections::HashSet;
 
 use engine_class_derive::{engine_class, world_component};
 use pulsar_scene_model::attachments;
@@ -48,6 +51,10 @@ pub struct AudioSourceComponent {
     /// Start when the game starts.
     #[property(category = "Sound")]
     pub play_on_start: bool,
+    /// How many times as loud as it is the sound counts when more sounds are
+    /// audible than are heard at once.
+    #[property(min = 0.0, max = 100.0, step = 0.5, category = "Sound")]
+    pub priority: f32,
     /// Full volume within this distance (metres).
     #[property(min = 0.01, max = 10000.0, step = 0.1, category = "Falloff")]
     pub min_distance: f32,
@@ -65,6 +72,7 @@ impl Default for AudioSourceComponent {
             pitch: 1.0,
             looping: true,
             play_on_start: true,
+            priority: 1.0,
             min_distance: 2.0,
             max_distance: 30.0,
         }
@@ -91,6 +99,10 @@ pub struct AmbientSoundComponent {
     /// Seconds to fade in.
     #[property(min = 0.0, max = 60.0, step = 0.1, category = "Sound")]
     pub fade_in: f32,
+    /// How many times as loud as it is the sound counts when more sounds are
+    /// audible than are heard at once.
+    #[property(min = 0.0, max = 100.0, step = 0.5, category = "Sound")]
+    pub priority: f32,
     /// Heard in full within this distance of the object; 0 is everywhere.
     #[property(min = 0.0, max = 100000.0, step = 1.0, category = "Zone")]
     pub radius: f32,
@@ -107,6 +119,7 @@ impl Default for AmbientSoundComponent {
             volume: 0.5,
             play_on_start: true,
             fade_in: 2.0,
+            priority: 1.0,
             radius: 0.0,
             zone_fade: 8.0,
         }
@@ -127,6 +140,10 @@ pub struct SoundEffectComponent {
     pub volume: f32,
     #[property(min = 0.05, max = 4.0, step = 0.05, category = "Sound")]
     pub pitch: f32,
+    /// How many times as loud as it is the sound counts when more sounds are
+    /// audible than are heard at once.
+    #[property(min = 0.0, max = 100.0, step = 0.5, category = "Sound")]
+    pub priority: f32,
 }
 
 impl Default for SoundEffectComponent {
@@ -136,6 +153,7 @@ impl Default for SoundEffectComponent {
             sound_asset: SoundAssetPath::default(),
             volume: 1.0,
             pitch: 1.0,
+            priority: 1.0,
         }
     }
 }
@@ -149,13 +167,35 @@ impl SoundEffectComponent {}
 
 // ── Requests ────────────────────────────────────────────────────────────────
 
+/// Who a playing sound belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Player {
+    /// A component instance: its sound follows its object.
+    Component(Entity),
+    /// A script, by the handle [`play`] gave it.
+    Handle(i64),
+}
+
 /// What a script asked for, taken by the audio system on the next tick.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AudioRequest {
-    /// Start the sound of the component instance.
-    Play { instance: Entity, sound: Sound },
-    /// Stop what the component instance is playing.
-    Stop { instance: Entity },
+    Play {
+        player: Player,
+        sound: Sound,
+    },
+    /// Stop what the player is playing, fading out over `fade` seconds.
+    Stop {
+        player: Player,
+        fade: f32,
+    },
+    SetVolume {
+        handle: i64,
+        volume: f32,
+    },
+    SetPitch {
+        handle: i64,
+        pitch: f32,
+    },
 }
 
 /// A sound as it was when it was asked for.
@@ -164,6 +204,7 @@ pub struct Sound {
     pub asset: String,
     pub volume: f32,
     pub pitch: f32,
+    pub priority: f32,
     pub looping: bool,
     pub fade_in: f32,
     pub place: Place,
@@ -193,38 +234,111 @@ pub enum Place {
 /// The queue's component, on an entity of its own: it outlives whatever
 /// asked.
 #[derive(Default)]
-pub struct AudioRequests(pub Vec<AudioRequest>);
+pub struct AudioRequests {
+    queue: Vec<AudioRequest>,
+    last_handle: i64,
+    /// The handles whose sounds have not ended.
+    playing: HashSet<i64>,
+}
 
-/// Queue `request` for the audio system. A build without playback has none:
-/// nothing would ever take the request.
-pub fn request(world: &mut World, request: AudioRequest) {
+fn requests_entity(world: &World) -> Option<Entity> {
+    world.query::<&AudioRequests>().next().map(|(e, _)| e)
+}
+
+/// Change the queue. A build without playback has none: nothing would ever
+/// take what is asked for.
+fn with_requests<R>(world: &mut World, change: impl FnOnce(&mut AudioRequests) -> R) -> Option<R> {
     if cfg!(not(feature = "playback")) {
-        return;
+        return None;
     }
-    let queue = world.query::<&AudioRequests>().next().map(|(e, _)| e);
-    let queue = queue.unwrap_or_else(|| {
+    let entity = requests_entity(world).unwrap_or_else(|| {
         let entity = world.spawn();
         world.insert(entity, AudioRequests::default());
         entity
     });
-    if let Some(mut requests) = world.get_mut::<AudioRequests>(queue) {
-        requests.0.push(request);
+    world
+        .get_mut::<AudioRequests>(entity)
+        .map(|mut requests| change(&mut requests))
+}
+
+impl AudioRequests {
+    /// The sound of `handle`, while it is still to be started.
+    fn asked(&mut self, handle: i64) -> Option<&mut Sound> {
+        self.queue.iter_mut().find_map(|request| match request {
+            AudioRequest::Play { player, sound } if *player == Player::Handle(handle) => {
+                Some(sound)
+            }
+            _ => None,
+        })
     }
+
+    /// Queue `request`. A change to a sound still to be started is made to
+    /// what was asked for, so it holds from the first sample.
+    fn push(&mut self, request: AudioRequest) {
+        match request {
+            AudioRequest::SetVolume { handle, volume } => match self.asked(handle) {
+                Some(sound) => sound.volume = volume,
+                None => self.queue.push(request),
+            },
+            AudioRequest::SetPitch { handle, pitch } => match self.asked(handle) {
+                Some(sound) => sound.pitch = pitch,
+                None => self.queue.push(request),
+            },
+            _ => self.queue.push(request),
+        }
+    }
+}
+
+/// Queue `request` for the audio system.
+pub fn request(world: &mut World, request: AudioRequest) {
+    with_requests(world, |requests| requests.push(request));
+}
+
+/// Play `sound` for a script: the handle it can be changed by until it ends.
+/// 0, which names no sound, in a build without playback.
+pub fn play(world: &mut World, sound: Sound) -> i64 {
+    with_requests(world, |requests| {
+        requests.last_handle += 1;
+        let handle = requests.last_handle;
+        requests.playing.insert(handle);
+        requests.queue.push(AudioRequest::Play {
+            player: Player::Handle(handle),
+            sound,
+        });
+        handle
+    })
+    .unwrap_or_default()
+}
+
+/// Whether the sound of a handle has yet to end.
+pub fn is_playing(world: &World, handle: i64) -> bool {
+    requests_entity(world)
+        .and_then(|entity| world.get::<AudioRequests>(entity))
+        .is_some_and(|requests| requests.playing.contains(&handle))
 }
 
 /// Take every queued request.
 pub fn take_requests(world: &mut World) -> Vec<AudioRequest> {
-    let queue = world
-        .query::<&AudioRequests>()
-        .find(|(_, requests)| !requests.0.is_empty())
-        .map(|(e, _)| e);
-    queue
-        .and_then(|queue| {
-            world
-                .get_mut::<AudioRequests>(queue)
-                .map(|mut requests| std::mem::take(&mut requests.0))
-        })
-        .unwrap_or_default()
+    // Written only when there is something to take.
+    let waiting = requests_entity(world)
+        .and_then(|entity| world.get::<AudioRequests>(entity))
+        .is_some_and(|requests| !requests.queue.is_empty());
+    if !waiting {
+        return Vec::new();
+    }
+    with_requests(world, |requests| std::mem::take(&mut requests.queue)).unwrap_or_default()
+}
+
+/// The sounds of `handles` have ended.
+#[cfg(feature = "playback")]
+pub(crate) fn ended(world: &mut World, handles: &[i64]) {
+    if !handles.is_empty() {
+        with_requests(world, |requests| {
+            for handle in handles {
+                requests.playing.remove(handle);
+            }
+        });
+    }
 }
 
 /// The world position of the object a component instance belongs to.
@@ -242,6 +356,7 @@ impl AudioSourceComponent {
             asset: self.sound_asset.0.clone(),
             volume: self.volume,
             pitch: self.pitch,
+            priority: self.priority,
             looping: self.looping,
             fade_in: 0.0,
             place: Place::Point {
@@ -260,6 +375,7 @@ impl AmbientSoundComponent {
             asset: self.sound_asset.0.clone(),
             volume: self.volume,
             pitch: 1.0,
+            priority: self.priority,
             looping: true,
             fade_in: self.fade_in,
             place: Place::Zone {
@@ -278,6 +394,7 @@ impl SoundEffectComponent {
             asset: self.sound_asset.0.clone(),
             volume: self.volume,
             pitch: self.pitch,
+            priority: self.priority,
             looping: false,
             fade_in: 0.0,
             place: Place::Screen,
@@ -307,7 +424,7 @@ macro_rules! sound_methods {
                 request(
                     world,
                     AudioRequest::Play {
-                        instance: entity,
+                        player: Player::Component(entity),
                         sound,
                     },
                 );
@@ -317,7 +434,13 @@ macro_rules! sound_methods {
             /// Stop what this component is playing.
             #[world_method(category = "Audio")]
             fn stop(world: &mut World, entity: Entity) -> Result<(), String> {
-                request(world, AudioRequest::Stop { instance: entity });
+                request(
+                    world,
+                    AudioRequest::Stop {
+                        player: Player::Component(entity),
+                        fade: 0.0,
+                    },
+                );
                 Ok(())
             }
         }
@@ -353,6 +476,25 @@ mod tests {
             "{taken:?}"
         );
         assert!(take_requests(&mut world).is_empty());
+    }
+
+    #[test]
+    fn a_change_to_a_sound_still_to_be_started_is_part_of_it() {
+        let mut world = World::new();
+        let sound = SoundEffectComponent::default().sound(&world, Entity::DANGLING);
+        let handle = play(&mut world, sound);
+        assert!(is_playing(&world, handle) && !is_playing(&world, handle + 1));
+        let volume = 0.25;
+        request(&mut world, AudioRequest::SetVolume { handle, volume });
+        let taken = take_requests(&mut world);
+        assert!(
+            matches!(&taken[..], [AudioRequest::Play { sound, .. }] if sound.volume == 0.25),
+            "{taken:?}"
+        );
+        request(&mut world, AudioRequest::SetVolume { handle, volume });
+        assert_eq!(take_requests(&mut world).len(), 1);
+        ended(&mut world, &[handle]);
+        assert!(!is_playing(&world, handle));
     }
 
     #[test]

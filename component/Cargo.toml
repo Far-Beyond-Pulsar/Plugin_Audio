@@ -13,7 +13,13 @@ name = "audio_component"
 default = ["gpu", "playback"]
 # Playing sounds: the audio thread, its device and the decoders. A dedicated
 # server has no ears and builds without it: what asks for a sound asks nobody.
-playback = ["dep:rodio", "dep:editor_task_queue", "dep:profiling"]
+playback = [
+    "dep:audio_mixer",
+    "dep:cpal",
+    "dep:editor_task_queue",
+    "dep:profiling",
+    "dep:pulsar_component_lifecycle",
+]
 # The rendering half: the rows, the passes and their settings. A dedicated
 # server builds the components without it.
 gpu = [
@@ -34,8 +40,10 @@ engine_class_derive = { workspace = true }
 pulsar_reflection = { workspace = true }
 pulsar_scenedb = { workspace = true }
 pulsar_world_registry = { workspace = true }
+# The classes' begin, change and end.
+pulsar_component_lifecycle = { workspace = true, optional = true }
 pulsar_scene_model = { workspace = true }
-# The audio thread is a service in the engine's thread registry.
+# The audio threads are services in the engine's thread registry.
 editor_task_queue = { workspace = true, optional = true }
 # The `project.audio` settings.
 pulsar_settings = { workspace = true }
@@ -44,8 +52,13 @@ pulsar_settings = { workspace = true }
 engine_fs = { workspace = true }
 engine_state = { workspace = true }
 profiling = { workspace = true, optional = true }
-# Device output and the WAV, Ogg Vorbis, MP3 and FLAC decoders.
-rodio = { version = "0.21.1", default-features = false, features = ["playback", "wav", "vorbis", "mp3", "flac"], optional = true }
+# The `audio::` functions of scripts and Blueprints.
+pulsar_script_vm = { workspace = true }
+glam = { workspace = true }
+# Playback: decoding, streaming and mixing.
+audio_mixer = { workspace = true, optional = true }
+# The output device.
+cpal = { version = "0.16", optional = true }
 # The editor's speaker icons: their rows and the join that places them.
 view-icons-api = { workspace = true, optional = true }
 helio-scene-join = { workspace = true, optional = true }
@@ -56,6 +69,14 @@ wgpu = { workspace = true, optional = true }
 tracing = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[[example]]
+name = "play"
+required-features = ["playback"]
 
 [lints]
 workspace = true
