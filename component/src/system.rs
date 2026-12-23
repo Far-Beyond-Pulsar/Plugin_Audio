@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use audio_mixer::voice::Start;
-use audio_mixer::{StereoGain, VoiceControl};
+use audio_mixer::{MixerStats, StereoGain, VoiceControl};
 use pulsar_component_lifecycle::{ActorCx, WorldActor};
 use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Entity, World};
@@ -21,7 +21,7 @@ use pulsar_settings::project::Watch;
 use pulsar_world_registry::{SessionKind, SessionScope, SystemContext, ViewPose};
 
 use crate::component::*;
-use crate::engine::{AudioEngine, PlayCommand};
+use crate::engine::{AudioEngine, Listening, PlayCommand};
 use crate::settings::AudioConfig;
 use crate::spatial::{positional_gain, zone_level};
 
@@ -97,9 +97,9 @@ fn source(world: &World, instance: Entity) -> Option<(Sound, bool)> {
 }
 
 impl AudioSession {
-    fn new(kind: SessionKind) -> Self {
+    fn new(listening: Listening) -> Self {
         Self {
-            engine: AudioEngine::start(kind != SessionKind::Headless),
+            engine: AudioEngine::start(listening),
             config: AudioConfig::default(),
             settings: Watch::new(
                 engine_state::settings::global_config(),
@@ -113,8 +113,28 @@ impl AudioSession {
     }
 
     fn of(scope: &mut SessionScope) -> &mut Self {
-        let kind = scope.kind();
-        scope.get_or_insert_with(|| Self::new(kind))
+        let listening = match scope.kind() {
+            SessionKind::Headless => Listening::Nobody,
+            _ => Listening::Device,
+        };
+        scope.get_or_insert_with(|| Self::new(listening))
+    }
+
+    fn tick(
+        &mut self,
+        world: &mut World,
+        requests: Vec<AudioRequest>,
+        listener: Option<&ViewPose>,
+    ) {
+        self.apply_settings(engine_state::settings::global_config());
+        self.engine.tick();
+        self.take_ended();
+        self.take_changed(world, listener);
+        for request in requests {
+            self.take_request(request, listener);
+        }
+        let ended = self.follow(world, listener);
+        crate::component::ended(world, &ended);
     }
 
     fn start(&mut self, player: Player, sound: Sound, listener: Option<&ViewPose>) {
@@ -354,6 +374,13 @@ pub fn paused(scope: &mut SessionScope) {
     }
 }
 
+/// What the session's mixer is doing, once it has one.
+pub fn stats(scope: &SessionScope) -> Option<MixerStats> {
+    scope
+        .resource::<AudioSession>()
+        .map(|session| session.engine.stats())
+}
+
 /// The `pulsar.audio.update` system.
 pub fn update(ctx: &mut SystemContext<'_>) {
     if !ctx.runtime.kind().is_playing() {
@@ -367,14 +394,145 @@ pub fn update(ctx: &mut SystemContext<'_>) {
     profiling::profile_scope!("Audio::Update");
     let listener = scope.resource::<ViewPose>().copied();
     let listener = listener.as_ref();
-    let session = AudioSession::of(scope);
-    session.apply_settings(engine_state::settings::global_config());
-    session.engine.tick();
-    session.take_ended();
-    session.take_changed(ctx.world, listener);
-    for request in requests {
-        session.take_request(request, listener);
+    AudioSession::of(scope).tick(ctx.world, requests, listener);
+}
+
+#[cfg(test)]
+mod tests {
+    use audio_mixer::BLOCK;
+
+    use super::*;
+    use crate::engine::tests::{tone, until};
+
+    /// A world and its session, heard by the test.
+    struct Game {
+        world: World,
+        session: AudioSession,
+        listener: ViewPose,
     }
-    let ended = session.follow(ctx.world, listener);
-    crate::component::ended(ctx.world, &ended);
+
+    impl Game {
+        fn new() -> Self {
+            Self {
+                world: World::new(),
+                session: AudioSession::new(Listening::Caller),
+                listener: ViewPose {
+                    position: [0.0; 3],
+                    forward: [0.0, 0.0, -1.0],
+                    up: [0.0, 1.0, 0.0],
+                },
+            }
+        }
+
+        fn play(&mut self, asset: &str, volume: f32, looping: bool, place: Place) -> i64 {
+            let sound = Sound {
+                asset: asset.to_owned(),
+                volume,
+                pitch: 1.0,
+                priority: 1.0,
+                looping,
+                fade_in: 0.0,
+                place,
+                bus: crate::settings::Bus::Source,
+            };
+            play(&mut self.world, sound)
+        }
+
+        /// One tick, and a little of what is heard.
+        fn tick(&mut self) -> Vec<[f32; 2]> {
+            let requests = take_requests(&mut self.world);
+            self.session
+                .tick(&mut self.world, requests, Some(&self.listener));
+            let mut heard = vec![[0.0; 2]; 4 * BLOCK];
+            self.session.engine.render(&mut heard);
+            heard
+        }
+
+        fn is_heard(&self, handle: i64) -> bool {
+            self.session
+                .playing
+                .iter()
+                .any(|p| p.player == Player::Handle(handle) && p.control.is_mixed())
+        }
+    }
+
+    /// The bug of a level with more loops than voices: the last ones were
+    /// refused, and stayed silent for good.
+    #[test]
+    fn every_loop_of_a_crowded_level_is_heard_when_the_view_comes_near() {
+        let dir = tempfile::tempdir().unwrap();
+        let asset = tone(dir.path(), "hum.wav", 0.5);
+        let mut game = Game::new();
+        game.session.engine.set_most_heard(8);
+        let place = |n: i32| Place::Point {
+            position: [f64::from(n) * 10.0, 0.0, 0.0],
+            min_distance: 2.0,
+            max_distance: 60.0,
+        };
+        let loops: Vec<i64> = (0..200)
+            .map(|n| game.play(&asset, 1.0, true, place(n)))
+            .collect();
+        until("the nearest is heard", || {
+            game.tick();
+            game.is_heard(loops[0])
+        });
+        assert!(!game.is_heard(loops[199]));
+        assert_eq!(game.session.engine.stats().playing, 200);
+        for n in [199, 100, 7] {
+            game.listener.position[0] = f64::from(n) * 10.0;
+            // Two ticks: the first tells the mixer, the second is all it is.
+            game.tick();
+            game.tick();
+            assert!(game.is_heard(loops[n as usize]), "{n}");
+            assert!(game.session.engine.stats().mixed <= 16, "{n}");
+        }
+        assert!(loops.iter().all(|handle| is_playing(&game.world, *handle)));
+    }
+
+    #[test]
+    fn a_sound_is_heard_on_its_side_and_its_handle_ends_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let asset = tone(dir.path(), "tick.wav", 0.1);
+        let mut game = Game::new();
+        let right = Place::Point {
+            position: [5.0, 0.0, 0.0],
+            min_distance: 2.0,
+            max_distance: 30.0,
+        };
+        let handle = game.play(&asset, 1.0, false, right);
+        let mut loudest = [0.0f32; 2];
+        until("it ends", || {
+            for frame in game.tick() {
+                loudest = [0, 1].map(|ear| loudest[ear].max(frame[ear].abs()));
+            }
+            !is_playing(&game.world, handle)
+        });
+        assert!(
+            loudest[1] > 0.1 && loudest[0] < 0.1 * loudest[1],
+            "{loudest:?}"
+        );
+        assert!(game.session.playing.is_empty());
+    }
+
+    #[test]
+    fn a_script_changes_and_stops_its_sound_by_the_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let asset = tone(dir.path(), "hum.wav", 0.5);
+        let mut game = Game::new();
+        let handle = game.play(&asset, 1.0, true, Place::Screen);
+        until("it is heard", || {
+            game.tick();
+            game.is_heard(handle)
+        });
+        let volume = 0.0;
+        request(&mut game.world, AudioRequest::SetVolume { handle, volume });
+        game.tick();
+        game.tick();
+        assert!(!game.is_heard(handle) && is_playing(&game.world, handle));
+        let player = Player::Handle(handle);
+        request(&mut game.world, AudioRequest::Stop { player, fade: 0.0 });
+        game.tick();
+        game.tick();
+        assert!(!is_playing(&game.world, handle));
+    }
 }

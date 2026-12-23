@@ -33,5 +33,11 @@ pulsar_component_lifecycle = { workspace = true }
 helio-scene-join = { workspace = true }
 wgpu = { workspace = true }
 
+[dev-dependencies]
+pulsar_events = { workspace = true }
+pulsar_scene_model = { workspace = true }
+pulsar_scenedb = { workspace = true }
+tempfile = { workspace = true }
+
 [lints]
 workspace = true

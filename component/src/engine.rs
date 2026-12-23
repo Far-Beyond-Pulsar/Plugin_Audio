@@ -45,6 +45,18 @@ const STREAM_CHECK: Duration = Duration::from_millis(15);
 /// A service with nothing to do still shows that it is alive.
 const IDLE: Duration = Duration::from_secs(1);
 
+/// Who hears the sounds of an [`AudioEngine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listening {
+    /// The system's default output.
+    Device,
+    /// Whoever calls [`AudioEngine::render`], as fast as they like.
+    Caller,
+    /// Nobody (a headless run): nothing is decoded, but every sound still
+    /// takes its time.
+    Nobody,
+}
+
 /// A sound to start.
 pub struct PlayCommand {
     /// The authored reference: project-relative, or absolute.
@@ -141,8 +153,7 @@ struct Shared {
     /// the first.
     last_tick: AtomicU64,
     started: Instant,
-    /// Sounds are heard: a session with no output only keeps their time.
-    audible: bool,
+    listening: Listening,
     closing: AtomicBool,
 }
 
@@ -180,10 +191,8 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
-    /// Start the audio threads. With `audible` false (a headless run) no
-    /// device is opened and nothing is decoded, but every sound still takes
-    /// its time.
-    pub fn start(audible: bool) -> Self {
+    /// Start the audio threads.
+    pub fn start(listening: Listening) -> Self {
         let (mixer, handle) = Mixer::new(MOST_PLAYING);
         let shared = Arc::new(Shared {
             mixer: Mutex::new(mixer),
@@ -192,7 +201,7 @@ impl AudioEngine {
             clip_budget: AtomicUsize::new(crate::settings::AudioConfig::default().clip_cache_bytes),
             last_tick: AtomicU64::new(NEVER),
             started: Instant::now(),
-            audible,
+            listening,
             closing: AtomicBool::new(false),
         });
         let (files, wanted) = channel();
@@ -274,7 +283,7 @@ impl AudioEngine {
         let key = (asset.to_owned(), looping);
         let mut sounds = lock(&self.shared.sounds);
         let room = sounds.bytes < self.shared.clip_budget.load(Ordering::Relaxed);
-        if self.shared.audible && room && sounds.get(&key).is_none() {
+        if self.shared.listening != Listening::Nobody && room && sounds.get(&key).is_none() {
             self.load(&mut sounds, key, Vec::new());
         }
     }
@@ -314,6 +323,18 @@ impl AudioEngine {
 
     pub fn is_held(&self) -> bool {
         self.shared.handle.is_held()
+    }
+
+    /// The next frames of the mix, left and right in turn, for
+    /// [`Listening::Caller`].
+    pub fn render(&self, out: &mut [[f32; 2]]) {
+        let mut mixer = lock(&self.shared.mixer);
+        for piece in out.chunks_mut(BLOCK) {
+            let [left, right] = mixer.block();
+            for (frame, (l, r)) in piece.iter_mut().zip(left.iter().zip(right)) {
+                *frame = [*l, *r];
+            }
+        }
     }
 
     pub fn stats(&self) -> MixerStats {
@@ -394,7 +415,7 @@ fn load_thread(
             return;
         }
         profiling::profile_scope!("Audio::Load");
-        let loaded = load(&key, shared.audible).unwrap_or_else(|error| {
+        let loaded = load(&key, shared.listening).unwrap_or_else(|error| {
             tracing::warn!("audio: cannot play {error}");
             Loaded::Failed
         });
@@ -416,10 +437,10 @@ fn load_thread(
     }
 }
 
-fn load((asset, looping): &Key, audible: bool) -> Result<Loaded, String> {
+fn load((asset, looping): &Key, listening: Listening) -> Result<Loaded, String> {
     let reader = open(asset)?;
     let info = reader.info();
-    if !audible {
+    if listening == Listening::Nobody {
         // A length the file does not tell counts as a second.
         return Ok(Loaded::Unheard(info.frames.unwrap_or(RATE.into())));
     }
@@ -568,7 +589,7 @@ fn device_thread(
     let mut silence = Silence::new();
     loop {
         ctx.heartbeat();
-        if shared.audible && Instant::now() >= check {
+        if shared.listening == Listening::Device && Instant::now() >= check {
             let gone = device
                 .as_ref()
                 .is_some_and(|open| default_device().is_ok_and(|(_, name)| name != open.name));
@@ -603,7 +624,7 @@ fn device_thread(
             "No output"
         });
 
-        if device.is_some() {
+        if device.is_some() || shared.listening == Listening::Caller {
             silence.restart();
         } else {
             silence.pass(&mut lock(&shared.mixer));
@@ -676,8 +697,121 @@ impl Silence {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use audio_mixer::StereoGain;
+
     use super::*;
+
+    /// A 16-bit mono WAV file of a steady tone.
+    pub(crate) fn tone(dir: &Path, name: &str, seconds: f32) -> String {
+        let frames = (seconds * RATE as f32) as u32;
+        let mut file = b"RIFF".to_vec();
+        file.extend((36 + frames * 2).to_le_bytes());
+        file.extend(b"WAVEfmt ");
+        file.extend(16u32.to_le_bytes());
+        file.extend([1, 0, 1, 0]);
+        file.extend(RATE.to_le_bytes());
+        file.extend((RATE * 2).to_le_bytes());
+        file.extend([2, 0, 16, 0]);
+        file.extend(b"data");
+        file.extend((frames * 2).to_le_bytes());
+        file.extend((0..frames).flat_map(|i| {
+            let turn = i as f32 * 220.0 / RATE as f32 * std::f32::consts::TAU;
+            ((turn.sin() * 16_000.0) as i16).to_le_bytes()
+        }));
+        let path = dir.join(name);
+        std::fs::write(&path, file).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Wait for the loading or streaming threads: generous, as the machine
+    /// may be busy.
+    pub(crate) fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let give_up = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < give_up, "never: {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn play(engine: &AudioEngine, asset: &str, looping: bool) -> Arc<VoiceControl> {
+        let control = VoiceControl::new(StereoGain::centred(0.5), 1.0, 1.0);
+        engine.play(PlayCommand {
+            asset: asset.to_owned(),
+            control: Arc::clone(&control),
+            start: Start {
+                looping,
+                ..Start::default()
+            },
+        });
+        control
+    }
+
+    fn is_loaded(engine: &AudioEngine, asset: &str) -> bool {
+        matches!(
+            lock(&engine.shared.sounds).get(&(asset.to_owned(), false)),
+            Some(Loaded::Whole(_) | Loaded::Long | Loaded::Failed)
+        )
+    }
+
+    #[test]
+    fn a_long_file_delays_no_other_sound() {
+        let dir = tempfile::tempdir().unwrap();
+        let short = tone(dir.path(), "short.wav", 0.2);
+        let long = tone(dir.path(), "long.wav", 120.0);
+        let engine = AudioEngine::start(Listening::Caller);
+        engine.preload(&short, false);
+        until("the short sound loads", || is_loaded(&engine, &short));
+        let music = play(&engine, &long, false);
+        let shot = play(&engine, &short, false);
+        let mut out = [[0.0; 2]; BLOCK];
+        engine.render(&mut out);
+        assert!(shot.is_mixed(), "it is heard in the very next block");
+        until("the long sound plays", || {
+            engine.render(&mut out);
+            music.is_mixed()
+        });
+        // It was never decoded whole.
+        assert!(lock(&engine.shared.sounds).bytes < RATE as usize);
+    }
+
+    #[test]
+    fn what_cannot_be_read_ends_and_nothing_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let junk = dir.path().join("junk.ogg");
+        std::fs::write(&junk, b"no sound at all").unwrap();
+        let engine = AudioEngine::start(Listening::Caller);
+        for asset in ["/nowhere/gone.wav", junk.to_str().unwrap()] {
+            let sound = play(&engine, asset, true);
+            until("it ends", || sound.is_finished());
+            assert!(play(&engine, asset, true).is_finished(), "known by now");
+        }
+    }
+
+    #[test]
+    fn with_nobody_listening_a_sound_still_takes_its_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let asset = tone(dir.path(), "tone.wav", 0.3);
+        let engine = AudioEngine::start(Listening::Nobody);
+        let began = Instant::now();
+        let sound = play(&engine, &asset, false);
+        until("it ends", || sound.is_finished());
+        assert!(began.elapsed() >= Duration::from_millis(290));
+        assert_eq!(lock(&engine.shared.sounds).bytes, 0, "nothing is decoded");
+    }
+
+    #[test]
+    fn sounds_are_held_when_the_game_stops_ticking() {
+        let engine = AudioEngine::start(Listening::Caller);
+        std::thread::sleep(HOLD_AFTER + Duration::from_millis(200));
+        assert!(!engine.is_held(), "what never ticks is never held");
+        engine.tick();
+        until("it is held", || engine.is_held());
+        engine.tick();
+        assert!(!engine.is_held());
+        engine.hold();
+        assert!(engine.is_held(), "a pause waits for nothing");
+    }
 
     fn whole(frames: usize) -> Loaded {
         Loaded::Whole(Arc::new(Clip::new(&[&vec![0.1; frames]])))
