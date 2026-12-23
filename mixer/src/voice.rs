@@ -160,6 +160,8 @@ pub struct Start {
     pub mono: bool,
     /// Seconds to fade in.
     pub fade_in: f32,
+    /// Seconds into the sound to start at.
+    pub from: f64,
 }
 
 /// Seconds a change of level takes when no fade is asked for: long enough
@@ -188,6 +190,8 @@ pub(crate) const READ: usize = BLOCK * 4 + 4;
 pub(crate) struct Scratch {
     left: [f32; READ],
     right: [f32; READ],
+    /// A sound that is not at its own speed, at the mixer's.
+    bent: [[f32; BLOCK]; 2],
 }
 
 impl Default for Scratch {
@@ -195,6 +199,7 @@ impl Default for Scratch {
         Self {
             left: [0.0; READ],
             right: [0.0; READ],
+            bent: [[0.0; BLOCK]; 2],
         }
     }
 }
@@ -243,7 +248,13 @@ pub(crate) enum Step {
 }
 
 impl Voice {
-    pub fn new(control: Arc<VoiceControl>, sound: Sound, start: Start) -> Self {
+    pub fn new(control: Arc<VoiceControl>, mut sound: Sound, start: Start) -> Self {
+        if start.from > 0.0
+            && let Sound::Stream(stream) = &mut sound
+        {
+            // Its first read then says where to decode from.
+            stream.suspend();
+        }
         Self {
             now: Moment {
                 step: 1.0,
@@ -255,7 +266,7 @@ impl Voice {
             control,
             sound,
             start,
-            position: 0.0,
+            position: (start.from.max(0.0) * f64::from(RATE)).round(),
             heard: false,
             begun: false,
             dry: false,
@@ -398,12 +409,22 @@ impl Voice {
                 *out += sample * gains.1(i);
             }
         } else {
-            for (i, (l, r)) in mix_left.iter_mut().zip(mix_right).enumerate() {
-                let at = offset + travel(i as f64);
-                let whole = (at as usize).clamp(1, count - 3);
-                let curve = curve((at - whole as f64) as f32);
-                *l += along(&left[whole - 1..], curve) * gains.0(i);
-                *r += along(&right[whole - 1..], curve) * gains.1(i);
+            let path = Path::new(offset, from.step, bend, count);
+            let (left, right) = if std::ptr::eq(left, right) {
+                path.along(left, &mut scratch.bent[0]);
+                let both = &scratch.bent[0];
+                (both, both)
+            } else {
+                let [bent_left, bent_right] = &mut scratch.bent;
+                path.along(left, bent_left);
+                path.along(right, bent_right);
+                (&*bent_left, &*bent_right)
+            };
+            for (i, (out, sample)) in mix_left.iter_mut().zip(left).enumerate() {
+                *out += sample * gains.0(i);
+            }
+            for (i, (out, sample)) in mix_right.iter_mut().zip(right).enumerate() {
+                *out += sample * gains.1(i);
             }
         }
         self.dry = false;
@@ -418,19 +439,66 @@ impl Voice {
     }
 }
 
-/// The weights of four samples on their cubic (Catmull-Rom) curve, `t` of the
-/// way from the second to the third.
-#[inline]
-fn curve(t: f32) -> [f32; 4] {
-    [
-        t * (t * (1.0 - 0.5 * t) - 0.5),
-        1.0 + t * t * (1.5 * t - 2.5),
-        t * (0.5 + t * (2.0 - 1.5 * t)),
-        t * t * (0.5 * t - 0.5),
-    ]
+/// Where in a sound's samples each frame of a block falls when it is not
+/// played at its own speed.
+struct Path {
+    /// The sample before each frame, and how far the frame is past it.
+    whole: [u32; BLOCK],
+    part: [f32; BLOCK],
 }
 
-#[inline]
-fn along(samples: &[f32], curve: [f32; 4]) -> f32 {
-    samples.iter().zip(curve).map(|(s, w)| s * w).sum()
+impl Path {
+    /// From `offset` on, at `step` samples a frame that grows by `bend` each
+    /// frame, within `count` samples.
+    fn new(offset: f64, step: f64, bend: f64, count: usize) -> Self {
+        // In 32.32 fixed point, which a processor steps through faster than
+        // it turns numbers into indices, and exact to a ten-millionth here.
+        const ONE: f64 = (1u64 << 32) as f64;
+        let (mut at, mut step) = ((offset * ONE) as i64, (step * ONE) as i64);
+        let bend = (bend * ONE) as i64;
+        let last = count.saturating_sub(3) as u32;
+        let mut path = Self {
+            whole: [0; BLOCK],
+            part: [0.0; BLOCK],
+        };
+        for (whole, part) in path.whole.iter_mut().zip(&mut path.part) {
+            *whole = ((at >> 32) as u32).clamp(1, last);
+            *part = (at as u32 >> 1) as i32 as f32 * (1.0 / (1u32 << 31) as f32);
+            at += step;
+            step += bend;
+        }
+        path
+    }
+
+    /// `samples` at each frame, on the cubic (Catmull-Rom) curve through the
+    /// four around it.
+    fn along(&self, samples: &[f32], out: &mut [f32; BLOCK]) {
+        const LANES: usize = 16;
+        let frames = self
+            .whole
+            .chunks_exact(LANES)
+            .zip(self.part.chunks_exact(LANES));
+        for (out, (whole, part)) in out.chunks_exact_mut(LANES).zip(frames) {
+            // Gathered first, so that the arithmetic runs on many at a time.
+            let mut near = [[0.0f32; LANES]; 4];
+            for (lane, whole) in whole.iter().enumerate() {
+                let whole = *whole as usize;
+                if let Some([a, b, c, d]) = samples.get(whole - 1..whole + 3) {
+                    near[0][lane] = *a;
+                    near[1][lane] = *b;
+                    near[2][lane] = *c;
+                    near[3][lane] = *d;
+                }
+            }
+            let [a, b, c, d] = &near;
+            for (lane, (out, t)) in out.iter_mut().zip(part).enumerate() {
+                let (a, b, c, d) = (a[lane], b[lane], c[lane], d[lane]);
+                let one = 0.5 * (c - a);
+                let two = a - 2.5 * b + 2.0 * c - 0.5 * d;
+                let three = 0.5 * (d - a) + 1.5 * (b - c);
+                *out = ((three * t + two) * t + one) * t + b;
+            }
+        }
+    }
 }
+const _: () = assert!(BLOCK.is_multiple_of(16));

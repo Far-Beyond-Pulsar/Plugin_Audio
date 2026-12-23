@@ -21,11 +21,11 @@ pub mod stream;
 pub mod voice;
 
 pub use clip::Clip;
-pub use decode::{SoundInfo, SoundReader};
+pub use decode::{Overview, SoundInfo, SoundReader};
 pub use mixer::{Mixer, MixerHandle, MixerStats};
 pub use output::Output;
 pub use stream::{StreamFeeder, StreamStep, stream};
-pub use voice::{Sound, StereoGain, Voice, VoiceControl};
+pub use voice::{Sound, Start, StereoGain, Voice, VoiceControl};
 
 /// The rate everything is mixed at, in frames per second. Files are brought
 /// to it when they are decoded and the device's rate is served from it, so a

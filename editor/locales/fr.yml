@@ -1,0 +1,14 @@
+# audio plugin, sound tab - fr
+
+Audio.Category: "Audio"
+Audio.Editor: "Son"
+Audio.Empty: "il ne contient aucun son"
+Audio.File: "Son %{format}"
+Audio.Loop: "Boucle"
+Audio.Mono: "Mono"
+Audio.Pause: "Pause (Espace)"
+Audio.Play: "Lire (Espace)"
+Audio.Reading: "Lecture du son…"
+Audio.Stereo: "Stéréo"
+Audio.Stop: "Arrêter"
+Audio.Unreadable: "Ce son ne peut pas être lu : %{why}"

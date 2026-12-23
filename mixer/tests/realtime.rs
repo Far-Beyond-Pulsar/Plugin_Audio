@@ -5,8 +5,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
 
-use audio_mixer::voice::Start;
-use audio_mixer::{Clip, Mixer, Output, RATE, Sound, StereoGain, Voice, VoiceControl};
+use audio_mixer::{Clip, Mixer, Output, RATE, Sound, Start, StereoGain, Voice, VoiceControl};
 
 thread_local! {
     /// Calls to the allocator while it is watched.

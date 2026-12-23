@@ -1,0 +1,14 @@
+# audio plugin, sound tab - pt-BR
+
+Audio.Category: "Áudio"
+Audio.Editor: "Som"
+Audio.Empty: "não contém som"
+Audio.File: "Som %{format}"
+Audio.Loop: "Repetir"
+Audio.Mono: "Mono"
+Audio.Pause: "Pausar (Espaço)"
+Audio.Play: "Tocar (Espaço)"
+Audio.Reading: "Lendo o som…"
+Audio.Stereo: "Estéreo"
+Audio.Stop: "Parar"
+Audio.Unreadable: "Este som não pode ser tocado: %{why}"

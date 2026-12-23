@@ -20,10 +20,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
-use audio_mixer::voice::Start;
 use audio_mixer::{
-    BLOCK, Clip, Mixer, MixerHandle, MixerStats, Output, RATE, Sound, SoundReader, StreamFeeder,
-    StreamStep, Voice, VoiceControl, stream,
+    BLOCK, Clip, Mixer, MixerHandle, MixerStats, Output, RATE, Sound, SoundReader, Start,
+    StreamFeeder, StreamStep, Voice, VoiceControl, stream,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use editor_task_queue::{ServiceDescription, ServiceHandle, TaskContext, ThreadRole};
@@ -316,9 +315,10 @@ impl AudioEngine {
         self.shared.handle.sweep();
     }
 
-    /// Silence every sound where it is, until the next [`tick`](Self::tick).
-    pub fn hold(&self) {
-        self.shared.handle.hold(true);
+    /// While `held`, every sound is silent where it is. A [`tick`](Self::tick)
+    /// lets them go on too.
+    pub fn hold(&self, held: bool) {
+        self.shared.handle.hold(held);
     }
 
     pub fn is_held(&self) -> bool {
@@ -809,7 +809,7 @@ pub(crate) mod tests {
         until("it is held", || engine.is_held());
         engine.tick();
         assert!(!engine.is_held());
-        engine.hold();
+        engine.hold(true);
         assert!(engine.is_held(), "a pause waits for nothing");
     }
 

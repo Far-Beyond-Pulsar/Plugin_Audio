@@ -1,0 +1,14 @@
+# audio plugin, sound tab - zh-CN
+
+Audio.Category: "音频"
+Audio.Editor: "声音"
+Audio.Empty: "其中没有声音"
+Audio.File: "%{format} 声音"
+Audio.Loop: "循环"
+Audio.Mono: "单声道"
+Audio.Pause: "暂停（空格）"
+Audio.Play: "播放（空格）"
+Audio.Reading: "正在读取声音…"
+Audio.Stereo: "立体声"
+Audio.Stop: "停止"
+Audio.Unreadable: "无法播放此声音：%{why}"

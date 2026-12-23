@@ -74,6 +74,31 @@ impl SoundInfo {
     }
 }
 
+/// A whole sound at a glance ([`SoundReader::overview`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Overview {
+    /// The lowest and highest sample of each stretch, all of one length
+    /// (the last may be shorter).
+    pub levels: Vec<[f32; 2]>,
+    pub seconds: f64,
+}
+
+impl Overview {
+    /// The levels as `count` columns of a drawing.
+    pub fn columns(&self, count: usize) -> impl Iterator<Item = [f32; 2]> {
+        let len = self.levels.len();
+        (0..count).map(move |column| {
+            let from = column * len / count;
+            let to = ((column + 1) * len / count).max(from + 1).min(len);
+            self.levels[from.min(to)..to]
+                .iter()
+                .fold([0.0f32; 2], |[low, high], level| {
+                    [low.min(level[0]), high.max(level[1])]
+                })
+        })
+    }
+}
+
 /// An open sound file, decoded as it is asked for. What it gives is at the
 /// file's rate; [`Playback`] and [`SoundReader::read_all`] bring it to the
 /// mixer's.
@@ -247,6 +272,34 @@ impl SoundReader {
         self.decoder.reset();
         self.skip = sought.required_ts.saturating_sub(sought.actual_ts);
         Ok(())
+    }
+
+    /// How loud the sound is over its length, for drawing it.
+    pub fn overview(mut self) -> Overview {
+        const FRAMES: usize = 512;
+        let mut levels: Vec<[f32; 2]> = Vec::new();
+        let (mut level, mut frames) = ([0.0f32; 2], 0u64);
+        let mut wave: [Vec<f32>; 2] = Default::default();
+        while self.read(&mut wave) {
+            let [left, right] = &wave;
+            for (i, sample) in left.iter().enumerate() {
+                for sample in [Some(sample), right.get(i)].into_iter().flatten() {
+                    level = [level[0].min(*sample), level[1].max(*sample)];
+                }
+                frames += 1;
+                if frames.is_multiple_of(FRAMES as u64) {
+                    levels.push(std::mem::take(&mut level));
+                }
+            }
+            wave.iter_mut().for_each(Vec::clear);
+        }
+        if !frames.is_multiple_of(FRAMES as u64) {
+            levels.push(level);
+        }
+        Overview {
+            levels,
+            seconds: frames as f64 / f64::from(self.info.file_rate.max(1)),
+        }
     }
 
     /// Decode the whole file. `looping` resamples it as the endless wave it
@@ -548,6 +601,25 @@ pub(crate) mod tests {
         let centre = 0.1 * std::f32::consts::FRAC_1_SQRT_2;
         assert!((left[0] - 0.1 - centre).abs() < 1e-3, "{left:?}");
         assert!((right[0] - 0.2 - centre).abs() < 1e-3, "{right:?}");
+    }
+
+    #[test]
+    fn an_overview_shows_where_a_sound_is_loud() {
+        let mut wave = vec![0.0; 24_000];
+        wave[12_000..18_000].fill(0.5);
+        wave[18_000..].fill(-0.25);
+        let file = wav(24_000, 1, &wave);
+        let overview = SoundReader::open(Cursor::new(file), Some("wav"))
+            .unwrap()
+            .overview();
+        assert_eq!(overview.seconds, 1.0);
+        let columns: Vec<_> = overview.columns(8).collect();
+        assert_eq!(columns[1], [0.0, 0.0]);
+        assert!((columns[5][1] - 0.5).abs() < 1e-3 && columns[5][0] == 0.0);
+        assert!((columns[7][0] + 0.25).abs() < 1e-3);
+        // More columns than there are levels, and none at all.
+        assert_eq!(overview.columns(1000).count(), 1000);
+        assert_eq!(Overview::default().columns(3).last(), Some([0.0, 0.0]));
     }
 
     #[test]

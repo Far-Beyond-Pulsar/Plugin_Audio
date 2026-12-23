@@ -69,6 +69,16 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         register: audio_component::settings::register,
     });
 
+    // ── Editor ─────────────────────────────────────────────────────────────
+
+    // A sound file opens in a tab that plays it.
+    #[cfg(feature = "editor")]
+    p.add(plugin_manager::PluginEditorProvider {
+        origin: p.origin(),
+        id: audio_editor::PROVIDER,
+        create: || std::sync::Arc::new(audio_editor::SoundProvider),
+    });
+
     // ── Editor icons ────────────────────────────────────────────────────────
 
     // Places each source's speaker icon at its object, in the editor only.

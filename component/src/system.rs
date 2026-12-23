@@ -12,8 +12,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use audio_mixer::voice::Start;
-use audio_mixer::{MixerStats, StereoGain, VoiceControl};
+use audio_mixer::{MixerStats, Start, StereoGain, VoiceControl};
 use pulsar_component_lifecycle::{ActorCx, WorldActor};
 use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Entity, World};
@@ -150,6 +149,7 @@ impl AudioSession {
                 looping: sound.looping,
                 mono: matches!(sound.place, Place::Point { .. }),
                 fade_in: sound.fade_in,
+                from: 0.0,
             },
         });
         self.playing.push(Playing {
@@ -370,7 +370,7 @@ pub fn level_ended(world: &mut World, scope: &mut SessionScope) {
 /// The next tick lets them go on.
 pub fn paused(scope: &mut SessionScope) {
     if let Some(session) = scope.resource_mut::<AudioSession>() {
-        session.engine.hold();
+        session.engine.hold(true);
     }
 }
 

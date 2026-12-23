@@ -3,10 +3,9 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
-use audio_mixer::voice::Start;
 use audio_mixer::{
-    BLOCK, Clip, Mixer, MixerHandle, Output, RATE, Sound, SoundReader, StereoGain, StreamFeeder,
-    StreamStep, Voice, VoiceControl, stream,
+    BLOCK, Clip, Mixer, MixerHandle, Output, RATE, Sound, SoundReader, Start, StereoGain,
+    StreamFeeder, StreamStep, Voice, VoiceControl, stream,
 };
 
 /// Seconds of a constant level: what is heard is the gain.
@@ -76,6 +75,31 @@ fn pitch_changes_how_fast_a_sound_goes_by() {
         }
         let seconds = blocks as f32 * BLOCK as f32 / RATE as f32;
         assert!((seconds - 1.0 / pitch).abs() < 0.01, "{pitch}: {seconds}");
+    }
+}
+
+#[test]
+fn a_pitched_sound_is_the_same_wave_played_faster() {
+    let tone = |hertz: f32| {
+        let turn = hertz / RATE as f32 * std::f32::consts::TAU;
+        move |frame: usize| (frame as f32 * turn).sin() * 0.5
+    };
+    let wave: Vec<f32> = (0..RATE as usize).map(tone(200.0)).collect();
+    let clip = Arc::new(Clip::new(&[&wave]));
+    let (mut mixer, handle) = Mixer::new(8);
+    let sound = VoiceControl::new(StereoGain::centred(1.0), 1.37, 1.0);
+    play(&handle, &sound, &clip, Start::default());
+    let heard = listen(&mut mixer, 100);
+    let want: Vec<f32> = (0..heard.len()).map(tone(274.0)).collect();
+    // The limiter looks 1 ms ahead, so all it puts out is that much late.
+    let late = (0..100)
+        .min_by_key(|late| {
+            let off = (1000..2000).map(|i| (heard[i + late] - want[i]).abs());
+            (off.sum::<f32>() * 1e6) as u64
+        })
+        .unwrap();
+    for i in 0..20_000 {
+        assert!((heard[i + late] - want[i]).abs() < 0.002, "{i}");
     }
 }
 
@@ -268,6 +292,33 @@ fn a_streamed_sound_waits_for_its_first_piece_and_plays_to_its_end() {
     }
     let loud = heard.iter().filter(|s| **s > 0.49).count();
     assert!(loud.abs_diff(2 * RATE as usize) < 4 * BLOCK, "{loud}");
+}
+
+#[test]
+fn a_sound_starts_from_any_place_in_it() {
+    let start = Start {
+        from: 1.5,
+        ..Start::default()
+    };
+    let (mut mixer, handle) = Mixer::new(4);
+    let (sound, mut feeder) = long_sound(2, false);
+    let (streamed, whole) = (control(1.0), control(1.0));
+    handle.play(Voice::new(Arc::clone(&streamed), sound, start));
+    play(&handle, &whole, &level(2.0), start);
+    let mut ended = [None::<usize>; 2];
+    for block in 0..200 {
+        listen(&mut mixer, 1);
+        fill(&mut feeder);
+        for (ended, sound) in ended.iter_mut().zip([&streamed, &whole]) {
+            if sound.is_finished() && ended.is_none() {
+                *ended = Some(block);
+            }
+        }
+    }
+    let half = RATE as usize / 2 / BLOCK;
+    for ended in ended {
+        assert!(ended.unwrap().abs_diff(half) <= 3, "{ended:?}");
+    }
 }
 
 #[test]

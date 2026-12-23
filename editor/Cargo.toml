@@ -1,0 +1,27 @@
+[package]
+name = "audio_editor"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Audio (pulsar.audio): the tab a sound file opens in, to see and hear it"
+
+[dependencies]
+audio_mixer = { workspace = true }
+# The engine a sound is heard through is the game's own.
+audio_component = { workspace = true, features = ["editor"] }
+editor_task_queue = { workspace = true }
+gpui-ce = { workspace = true }
+ui = { workspace = true }
+ui_common = { workspace = true }
+plugin_editor_api = { workspace = true, features = ["editor"] }
+plugin_manager = { workspace = true }
+rust-i18n = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+# Headless UI tests: GPUI's test context.
+gpui-ce = { workspace = true, features = ["test-support"] }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,14 @@
+# audio plugin, sound tab - ja
+
+Audio.Category: "オーディオ"
+Audio.Editor: "サウンド"
+Audio.Empty: "音声が含まれていません"
+Audio.File: "%{format} サウンド"
+Audio.Loop: "ループ"
+Audio.Mono: "モノラル"
+Audio.Pause: "一時停止 (Space)"
+Audio.Play: "再生 (Space)"
+Audio.Reading: "サウンドを読み込み中…"
+Audio.Stereo: "ステレオ"
+Audio.Stop: "停止"
+Audio.Unreadable: "このサウンドは再生できません: %{why}"

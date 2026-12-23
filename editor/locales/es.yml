@@ -1,0 +1,14 @@
+# audio plugin, sound tab - es
+
+Audio.Category: "Audio"
+Audio.Editor: "Sonido"
+Audio.Empty: "no contiene sonido"
+Audio.File: "Sonido %{format}"
+Audio.Loop: "Repetir"
+Audio.Mono: "Mono"
+Audio.Pause: "Pausar (Espacio)"
+Audio.Play: "Reproducir (Espacio)"
+Audio.Reading: "Leyendo el sonido…"
+Audio.Stereo: "Estéreo"
+Audio.Stop: "Detener"
+Audio.Unreadable: "Este sonido no se puede reproducir: %{why}"
