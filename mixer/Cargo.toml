@@ -1,0 +1,18 @@
+[package]
+name = "audio_mixer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The playback core of audio (pulsar.audio): decoding, streaming, voices and the mixer, with no engine, no device and no thread of its own"
+
+[dependencies]
+# Quasar, the sound processing library: the output limiter and its buffers,
+# the wait-free queues and the resampler.
+quasar-core = { workspace = true }
+quasar-dsp = { workspace = true }
+quasar-audio = { workspace = true }
+# The WAV, Ogg Vorbis, MP3 and FLAC readers.
+symphonia = { version = "0.5.5", default-features = false, features = ["wav", "pcm", "adpcm", "ogg", "vorbis", "mp3", "flac"] }
+
+[lints]
+workspace = true

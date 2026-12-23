@@ -1,0 +1,36 @@
+//! The playback core of audio (`pulsar.audio`): what turns sound files and
+//! the game's wishes into samples. It knows no engine type, opens no device
+//! and starts no thread: its owner gives it all three.
+//!
+//! - [`decode`]: sound files, read whole ([`Clip`]) or piece by piece
+//!   ([`SoundReader`]), always at the mixer's own rate ([`RATE`]).
+//! - [`stream`]: a long sound's pieces on their way from the thread that
+//!   decodes them to the mixer.
+//! - [`voice`]: one playing sound, and the handle ([`VoiceControl`]) the game
+//!   changes it through.
+//! - [`mixer`]: every voice, heard or not, into one stereo signal.
+//! - [`output`]: that signal at the device's rate, channels and buffer size.
+//!
+//! Sound processing itself is Quasar's.
+
+pub mod clip;
+pub mod decode;
+pub mod mixer;
+pub mod output;
+pub mod stream;
+pub mod voice;
+
+pub use clip::Clip;
+pub use decode::{SoundInfo, SoundReader};
+pub use mixer::{Mixer, MixerHandle, MixerStats};
+pub use output::Output;
+pub use stream::{StreamFeeder, StreamStep, stream};
+pub use voice::{Sound, StereoGain, Voice, VoiceControl};
+
+/// The rate everything is mixed at, in frames per second. Files are brought
+/// to it when they are decoded and the device's rate is served from it, so a
+/// change of device leaves decoded sounds and playing voices as they are.
+pub const RATE: u32 = 48_000;
+
+/// Frames mixed at a time: 5.3 ms.
+pub const BLOCK: usize = 256;
