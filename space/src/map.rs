@@ -224,6 +224,33 @@ impl Map {
         sum
     }
 
+    /// The panels that are, at least in part, within `reach` metres or little
+    /// more in plan, by their number.
+    pub(crate) fn panels_near(
+        &self,
+        place: [f32; 3],
+        reach: f32,
+    ) -> impl Iterator<Item = (u32, &Panel)> {
+        let mut near: Vec<u32> = Vec::new();
+        if !self.panels.is_empty() {
+            for cell in cells_of([0, 2].map(|i| [place[i]; 2]), reach) {
+                near.extend(self.cells.get(&cell).into_iter().flatten());
+            }
+            near.sort_unstable();
+            near.dedup();
+        }
+        near.into_iter().map(|id| (id, &self.panels[id as usize]))
+    }
+
+    /// Whether the line from `a` to `b` goes through a panel.
+    pub(crate) fn is_through(&self, panel: u32, a: [f32; 3], b: [f32; 3]) -> bool {
+        self.panel(panel).crossed(a, b, self.origin) > 0.0
+    }
+
+    pub(crate) fn panel(&self, panel: u32) -> &Panel {
+        &self.panels[panel as usize]
+    }
+
     /// The panels of all tiles, each once, by where they are.
     fn take_panels(&mut self) {
         let tiles = self.tiles.values();

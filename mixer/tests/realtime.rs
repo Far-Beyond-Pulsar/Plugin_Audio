@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use audio_mixer::{
     Bus, BusControl, Change, Clip, Compressor, Desk, Feed, Mix, MixControl, Mixer, Output, Placed,
-    RATE, Range, Sound, Start, Voice, VoiceControl,
+    RATE, Range, Sound, Start, Thrown, Voice, VoiceControl,
 };
 
 thread_local! {
@@ -79,8 +79,18 @@ fn mixing_never_calls_the_allocator() {
         for i in 0..3 {
             let gain = Placed::centred((i + 1) as f32 * 0.1);
             let control = VoiceControl::new(gain, 0.5 + (round % 7) as f32 * 0.3, 1.0);
+            // More of them than walls are lent to, that come and go.
+            control.set_thrown(
+                (round % 5) as usize,
+                Thrown {
+                    placed: gain,
+                    late: 0.01 * i as f32,
+                    ..Thrown::NOTHING
+                },
+            );
             let start = Start {
                 looping: round % 5 == 0,
+                mono: true,
                 ..Start::default()
             };
             controls.push(Arc::clone(&control));

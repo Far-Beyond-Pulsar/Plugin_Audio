@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use audio_space::{COLUMN, COLUMNS, Map, TILE, Tile};
+use audio_space::{COLUMN, COLUMNS, Map, Panel, Solid, Stuff, TILE, Tile};
 
 pub struct Random(pub u64);
 
@@ -70,6 +70,52 @@ pub fn tile(blocks: &[Block], ceiling: f64, place: [i32; 2]) -> Tile {
             }
         }
     })
+}
+
+const TILES: i32 = 3;
+/// The ceiling of `map_of`, and the height of ears there.
+pub const HIGH: f64 = 3.0;
+pub const EARS: f64 = 1.5;
+
+/// Ground at 0 and a ceiling, all of `stuff`, with what `solid` adds at an x
+/// and z, and `panels`.
+pub fn map_of(
+    stuff: Stuff,
+    solid: impl Fn(f64, f64) -> Option<Stuff>,
+    panels: impl IntoIterator<Item = Panel>,
+) -> Map {
+    let panels: Vec<Panel> = panels.into_iter().collect();
+    let places = (0..TILES).flat_map(|z| (0..TILES).map(move |x| [x, z]));
+    Map::new(places.map(|place| {
+        let columns = |column: &mut dyn FnMut(&[Solid])| {
+            for index in 0..COLUMNS * COLUMNS {
+                let at = [index % COLUMNS, index / COLUMNS];
+                let [x, z] =
+                    [0, 1].map(|i| f64::from(place[i]) * TILE + (at[i] as f64 + 0.5) * COLUMN);
+                let piece = |low, high, stuff| Solid { low, high, stuff };
+                let mut solids = vec![piece(f64::NEG_INFINITY, 0.0, stuff)];
+                solids.extend(solid(x, z).map(|stuff| piece(0.0, HIGH, stuff)));
+                solids.push(piece(HIGH, f64::INFINITY, stuff));
+                column(&solids);
+            }
+        };
+        (place, Arc::new(Tile::of(place, columns, panels.clone())))
+    }))
+}
+
+/// A wall from one place in plan to another, from the ground up.
+pub fn panel(a: [f64; 2], b: [f64; 2], high: f64, metres: f32, stuff: Stuff) -> Panel {
+    let corner = |[x, z]: [f64; 2], y| [x, y, z];
+    Panel {
+        corners: [
+            corner(a, 0.0),
+            corner(b, 0.0),
+            corner(b, high),
+            corner(a, high),
+        ],
+        metres,
+        stuff,
+    }
 }
 
 /// `count` by `count` rooms 8 m wide, with walls half a metre thick and a door

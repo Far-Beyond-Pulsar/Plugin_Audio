@@ -62,7 +62,7 @@ impl Surround {
 pub const MOST_SPEAKERS: usize = 8;
 /// The most of them that share a sound: overhead, where a room has none, it
 /// is on all.
-pub(crate) const SHARES: usize = MOST_SPEAKERS;
+const SHARES: usize = MOST_SPEAKERS;
 
 /// How loud a sound is, and where it comes from.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -101,6 +101,83 @@ pub(crate) struct Spot {
     pub around: [(u8, f32); SHARES],
     /// When each ear gets it, in [`FINE`] parts of a sample.
     delays: [u16; 2],
+}
+
+/// A sound's shares and level at the edge of a block.
+#[derive(Clone, Copy)]
+pub(crate) struct Aim<'a> {
+    pub spot: &'a Spot,
+    pub level: f32,
+}
+
+impl Aim<'_> {
+    /// How loud it is in an ear as it is.
+    pub fn ear(&self, ear: usize) -> f32 {
+        self.spot.ears[ear] * self.level
+    }
+
+    /// How loud it is on one of the speakers around.
+    fn on(&self, speaker: u8) -> f32 {
+        let shares = self.spot.around.iter();
+        let share: f32 = shares.filter(|on| on.0 == speaker).map(|on| on.1).sum();
+        share * self.level
+    }
+}
+
+/// The end of a sound's last block, for the ear that gets it later.
+pub(crate) struct Trail(Box<[f32; PAST]>);
+
+impl Default for Trail {
+    fn default() -> Self {
+        Self(Box::new([0.0; PAST]))
+    }
+}
+
+impl Trail {
+    /// Go on from the end of `block`.
+    pub fn follow(&mut self, block: &[f32; BLOCK]) {
+        self.0.copy_from_slice(&block[BLOCK - PAST..]);
+    }
+
+    /// Add a block of a sound that comes from somewhere to `mix`, going from
+    /// one aim to another.
+    pub fn play(
+        &mut self,
+        mix: &mut Wave,
+        stand: &Stand,
+        block: &[f32; BLOCK],
+        [from, to]: [Aim<'_>; 2],
+        spare: &mut [[f32; BLOCK]; 2],
+    ) {
+        for ear in 0..2 {
+            mix.add_ear(ear, block, [from.ear(ear), to.ear(ear)]);
+        }
+        if !stand.is_around() {
+            return;
+        }
+        let mut samples = [0.0; PAST + BLOCK];
+        samples[..PAST].copy_from_slice(&*self.0);
+        samples[PAST..].copy_from_slice(block);
+        self.follow(block);
+        // The speakers it goes to, and those it comes from that are not among
+        // them.
+        let shares = |aim: &Aim<'_>| aim.spot.around.map(|(speaker, gain)| (gain > 0.0, speaker));
+        let (before, after) = (shares(&from), shares(&to));
+        let left = before.into_iter().filter(|on| !after.contains(on));
+        let speakers = after.into_iter().chain(left);
+        let mut on = [(0, (0.0, 0.0)); 2 * SHARES];
+        let mut count = 0;
+        for (_, speaker) in speakers.filter(|on| on.0) {
+            let gains = (from.on(speaker), to.on(speaker));
+            if gains != (0.0, 0.0) {
+                on[count] = (usize::from(speaker), gains);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            stand.add(mix, &samples, (from.spot, to.spot), &on[..count], spare);
+        }
+    }
 }
 
 /// Turns directions into shares, and what the speakers get into what the
@@ -202,7 +279,7 @@ impl Stand {
         }
     }
 
-    pub fn is_around(&self) -> bool {
+    fn is_around(&self) -> bool {
         !matches!(self.around, Around::Nothing)
     }
 
@@ -259,7 +336,7 @@ impl Stand {
     /// Add a block to the speakers `on`, each from one gain to another, as it
     /// goes from where `from` says to where `to` does. `samples` has the
     /// [`PAST`] ones before the block too.
-    pub fn add(
+    fn add(
         &self,
         wave: &mut Wave,
         samples: &[f32; PAST + BLOCK],

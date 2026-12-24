@@ -114,6 +114,26 @@ with no material).
 them, 13 ms for a search through 400 rooms, 0.02 to 0.07 ms for each sound, 0.5 ms for what the place echoes, and 3 ms to
 compare 4,000 things that move with the openings. A portal adds 2 ms once, and 0.012 ms for each sound.
 
+### The walls next to one
+
+The loudest sounds are also heard from the walls, the floor and the ceiling near them: each a few thousandths of a second
+later, as dull as the wall is, and from its own side. That is how one hears that a wall is close, and where it is. The
+rest of the echo is as loud as without them, all together.
+
+- Project settings, page **Spatial**: `Sounds with Reflections`, 8 of them by default, up to 16, or none. Which ones they
+  are goes by how loud they are and their priority. `Reverb` sets how loud the walls are too.
+- **`space/src/bounce.rs`** finds them: a flat wall is a mirror to sound, so what it throws back comes from the sound's
+  image behind it. One bounce is kept of each wall, up to 7 for a sound, within 30 m of the view and 16 m of a wall. A
+  wall counts by how much of the piece of it that is needed is there, so walking past its end is not heard as a step.
+  `tests/bounces.rs` compares it with the exact images in a room.
+- **`mixer/src/thrown.rs`** plays them, from what each of these sounds was in the last eighth of a second. As one walks,
+  their ways get longer and shorter evenly; another wall fades in where one fades out.
+- Not heard: what is thrown back twice before it arrives (the echo has it), leaning walls, closed doors, and the walls
+  behind a portal.
+
+Finding them takes 0.05 ms for a sound, and up to 0.15 ms between many thin walls, on the thread that searches the level.
+Mixing the walls of 16 sounds is about 1% of a core.
+
 ## On headphones and on speakers around the room
 
 Sounds with a place in the world are heard from all around on headphones: behind, above and below as well as from the

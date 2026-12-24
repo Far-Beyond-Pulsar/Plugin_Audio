@@ -22,7 +22,8 @@ use crate::desk::Desk;
 use crate::feed::Feed;
 use crate::room::{Room, RoomControl};
 use crate::stage::{Stage, Stand};
-use crate::voice::{Scratch, Step, Voice, approach, per_block};
+use crate::thrown::Walls;
+use crate::voice::{Around, Scratch, Step, Voice, approach, per_block};
 use crate::wave::{Wave, ramp};
 use crate::{BLOCK, RATE};
 
@@ -250,6 +251,7 @@ pub struct Mixer {
     /// How loud all is: it is faded out for that.
     open: f32,
     room: Box<Room>,
+    walls: Box<Walls>,
     scratch: Box<Scratch>,
     limiter: OutputSafety,
 }
@@ -308,6 +310,7 @@ impl Mixer {
             next: None,
             open: 1.0,
             room: Box::new(Room::new()),
+            walls: Box::new(Walls::new()),
             scratch: Box::default(),
             limiter,
         };
@@ -378,6 +381,7 @@ impl Mixer {
             for voice in &mut self.voices {
                 voice.stand_on(&self.stand);
             }
+            self.walls.stand_on(&self.stand);
         }
     }
 
@@ -414,17 +418,16 @@ impl Mixer {
                 at += 1;
                 continue;
             }
-            let level = self.desk.level_at(place);
+            let bus = self.desk.level_at(place);
             let feed = voice.tap().map(|tap| tap.feed);
             let shared = feed.and_then(|at| self.feeds[at].as_ref());
             let step = self.desk.feed(place, |wave| {
-                let step = voice.play(
-                    wave,
-                    (&mut self.room, level),
-                    &self.stand,
-                    shared,
-                    &mut self.scratch,
-                );
+                let around = Around {
+                    room: &mut self.room,
+                    bus,
+                    walls: &mut self.walls,
+                };
+                let step = voice.play(wave, around, &self.stand, shared, &mut self.scratch);
                 (step, step != Step::Unheard)
             });
             match step {
@@ -447,6 +450,7 @@ impl Mixer {
             }
             at += 1;
         }
+        self.walls.play(&mut self.desk, &self.stand);
         self.desk.feed(0, |wave| {
             let rings = self.room.play(&self.shared.room, &self.stand, wave);
             ((), rings)

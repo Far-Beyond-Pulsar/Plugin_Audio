@@ -56,6 +56,13 @@ impl Wave {
         &mut groups[group]
     }
 
+    /// Add `samples` to an ear's own signal, from one gain to another.
+    pub fn add_ear(&mut self, ear: usize, samples: &[f32; BLOCK], [from, to]: [f32; 2]) {
+        if [from, to] != [0.0; 2] {
+            ramp_add(&mut self.ears[ear], samples, from, to);
+        }
+    }
+
     /// Add `samples` to the signal `at`, from one gain to another.
     pub fn add_around(&mut self, at: usize, samples: &[f32; BLOCK], (from, to): (f32, f32)) {
         self.fed |= 1 << at;

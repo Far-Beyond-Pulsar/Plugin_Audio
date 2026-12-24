@@ -1,19 +1,20 @@
 //! What a crowded scene costs the device's thread: many looping sounds, the
 //! loudest of them mixed.
 //!
-//! `cargo run --release -p audio_mixer --example crowd [playing] [mixed] [buses] [walls] [shared] [stage]`
+//! `cargo run --release -p audio_mixer --example crowd [playing] [mixed] [buses] [walls] [shared] [stage] [thrown]`
 //!
 //! Every bus filters, equalises and compresses what it holds. With `walls` 1
 //! every sound comes through one, into a room. With `shared` 8, every 8 of them
 //! are speakers of one file, each with a channel of it. With `stage` 1 all are
-//! around the listener, who turns, on headphones, and with 2 on 7.1 speakers.
+//! around the listener, who turns, on headphones, and with 2 on 7.1 speakers. With
+//! `thrown` 16, seven walls throw back each of the first 16.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use audio_mixer::{
-    Air, BLOCK, Bus, BusControl, Clip, Compressor, Desk, Feed, Mixer, Placed, RATE, Range, Sound,
-    Stage, Start, Surround, Tone, Voice, VoiceControl,
+    Air, BLOCK, Bus, BusControl, Clip, Compressor, Desk, Feed, MOST_THROWN, Mixer, Placed, RATE,
+    Range, Sound, Stage, Start, Surround, Thrown, Tone, Voice, VoiceControl,
 };
 
 /// `count` buses in a chain of groups of four, each with all it can have.
@@ -56,6 +57,7 @@ fn main() {
         1 => Stage::Headphones,
         _ => Stage::Surround(Surround::Eight),
     };
+    let thrown: usize = args.next().unwrap_or(0);
     // Where sound `n` is after `block` blocks.
     let place = |n: usize, block: usize, level: f32| {
         if stage == Stage::Speakers {
@@ -104,6 +106,16 @@ fn main() {
                     high: 0.4,
                     room: 0.01,
                 });
+            }
+            for at in 0..if n < thrown { MOST_THROWN } else { 0 } {
+                let placed = place(n + 7 * at, 0, 0.1);
+                let late = 0.005 + 0.004 * at as f32;
+                let air = Air {
+                    middle: 0.9,
+                    high: 0.8,
+                    room: 0.0,
+                };
+                control.set_thrown(at, Thrown { placed, late, air });
             }
             control.set_bus((n % buses.max(1)) as u32);
             controls.push(Arc::clone(&control));

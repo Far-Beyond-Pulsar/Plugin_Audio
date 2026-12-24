@@ -19,6 +19,8 @@
 //! - [`mixer`]: every voice, heard or not, into what the listener hears.
 //! - [`room`]: what is between a sound and the listener, and the room both
 //!   are in.
+//! - [`thrown`]: what the walls next to them throw back of the sounds that
+//!   matter most.
 //! - [`output`]: that signal at the device's rate, channels and buffer size.
 //!
 //! Sound processing itself is Quasar's.
@@ -35,6 +37,7 @@ pub mod reel;
 pub mod room;
 pub mod stage;
 pub mod stream;
+pub mod thrown;
 pub mod voice;
 mod wave;
 
@@ -50,6 +53,7 @@ pub use reel::Sound;
 pub use room::Air;
 pub use stage::{Placed, Stage, Surround};
 pub use stream::{StreamFeeder, StreamStep, stream};
+pub use thrown::{LATEST, MOST_THROWN, MOST_WITH_WALLS, Thrown};
 pub use voice::{Start, Voice, VoiceControl};
 
 /// The rate everything is mixed at, in frames per second. Files are brought

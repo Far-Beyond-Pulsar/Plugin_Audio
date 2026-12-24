@@ -5,6 +5,7 @@
 //! What a sound is (its file, volume, pitch, distances) stays on its
 //! component.
 
+use audio_mixer::MOST_WITH_WALLS;
 use engine_state::settings::{
     ConfigManager, DropdownOption, FieldType, NS_PROJECT, NamespaceSchema, SchemaEntry, Validator,
 };
@@ -90,6 +91,8 @@ pub struct AudioConfig {
     pub walls: bool,
     /// How much of the place they are in is heard: 1 is as it would be.
     pub reverb: f32,
+    /// The most sounds whose nearest walls are heard one by one: the loudest.
+    pub reflections: usize,
     /// Decoded sounds kept for reuse, in bytes; sounds no voice plays are
     /// dropped first.
     pub clip_cache_bytes: usize,
@@ -105,6 +108,7 @@ impl Default for AudioConfig {
             stereo_panning: true,
             walls: true,
             reverb: 1.0,
+            reflections: 8,
             clip_cache_bytes: 256 << 20,
         }
     }
@@ -147,6 +151,7 @@ impl AudioConfig {
             reverb: get("reverb")
                 .and_then(|v| v.as_float().ok())
                 .map_or(defaults.reverb, |v| v.clamp(0.0, 2.0) as f32),
+            reflections: int("reflections", defaults.reflections).min(MOST_WITH_WALLS),
             clip_cache_bytes: int("clip_cache_mb", defaults.clip_cache_bytes >> 20)
                 .saturating_mul(1 << 20),
         }
@@ -267,6 +272,23 @@ pub fn register(cfg: &'static ConfigManager) {
             .validator(Validator::float_range(0.0, 2.0)),
         )
         .setting(
+            "reflections",
+            SchemaEntry::new(
+                "The loudest positional sources are also heard from the walls, floor and ceiling \
+                 next to them, each a moment later and from its own side, so one hears how close \
+                 a wall is. This is how many of them. The rest only have the reverb, which sets \
+                 how loud these are too",
+                defaults.reflections as i64,
+            )
+            .label("Sounds with Reflections")
+            .page("Spatial")
+            .field_type(sizes(&[0, 4, 8, 16], |v| match v {
+                0 => "None".to_owned(),
+                v => format!("{v} sounds"),
+            }))
+            .validator(Validator::int_range(0, MOST_WITH_WALLS as i64)),
+        )
+        .setting(
             "max_voices",
             SchemaEntry::new(
                 "Most sounds heard at once: the loudest, counting their priority. The others \
@@ -331,6 +353,7 @@ mod tests {
             ("stereo_panning", ConfigValue::Bool(false)),
             ("walls", ConfigValue::Bool(false)),
             ("reverb", ConfigValue::Float(0.5)),
+            ("reflections", ConfigValue::Int(4)),
             ("max_voices", ConfigValue::Int(16)),
             ("clip_cache_mb", ConfigValue::Int(64)),
         ] {
