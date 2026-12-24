@@ -20,6 +20,7 @@ use pulsar_scenedb::{Entity, World};
 use serde::{Deserialize, Serialize};
 
 use crate::mixer::{AMBIENCE, BusName, EFFECTS, INTERFACE};
+use crate::settings::HeardOn;
 
 /// The class names scripts and level files use.
 pub const AUDIO_SOURCE_CLASS_NAME: &str = "AudioSourceComponent";
@@ -257,6 +258,8 @@ pub struct Wanted {
     pub volumes: BTreeMap<String, f32>,
     /// The saved mixes that are on.
     pub mixes: BTreeSet<String>,
+    /// What the player listens with, where they chose it.
+    pub heard_on: Option<HeardOn>,
 }
 
 /// A sound as it was when it was asked for.

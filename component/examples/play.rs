@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use audio_component::engine::{AudioEngine, Listening, PlayCommand};
-use audio_mixer::{Start, StereoGain, VoiceControl};
+use audio_mixer::{Placed, Start, VoiceControl};
 
 fn main() {
     tracing_subscriber::fmt().init();
@@ -22,7 +22,7 @@ fn main() {
     let (volume, seconds) = (number(1.0), number(10.0));
 
     let engine = AudioEngine::start(Listening::Device);
-    let control = VoiceControl::new(StereoGain::centred(volume), 1.0, 1.0);
+    let control = VoiceControl::new(Placed::centred(volume), 1.0, 1.0);
     engine.play(PlayCommand {
         asset: std::path::absolute(&asset)
             .map_or(asset, |path| path.to_string_lossy().into_owned()),

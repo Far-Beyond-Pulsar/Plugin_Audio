@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use audio_mixer::{
-    BLOCK, Bus, BusControl, Change, Clip, Desk, Feed, Mix, MixControl, Mixer, RATE, Range, Sound,
-    SoundReader, Start, StereoGain, StreamFeeder, StreamStep, VoiceControl, stream,
+    BLOCK, Bus, BusControl, Change, Clip, Desk, Feed, Mix, MixControl, Mixer, Placed, RATE, Range,
+    Sound, SoundReader, Start, StreamFeeder, StreamStep, VoiceControl, stream,
 };
 
 const CHANNELS: usize = 8;
@@ -22,9 +22,18 @@ fn level(channel: usize) -> f32 {
     0.05 * (channel + 1) as f32
 }
 
+/// A sound that is `left` and `right` loud on speakers.
+fn ears(left: f32, right: f32) -> Placed {
+    let pan = right.atan2(left) * std::f32::consts::FRAC_2_PI * 2.0 - 1.0;
+    Placed {
+        level: ((left * left + right * right) / 2.0).sqrt(),
+        to: [pan, 0.0, 0.0],
+    }
+}
+
 /// A voice of channel `channel`, from 1 on, in one ear or both.
 fn voice(channel: u32, left: f32, right: f32) -> Arc<VoiceControl> {
-    let control = VoiceControl::new(StereoGain { left, right }, 1.0, 1.0);
+    let control = VoiceControl::new(ears(left, right), 1.0, 1.0);
     control.set_channel(channel);
     control
 }
@@ -127,7 +136,7 @@ fn speakers_of_one_feed_stay_together_at_any_speed() {
         }
     }
     assert_eq!(pair[0].seconds(), pair[1].seconds());
-    pair[1].set_gain(StereoGain::default());
+    pair[1].place(Placed::default());
     listen(&mut mixer, 10);
     assert!(listen(&mut mixer, 10).iter().any(|f| f[0] > 0.3));
 }
@@ -281,7 +290,7 @@ fn a_long_file_is_opened_once_and_its_speakers_wait_for_it_together() {
     let stuck = speakers[0].seconds();
     assert!(speakers.iter().all(|s| s.seconds() == stuck));
     // The one nobody heard comes in where the others are.
-    speakers[2].set_gain(StereoGain::centred(1.0));
+    speakers[2].place(Placed::centred(1.0));
     fill(&mut feeder);
     near(
         last(&mut mixer, 10),

@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-use audio_mixer::{Air, MixerStats, Start, StereoGain, VoiceControl};
+use audio_mixer::{Air, MixerStats, Placed, Stage, Start, VoiceControl};
 use pulsar_component_lifecycle::{ActorCx, WorldActor};
 use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Entity, World};
@@ -24,9 +24,9 @@ use crate::component::*;
 use crate::engine::{AudioEngine, Listening, PlayCommand};
 use crate::live::{self, LiveSession, PlayingSound, Snapshot};
 use crate::mixing::Mixing;
-use crate::settings::AudioConfig;
+use crate::settings::{AudioConfig, HeardOn};
 use crate::space::{self, Space, Way};
-use crate::spatial::{distance, positional_gain, zone_level};
+use crate::spatial::{distance, placed, zone_level};
 
 struct Playing {
     /// Unlike any other's of the session.
@@ -44,6 +44,8 @@ struct AudioSession {
     /// The project's mix, re-read when `settings` reports a change.
     config: AudioConfig,
     settings: Watch,
+    /// What the player chose to listen with, over the project's setting.
+    heard_on: Option<HeardOn>,
     mixing: Mixing,
     live: Arc<LiveSession>,
     playing: Vec<Playing>,
@@ -110,7 +112,7 @@ impl Playing {
 }
 
 fn control_of(sound: &Sound, mixing: &mut Mixing) -> Arc<VoiceControl> {
-    let control = VoiceControl::new(StereoGain::default(), sound.pitch, sound.priority);
+    let control = VoiceControl::new(Placed::default(), sound.pitch, sound.priority);
     control.set_bus(mixing.id(&sound.bus));
     control.set_channel(sound.channel);
     control
@@ -137,7 +139,7 @@ impl Ears<'_> {
     fn hear(&mut self, playing: &mut Playing) {
         let volume = playing.sound.volume;
         let (gain, air) = match playing.sound.place {
-            Place::Screen => (StereoGain::centred(volume), Air::CLEAR),
+            Place::Screen => (Placed::centred(volume), Air::CLEAR),
             Place::Zone {
                 position,
                 radius,
@@ -145,7 +147,7 @@ impl Ears<'_> {
             } => {
                 let distance = self.listener.map_or(0.0, |l| distance(l, position));
                 let level = volume * zone_level(distance, radius, fade);
-                (StereoGain::centred(level), Air::CLEAR)
+                (Placed::centred(level), Air::CLEAR)
             }
             Place::Point {
                 position,
@@ -155,7 +157,7 @@ impl Ears<'_> {
             } => {
                 let gain = |position, volume| {
                     let (min, max) = (min_distance, max_distance);
-                    positional_gain(self.listener, position, volume, min, max, self.config)
+                    placed(self.listener, position, volume, min, max, self.config)
                 };
                 match (&mut self.space, self.listener) {
                     (Some(space), Some(listener))
@@ -182,7 +184,7 @@ impl Ears<'_> {
                 }
             }
         };
-        playing.control.set_gain(gain);
+        playing.control.place(gain);
         playing.control.set_air(air);
     }
 }
@@ -217,6 +219,7 @@ impl AudioSession {
                 engine_state::settings::global_config(),
                 crate::settings::OWNER,
             ),
+            heard_on: None,
             playing: Vec::new(),
             starting: Vec::new(),
             last_id: 0,
@@ -245,8 +248,11 @@ impl AudioSession {
     ) {
         self.apply_settings(engine_state::settings::global_config());
         if let Some(wanted) = take_wanted(world) {
+            self.heard_on = wanted.heard_on;
             self.mixing.want(wanted);
         }
+        let heard_on = self.heard_on.unwrap_or(self.config.heard_on);
+        self.engine.set_heard_on(heard_on);
         self.engine.tick();
         let seconds = self.last_tick.elapsed().as_secs_f32();
         self.last_tick = Instant::now();
@@ -275,7 +281,7 @@ impl AudioSession {
             let (sound, control) = (&playing.sound, &playing.control);
             let seen = live::Seen {
                 sound,
-                gain: control.gain().peak(),
+                gain: control.placed().level,
                 listener,
                 is_mixed: control.is_mixed(),
                 is_loading: self.engine.is_loading(&sound.asset),
@@ -618,6 +624,12 @@ pub fn stats(scope: &SessionScope) -> Option<MixerStats> {
         .map(|session| session.engine.stats())
 }
 
+/// What the session of `scope` mixes for.
+pub fn stage(scope: &SessionScope) -> Option<Stage> {
+    let session = scope.resource::<AudioSession>()?;
+    Some(session.engine.stage())
+}
+
 /// The `pulsar.audio.update` system.
 pub fn update(ctx: &mut SystemContext<'_>) {
     if !ctx.runtime.kind().is_playing() {
@@ -764,6 +776,51 @@ mod tests {
             "{loudest:?}"
         );
         assert!(game.session.playing.is_empty());
+    }
+
+    /// On speakers a sound from the right is the right one's alone. Around the
+    /// head both ears hear it, the far one less.
+    #[test]
+    fn a_sound_is_placed_for_what_the_player_listens_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let asset = tone(dir.path(), "hum.wav", 0.5);
+        let mut game = Game::new();
+        let right = Place::Point {
+            position: [5.0, 0.0, 0.0],
+            min_distance: 2.0,
+            max_distance: 30.0,
+            ignores_walls: false,
+        };
+        let handle = game.play(&asset, 1.0, true, right);
+        until("it is heard", || {
+            game.tick();
+            game.is_heard(handle)
+        });
+        let far_ear = |game: &mut Game| {
+            // The change itself is a short fade.
+            for _ in 0..8 {
+                game.tick();
+            }
+            let heard = game.tick();
+            let peak = |ear: usize| heard.iter().fold(0.0f32, |most, f| most.max(f[ear].abs()));
+            peak(0) / peak(1)
+        };
+        // Nothing says that the output is worn, so this is for speakers.
+        assert_eq!(game.session.config.heard_on, HeardOn::Automatic);
+        assert!(far_ear(&mut game) < 0.05);
+        game.session.config.heard_on = HeardOn::Headphones;
+        let around = far_ear(&mut game);
+        assert!((0.1..0.95).contains(&around), "{around}");
+        // What the player chose is over the project's setting.
+        want(&mut game.world, |wanted| {
+            wanted.heard_on = Some(HeardOn::Speakers);
+        });
+        assert!(far_ear(&mut game) < 0.05);
+        want(&mut game.world, |wanted| {
+            wanted.heard_on = Some(HeardOn::Headphones);
+        });
+        let again = far_ear(&mut game);
+        assert!((again - around).abs() < 0.05, "{again} {around}");
     }
 
     #[test]
@@ -1099,15 +1156,19 @@ mod tests {
         let gain = |game: &Game| {
             let mut playing = game.session.playing.iter();
             let one = playing.find(|p| p.player == Player::Handle(music));
-            one.unwrap().control.gain()
+            one.unwrap().control.placed()
         };
         let before = gain(&game);
         game.listener.position = [200.0, 1.6, 8.9];
         for tick in 0..60 {
             let _ = game.tick();
             let now = gain(&game);
-            let off = (now.peak() - before.peak()).abs() / before.peak();
-            assert!(off < 0.1, "{tick}: {now:?}, {before:?} before");
+            let off = (now.level - before.level).abs() / before.level;
+            let side = (now.to[0] - before.to[0]).abs();
+            assert!(
+                off < 0.1 && side < 0.15,
+                "{tick}: {now:?}, {before:?} before"
+            );
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
     }

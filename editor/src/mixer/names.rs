@@ -1,9 +1,10 @@
-//! Picking a bus or a saved mix of the project's mixer in the properties and
-//! on Blueprint pins.
+//! Picking a bus or a saved mix of the project's mixer, or a way of listening,
+//! in the properties and on Blueprint pins.
 
 use std::any::TypeId;
 
 use audio_component::mixer::{BusName, MixName, MixerFile};
+use audio_component::settings::{HeardOn, HeardOnName};
 use gpui::*;
 use pulsar_reflection::{
     BoundPropertyEditor, PropertyEditorArgs, PropertyEditorFactory, PropertyWriteBack,
@@ -13,7 +14,7 @@ use ui::Sizable as _;
 use ui::button::Button;
 use ui::menu::PopupMenuItem;
 
-/// A name that is one of those in a mixer.
+/// A name that is one of those there are, in a mixer mostly.
 trait Named: From<String> + std::ops::Deref<Target = str> + Send + 'static {
     fn of(mixer: &MixerFile) -> Vec<String>;
 }
@@ -21,6 +22,12 @@ trait Named: From<String> + std::ops::Deref<Target = str> + Send + 'static {
 impl Named for BusName {
     fn of(mixer: &MixerFile) -> Vec<String> {
         mixer.buses.iter().map(|bus| bus.name.clone()).collect()
+    }
+}
+
+impl Named for HeardOnName {
+    fn of(_: &MixerFile) -> Vec<String> {
+        HeardOn::ALL.map(|(_, name)| name.to_owned()).into()
     }
 }
 
@@ -105,5 +112,11 @@ inventory::submit! {
     UiPropertyEditorHint {
         type_id: TypeId::of::<MixName>(),
         fn_ptr: erase_property_editor_fn_ptr(picker::<MixName> as PropertyEditorFactory),
+    }
+}
+inventory::submit! {
+    UiPropertyEditorHint {
+        type_id: TypeId::of::<HeardOnName>(),
+        fn_ptr: erase_property_editor_fn_ptr(picker::<HeardOnName> as PropertyEditorFactory),
     }
 }

@@ -24,10 +24,13 @@ use std::time::{Duration, Instant};
 
 use audio_mixer::{
     BLOCK, Clip, Desk, Feed, Mixer, MixerHandle, MixerStats, Output, RATE, Sound, SoundReader,
-    Start, StreamFeeder, StreamStep, Voice, VoiceControl, stream,
+    Stage, Start, StreamFeeder, StreamStep, Voice, VoiceControl, stream,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use editor_task_queue::{ServiceDescription, ServiceHandle, TaskContext, ThreadRole};
+
+use crate::settings::HeardOn;
+use crate::worn;
 
 /// Sounds that can play at once, heard or not. Each costs a few hundred
 /// bytes and tens of nanoseconds a block while it is not heard.
@@ -184,7 +187,17 @@ struct Shared {
     last_tick: AtomicU64,
     started: Instant,
     listening: Listening,
+    hearing: Mutex<Hearing>,
     closing: AtomicBool,
+}
+
+/// What the mix is made for.
+#[derive(Default)]
+struct Hearing {
+    heard_on: HeardOn,
+    /// The output is worn on the head, as far as the system says.
+    is_worn: bool,
+    stage: Stage,
 }
 
 const NEVER: u64 = u64::MAX;
@@ -194,6 +207,21 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
+    /// Take a change to what the mix is made for.
+    fn hear(&self, change: impl FnOnce(&mut Hearing)) {
+        let mut hearing = lock(&self.hearing);
+        change(&mut hearing);
+        let stage = match hearing.heard_on {
+            HeardOn::Speakers => Stage::Speakers,
+            HeardOn::Automatic if !hearing.is_worn => Stage::Speakers,
+            HeardOn::Automatic | HeardOn::Headphones => Stage::Headphones,
+        };
+        if std::mem::replace(&mut hearing.stage, stage) != stage {
+            tracing::info!("audio: mixing for {stage:?}");
+            self.handle.set_stage(stage);
+        }
+    }
+
     fn closing(&self) -> bool {
         self.closing.load(Ordering::Acquire)
     }
@@ -273,6 +301,7 @@ impl AudioEngine {
             last_tick: AtomicU64::new(NEVER),
             started: Instant::now(),
             listening,
+            hearing: Mutex::default(),
             closing: AtomicBool::new(false),
         });
         let (files, wanted) = channel();
@@ -400,6 +429,16 @@ impl AudioEngine {
     /// Mix at most this many sounds at once.
     pub fn set_most_heard(&self, count: usize) {
         self.shared.handle.set_most_heard(count);
+    }
+
+    /// Mix for what the player listens with.
+    pub fn set_heard_on(&self, heard_on: HeardOn) {
+        self.shared.hear(|hearing| hearing.heard_on = heard_on);
+    }
+
+    /// What the mix is made for now.
+    pub fn stage(&self) -> Stage {
+        lock(&self.shared.hearing).stage
     }
 
     /// The game ticked: sounds go on. Once ticked, the engine holds them
@@ -611,6 +650,8 @@ fn open_device(shared: &Arc<Shared>, failed: &Sender<DeviceEvent>) -> Result<Dev
     };
     let stream = build(&device, &config.config(), shared, failed.clone())
         .map_err(|error| error.to_string())?;
+    let is_worn = worn::is_default_output();
+    shared.hear(|hearing| hearing.is_worn = is_worn);
     stream.play().map_err(|error| error.to_string())?;
     tracing::info!(
         "audio: playing on '{name}', {} channels at {} Hz",
@@ -784,7 +825,7 @@ impl Silence {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use audio_mixer::StereoGain;
+    use audio_mixer::Placed;
 
     use super::*;
 
@@ -838,7 +879,7 @@ pub(crate) mod tests {
     }
 
     fn play(engine: &AudioEngine, asset: &str, looping: bool) -> Arc<VoiceControl> {
-        let control = VoiceControl::new(StereoGain::centred(0.5), 1.0, 1.0);
+        let control = VoiceControl::new(Placed::centred(0.5), 1.0, 1.0);
         engine.play(PlayCommand {
             asset: asset.to_owned(),
             control: Arc::clone(&control),
@@ -855,6 +896,15 @@ pub(crate) mod tests {
             lock(&engine.shared.sounds).get(asset),
             Some(Loaded::Whole(_) | Loaded::Long(_) | Loaded::Failed)
         )
+    }
+
+    /// A sound that is `left` and `right` loud on speakers.
+    fn ears(left: f32, right: f32) -> Placed {
+        let pan = right.atan2(left) * std::f32::consts::FRAC_2_PI * 2.0 - 1.0;
+        Placed {
+            level: ((left * left + right * right) / 2.0).sqrt(),
+            to: [pan, 0.0, 0.0],
+        }
     }
 
     #[test]
@@ -893,7 +943,7 @@ pub(crate) mod tests {
                 ..Start::default()
             };
             let speakers = [(1, 1.0, 0.0), (8, 0.0, 1.0), (3, 0.0, 0.0)].map(|(n, left, right)| {
-                let control = VoiceControl::new(StereoGain { left, right }, 1.0, 1.0);
+                let control = VoiceControl::new(ears(left, right), 1.0, 1.0);
                 control.set_channel(n);
                 control
             });

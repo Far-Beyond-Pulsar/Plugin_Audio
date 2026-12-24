@@ -33,7 +33,7 @@ pub const VOLUME: std::ops::RangeInclusive<f32> = -80.0..=12.0;
 macro_rules! name_type {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
-        #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+        #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
         #[serde(transparent)]
         pub struct $name(pub String);
 
@@ -69,6 +69,8 @@ macro_rules! name_type {
         };
     };
 }
+
+pub(crate) use name_type;
 
 name_type! {
     /// A bus of the project's mixer. The editor offers those there are.

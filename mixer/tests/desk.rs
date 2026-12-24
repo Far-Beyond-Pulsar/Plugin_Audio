@@ -5,7 +5,7 @@ use std::sync::Arc;
 use audio_mixer::desk::{amplitude, decibels};
 use audio_mixer::{
     BLOCK, Bus, BusControl, Change, Clip, Compressor, Desk, Duck, Mix, MixControl, Mixer,
-    MixerHandle, RATE, Range, Sound, Start, StereoGain, Voice, VoiceControl,
+    MixerHandle, Placed, RATE, Range, Sound, Start, Voice, VoiceControl,
 };
 
 /// A bus that changes nothing, and its control.
@@ -29,7 +29,7 @@ fn tone(hertz: f32, level: f32) -> Arc<Clip> {
 
 /// A loop of `clip` on the bus `id`.
 fn play(handle: &MixerHandle, clip: &Arc<Clip>, id: u32) -> Arc<VoiceControl> {
-    let control = VoiceControl::new(StereoGain::centred(1.0), 1.0, 1.0);
+    let control = VoiceControl::new(Placed::centred(1.0), 1.0, 1.0);
     control.set_bus(id);
     let start = Start {
         looping: true,
@@ -289,7 +289,7 @@ fn a_broken_sound_does_not_silence_the_bus() {
     far.range.low_pass = 2_000.0;
     handle.set_desk(desk(&[&out, &far]));
     let broken = Arc::new(Clip::new(&[&vec![f32::NAN; 512]]));
-    let control = VoiceControl::new(StereoGain::centred(1.0), 1.0, 1.0);
+    let control = VoiceControl::new(Placed::centred(1.0), 1.0, 1.0);
     control.set_bus(1);
     handle.play(Voice::new(control, Sound::Clip(broken), Start::default()));
     listen(&mut mixer, 0.1);
@@ -308,7 +308,7 @@ fn a_bus_counts_in_which_sounds_are_heard() {
     handle.set_desk(desk(&[&out, &far]));
     let loud = play(&handle, &tone(1000.0, 0.5), 1);
     let quiet = play(&handle, &tone(1000.0, 0.5), 0);
-    quiet.set_gain(StereoGain::centred(0.5));
+    quiet.place(Placed::centred(0.5));
     listen(&mut mixer, 0.1);
     assert!(quiet.is_mixed() && !loud.is_mixed());
 }

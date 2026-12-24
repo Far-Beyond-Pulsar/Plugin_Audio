@@ -114,6 +114,31 @@ with no material).
 them, 13 ms for a search through 400 rooms, 0.02 to 0.07 ms for each sound, 0.5 ms for what the place echoes, and 3 ms to
 compare 4,000 things that move with the openings. A portal adds 2 ms once, and 0.012 ms for each sound.
 
+## On headphones
+
+Sounds with a place in the world are heard from all around on headphones: behind, above and below as well as from the
+sides. Each ear gets a sound when it would reach it and as the head colours it on the way. The echo of a room comes from
+all around too. Music and sounds with no place in the world are played as they were made.
+
+- Project settings, page **Spatial**: `Listening On` is `Automatic`, `Speakers` or `Headphones`. Automatic goes by what
+  the system says its output is. Windows says so for headsets and most headphones; elsewhere it means speakers.
+- **Set Listening On** (`audio::set_listening_on`) is for the settings of a player and wins over the project's.
+  **Listening On** says what is chosen. A change is heard at once, with a fade of two hundredths of a second.
+- On speakers sounds are placed between the two of them, as before.
+- A headset with a surround mode of its own should have it off: sounds would be placed twice.
+
+How it works:
+
+- **`mixer/src/head.rs`**: 26 speakers stand around the head, and a sound is added to the three closest to where it comes
+  from (Quasar's panner), for each ear at its own time. One filter for each speaker and ear then makes two signals of
+  them all, so the filters cost the same for one sound or for a thousand.
+- **`mixer/src/stage.rs`** is the one place that says what a direction becomes, on speakers or around the head.
+- Buses hold what the speakers play until the end of the mix, so a bus's filters, compressor and volume work the same.
+- **`mixer/head/`** is the head, a measured one: where it is from, its licence, and how close this comes to it.
+
+`cargo run --release -p audio_mixer --example crowd 1000 256 0 0 0 1` measures it: 10% of one core for 256 sounds heard,
+against 3% to 4% on speakers. The filters are 0.5% of that whatever plays. A bus with every effect on costs about 1%.
+
 ## Characters hear as the player does
 
 What an NPC hears comes the same ways: around corners, through doorways, doors and portals, and through walls by what
@@ -163,4 +188,4 @@ With `shared` 8 as a fifth argument (`0 0 8` after the counts) every 8 sounds ar
 With `walls` as a fourth argument every sound is muffled and echoes: about 0.03% more for each, and 2.5% for the echo
 itself.
 
-Not yet: sound cues, sound for headphones and speakers around the listener.
+Not yet: sound cues, and speakers around the listener.
