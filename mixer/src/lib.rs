@@ -6,8 +6,11 @@
 //!   ([`SoundReader`]), always at the mixer's own rate ([`RATE`]).
 //! - [`stream`]: a long sound's pieces on their way from the thread that
 //!   decodes them to the mixer.
+//! - [`reel`]: going through a sound at the speed it is played.
 //! - [`voice`]: one playing sound, and the handle ([`VoiceControl`]) the game
 //!   changes it through.
+//! - [`feed`]: one reading of a sound for several voices, each with a channel
+//!   of it.
 //! - [`desk`]: the buses voices play into, saved mixes and ducking.
 //! - [`loudness`]: how loud it sounds, by the broadcast standard.
 //! - [`mixer`]: every voice, heard or not, into one stereo signal.
@@ -20,9 +23,11 @@
 pub mod clip;
 pub mod decode;
 pub mod desk;
+pub mod feed;
 pub mod loudness;
 pub mod mixer;
 pub mod output;
+pub mod reel;
 pub mod room;
 pub mod stream;
 pub mod voice;
@@ -30,13 +35,15 @@ pub mod voice;
 pub use clip::Clip;
 pub use decode::{Overview, SoundInfo, SoundReader};
 pub use desk::{Bus, BusControl, Change, Compressor, Desk, Duck, Mix, MixControl, Range, Tone};
+pub use feed::Feed;
 pub use loudness::{Loudness, Reading};
 pub use mixer::{Mixer, MixerHandle, MixerStats};
 pub use output::Output;
 pub use quasar_core::spsc::SpscConsumer;
+pub use reel::Sound;
 pub use room::Air;
 pub use stream::{StreamFeeder, StreamStep, stream};
-pub use voice::{Sound, Start, StereoGain, Voice, VoiceControl};
+pub use voice::{Start, StereoGain, Voice, VoiceControl};
 
 /// The rate everything is mixed at, in frames per second. Files are brought
 /// to it when they are decoded and the device's rate is served from it, so a

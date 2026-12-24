@@ -62,6 +62,7 @@ fn play(
     }
     let sound = Sound {
         asset,
+        channel: 0,
         volume: 1.0,
         pitch: 1.0,
         priority: 1.0,

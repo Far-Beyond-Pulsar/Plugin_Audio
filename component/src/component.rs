@@ -14,8 +14,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use engine_class_derive::{engine_class, world_component};
+use pulsar_reflection::{ReflectError, ReflectResult};
 use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Entity, World};
+use serde::{Deserialize, Serialize};
 
 use crate::mixer::{AMBIENCE, BusName, EFFECTS, INTERFACE};
 
@@ -29,6 +31,30 @@ pulsar_world_registry::asset_path_type! {
     pub SoundAssetPath, empty = "No sound", extensions = ["wav", "ogg", "mp3", "flac"]
 }
 
+/// The channel of a sound file that is played, from 1 on, or all of them at 0.
+/// The editor offers those the file has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SourceChannel(pub u32);
+
+fn channel_to_json(channel: &SourceChannel) -> ReflectResult<serde_json::Value> {
+    Ok(channel.0.into())
+}
+
+fn channel_from_json(value: serde_json::Value) -> ReflectResult<SourceChannel> {
+    let channel = Option::<SourceChannel>::deserialize(value);
+    channel
+        .map(Option::unwrap_or_default)
+        .map_err(|error| ReflectError::DeserializationFailed(error.to_string()))
+}
+
+#[pulsar_reflection::pulsar_type(
+    serialize_json_with = channel_to_json,
+    deserialize_json_with = channel_from_json
+)]
+#[allow(dead_code)]
+type RegisteredSourceChannel = SourceChannel;
+
 /// A sound at its object's position: quieter with distance and placed left or
 /// right of the view.
 #[engine_class(category = "Audio", clone, debug, serialize, deserialize)]
@@ -41,6 +67,10 @@ pub struct AudioSourceComponent {
     /// The sound file (.wav, .ogg, .mp3 or .flac), project-relative.
     #[property(category = "Sound")]
     pub sound_asset: SoundAssetPath,
+    /// Which channel of the file it plays. Sources that start together with
+    /// the same file, each with another channel, stay in time.
+    #[property(category = "Sound")]
+    pub source_channel: SourceChannel,
     #[property(min = 0.0, max = 4.0, step = 0.05, category = "Sound")]
     pub volume: f32,
     /// The bus of the project's mixer it plays into.
@@ -74,6 +104,7 @@ impl Default for AudioSourceComponent {
         Self {
             enabled: true,
             sound_asset: SoundAssetPath::default(),
+            source_channel: SourceChannel::default(),
             volume: 1.0,
             bus: EFFECTS.into(),
             pitch: 1.0,
@@ -232,6 +263,8 @@ pub struct Wanted {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sound {
     pub asset: String,
+    /// The channel of it that is played, from 1 on; 0 for all.
+    pub channel: u32,
     pub volume: f32,
     pub pitch: f32,
     pub priority: f32,
@@ -434,6 +467,7 @@ impl AudioSourceComponent {
         Sound {
             bus: self.bus.0.clone(),
             asset: self.sound_asset.0.clone(),
+            channel: self.source_channel.0,
             volume: self.volume,
             pitch: self.pitch,
             priority: self.priority,
@@ -454,6 +488,7 @@ impl AmbientSoundComponent {
         Sound {
             bus: self.bus.0.clone(),
             asset: self.sound_asset.0.clone(),
+            channel: 0,
             volume: self.volume,
             pitch: 1.0,
             priority: self.priority,
@@ -473,6 +508,7 @@ impl SoundEffectComponent {
         Sound {
             bus: self.bus.0.clone(),
             asset: self.sound_asset.0.clone(),
+            channel: 0,
             volume: self.volume,
             pitch: self.pitch,
             priority: self.priority,
@@ -529,6 +565,23 @@ macro_rules! sound_methods {
 }
 
 sound_methods!(AudioSourceComponent, AUDIO_SOURCE_CLASS_NAME);
+#[pulsar_scenedb::component_methods]
+impl AudioSourceComponent {
+    /// Play another channel of the sound file, from 1 on, or all of them at
+    /// 0. A sound that is playing goes on where it is.
+    #[world_method(category = "Audio")]
+    pub fn set_source_channel(
+        world: &mut World,
+        entity: Entity,
+        channel: i64,
+    ) -> Result<(), String> {
+        let mut source = world
+            .get_mut::<AudioSourceComponent>(entity)
+            .ok_or_else(|| format!("{AUDIO_SOURCE_CLASS_NAME} is missing"))?;
+        source.source_channel = SourceChannel(channel.clamp(0, i64::from(u32::MAX)) as u32);
+        Ok(())
+    }
+}
 sound_methods!(AmbientSoundComponent, AMBIENT_SOUND_CLASS_NAME);
 sound_methods!(SoundEffectComponent, SOUND_EFFECT_CLASS_NAME);
 

@@ -236,7 +236,8 @@ impl SoundPanel {
             Contents::Sound(info, overview) => {
                 let channels = match info.channels {
                     1 => t!("Audio.Mono"),
-                    _ => t!("Audio.Stereo"),
+                    2 => t!("Audio.Stereo"),
+                    count => t!("Audio.Channels", count = count),
                 };
                 let about = format!("{channels}, {} kHz", info.file_rate as f32 / 1000.0);
                 match overview.loudness {

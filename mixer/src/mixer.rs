@@ -19,6 +19,7 @@ use quasar_core::spsc::{SpscConsumer, SpscProducer, spsc_channel};
 use quasar_dsp::{AudioBuffer, OutputMeter, OutputSafety, OutputSafetyConfig};
 
 use crate::desk::{Desk, Wave};
+use crate::feed::Feed;
 use crate::room::{Room, RoomControl};
 use crate::voice::{Scratch, Step, Voice};
 use crate::{BLOCK, RATE};
@@ -34,6 +35,23 @@ const TAKES_OVER: f32 = 1.25;
 enum Part {
     Desk(Box<Desk>),
     Tap(SpscProducer<[f32; 2]>),
+}
+
+/// What plays, on its way to the mixer, and back when it has ended.
+enum Item {
+    Voice(Voice),
+    /// With its voices on the way there, and after the last of them on the
+    /// way back.
+    Feed(Feed),
+}
+
+impl Item {
+    fn voices(&self) -> &[Voice] {
+        match self {
+            Item::Voice(voice) => std::slice::from_ref(voice),
+            Item::Feed(feed) => &feed.voices,
+        }
+    }
 }
 
 /// The game's end of the parts' queues.
@@ -65,6 +83,8 @@ impl Parts {
 struct Shared {
     held: AtomicBool,
     most_heard: AtomicUsize,
+    /// Voices that are on their way to the mixer.
+    coming: AtomicUsize,
     playing: AtomicUsize,
     mixed: AtomicUsize,
     /// Share of a block's time its mixing took, as `f32` bits.
@@ -91,8 +111,8 @@ pub struct MixerStats {
 #[derive(Clone)]
 pub struct MixerHandle {
     /// The locks are between the game's threads; the mixer takes none.
-    new: Arc<Mutex<SpscProducer<Voice>>>,
-    ended: Arc<Mutex<SpscConsumer<Voice>>>,
+    new: Arc<Mutex<SpscProducer<Item>>>,
+    ended: Arc<Mutex<SpscConsumer<Item>>>,
     parts: Arc<Mutex<Parts>>,
     shared: Arc<Shared>,
     meter: Arc<OutputMeter>,
@@ -103,17 +123,32 @@ impl MixerHandle {
     /// Start `voice`. One too many (see [`Mixer::new`]) ends at once, and
     /// `false` is returned.
     pub fn play(&self, voice: Voice) -> bool {
+        self.send(Item::Voice(voice))
+    }
+
+    /// Start all the voices of `feed` in the same block, or none of them, as
+    /// [`play`](Self::play) does.
+    pub fn play_feed(&self, feed: Feed) -> bool {
+        self.send(Item::Feed(feed))
+    }
+
+    fn send(&self, item: Item) -> bool {
         self.sweep();
         let refused = {
             let mut new = self.new.lock().unwrap_or_else(PoisonError::into_inner);
-            let playing = self.shared.playing.load(Ordering::Relaxed) + new.len();
-            if playing < self.most_playing {
-                new.push(voice).err()
+            let count = item.voices().len();
+            // In this order: what arrives in between then counts twice, not
+            // never.
+            let coming = self.shared.coming.load(Ordering::Acquire);
+            let playing = coming + self.shared.playing.load(Ordering::Acquire);
+            if playing + count <= self.most_playing {
+                self.shared.coming.fetch_add(count, Ordering::Relaxed);
+                new.push(item).err()
             } else {
-                Some(voice)
+                Some(item)
             }
         };
-        if let Some(voice) = &refused {
+        for voice in refused.iter().flat_map(Item::voices) {
             voice.control.finish();
         }
         refused.is_none()
@@ -181,14 +216,16 @@ impl MixerHandle {
 
 /// See the module.
 pub struct Mixer {
-    new: SpscConsumer<Voice>,
-    ended: SpscProducer<Voice>,
+    new: SpscConsumer<Item>,
+    ended: SpscProducer<Item>,
     parts: SpscConsumer<Part>,
     replaced: SpscProducer<Part>,
     desk: Box<Desk>,
     tap: Option<SpscProducer<[f32; 2]>>,
     shared: Arc<Shared>,
     voices: Vec<Voice>,
+    /// By the place their voices' taps know them by.
+    feeds: Vec<Option<Feed>>,
     /// Audible sounds as (rank, index), to choose from.
     ranks: Vec<(f32, u32)>,
     mix: Wave,
@@ -203,12 +240,14 @@ impl Mixer {
     /// of one bus that changes nothing. All its memory is made here.
     pub fn new(most_playing: usize) -> (Self, MixerHandle) {
         let (new, incoming) = spsc_channel(most_playing);
-        let (outgoing, ended) = spsc_channel(most_playing);
+        // Every voice, and a feed for each.
+        let (outgoing, ended) = spsc_channel(2 * most_playing);
         let (new_parts, parts) = spsc_channel(Parts::MOST);
         let (replaced, replaced_parts) = spsc_channel(2 * Parts::MOST);
         let shared = Arc::new(Shared {
             held: AtomicBool::new(false),
             most_heard: AtomicUsize::new(usize::MAX),
+            coming: AtomicUsize::new(0),
             playing: AtomicUsize::new(0),
             mixed: AtomicUsize::new(0),
             load: AtomicU32::new(0),
@@ -242,6 +281,7 @@ impl Mixer {
             tap: None,
             shared,
             voices: Vec::with_capacity(most_playing),
+            feeds: Vec::with_capacity(most_playing),
             ranks: Vec::with_capacity(most_playing),
             mix: [[0.0; BLOCK]; 2],
             room: Box::new(Room::new()),
@@ -301,16 +341,13 @@ impl Mixer {
     fn play(&mut self, heard: bool) {
         self.refit();
         self.desk.begin(self.shared.held.load(Ordering::Relaxed));
-        while self.voices.len() < self.voices.capacity()
-            && let Some(voice) = self.new.pop()
-        {
-            self.voices.push(voice);
-        }
+        self.take_new();
         self.choose(if heard {
             self.shared.most_heard.load(Ordering::Relaxed)
         } else {
             0
         });
+        self.play_feeds();
         let mut mixed = 0;
         let mut at = 0;
         while at < self.voices.len() {
@@ -321,8 +358,10 @@ impl Mixer {
                 continue;
             }
             let level = self.desk.level_at(place);
+            let feed = voice.tap().map(|tap| tap.feed);
+            let shared = feed.and_then(|at| self.feeds[at].as_ref());
             let step = self.desk.feed(place, |wave| {
-                let step = voice.play(wave, (&mut self.room, level), &mut self.scratch);
+                let step = voice.play(wave, (&mut self.room, level), shared, &mut self.scratch);
                 (step, step != Step::Unheard)
             });
             match step {
@@ -330,12 +369,15 @@ impl Mixer {
                 Step::Unheard => {}
                 Step::Ended => {
                     // With no room to send it back, it ends again next block.
-                    let ended = self.voices.swap_remove(at);
-                    if let Err(voice) = self.ended.push(ended) {
+                    let ended = Item::Voice(self.voices.swap_remove(at));
+                    if let Err(Item::Voice(voice)) = self.ended.push(ended) {
                         self.voices.push(voice);
                         let last = self.voices.len() - 1;
                         self.voices.swap(at, last);
                     } else {
+                        if let Some(feed) = feed.and_then(|at| self.feeds[at].as_mut()) {
+                            feed.left -= 1;
+                        }
                         continue;
                     }
                 }
@@ -351,7 +393,74 @@ impl Mixer {
         self.shared.mixed.store(mixed, Ordering::Relaxed);
         self.shared
             .playing
-            .store(self.voices.len(), Ordering::Relaxed);
+            .store(self.voices.len(), Ordering::Release);
+    }
+
+    /// Take what was started, once the feeds whose voices have all ended have
+    /// made way. There is room: the handle counts.
+    fn take_new(&mut self) {
+        for place in &mut self.feeds {
+            if let Some(feed) = place.take_if(|feed| feed.left == 0)
+                && let Err(Item::Feed(feed)) = self.ended.push(Item::Feed(feed))
+            {
+                *place = Some(feed);
+            }
+        }
+        while self.feeds.pop_if(|last| last.is_none()).is_some() {}
+        let before = self.voices.len();
+        while let Some(item) = self.new.pop() {
+            match item {
+                Item::Voice(voice) => self.voices.push(voice),
+                Item::Feed(mut feed) => {
+                    let free = self.feeds.iter().position(Option::is_none);
+                    let place = free.unwrap_or(self.feeds.len());
+                    for mut voice in feed.voices.drain(..) {
+                        if let Some(tap) = voice.tap() {
+                            tap.feed = place;
+                        }
+                        self.voices.push(voice);
+                    }
+                    if place == self.feeds.len() {
+                        self.feeds.push(Some(feed));
+                    } else {
+                        self.feeds[place] = Some(feed);
+                    }
+                }
+            }
+        }
+        let count = self.voices.len() - before;
+        if count > 0 {
+            let shared = &self.shared;
+            shared.playing.store(self.voices.len(), Ordering::Release);
+            shared.coming.fetch_sub(count, Ordering::Release);
+        }
+    }
+
+    /// The next block of every feed, as its voices want it, once it is known
+    /// which of them are heard.
+    fn play_feeds(&mut self) {
+        if self.feeds.is_empty() {
+            return;
+        }
+        for voice in &mut self.voices {
+            let (is_heard, was_heard) = (voice.heard, voice.was_heard());
+            let place = self.desk.place(voice.bus);
+            let (channel, pitch) = (voice.control.channel(), voice.control.pitch());
+            if let Some(tap) = voice.tap()
+                && let Some(feed) = &mut self.feeds[tap.feed]
+                && self.desk.goes(place)
+            {
+                feed.wanted.goes = true;
+                feed.wanted.pitch = pitch;
+                feed.wanted.was_heard |= was_heard;
+                if is_heard || was_heard {
+                    feed.wanted.channels |= tap.choose(feed, channel);
+                }
+            }
+        }
+        for feed in self.feeds.iter_mut().flatten() {
+            feed.play(&mut self.scratch.samples);
+        }
     }
 
     /// Mark the `most` loudest audible sounds as heard.

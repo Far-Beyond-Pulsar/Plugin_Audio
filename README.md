@@ -6,9 +6,23 @@
 | `AmbientSoundComponent` | a looping bed, everywhere or within a radius that fades out | green speaker in rings |
 | `SoundEffectComponent` | a sound with no position, played by `play` | gold speaker with a spark |
 
-Each has `play` and `stop` Blueprint methods, a `priority` (default 1) and the `bus` of the mixer it plays into. A call queues a request in the world, which
+Each has `play` and `stop` Blueprint methods (the first also `set_source_channel`), a `priority` (default 1) and the `bus` of the mixer it plays into. A call queues a request in the world, which
 the `pulsar.audio.update` system takes on the next tick, so a sound outlives an object destroyed by the same script.
 The listener is the session's `ViewPose`. The editor's own, unplayed world is silent.
+
+## Speakers in the world
+
+An Audio Source picks three things: the file, the **Source Channel** of it (one, or all of them) and the **Bus** it
+plays into, which is its output: the list is that of the project's mixer. So a file of eight channels plays from eight
+speakers, or from any number of them, each into the bus its author gives it.
+
+- Sources that start in the same tick with the same file, loop and pitch share one reading of it and stay in time to the
+  sample: those that start with the game, and those a script plays one after the other. A channel can be changed while it
+  plays, and fades to the next in 15 ms. A source that is given another pitch goes its own way from where it is.
+- A file is loaded once, with all its channels, whatever plays it, once or in a loop. One longer than 10 s is read while
+  it plays, once for all the sources that share the reading. Two that play it from different places read it twice.
+- All the channels of a file with more than two are mixed as its layout asks (5.1, 7.1).
+- A channel the file lacks is silent, and **Playing now** says so.
 
 ## Playing a sound without a component
 
@@ -47,7 +61,7 @@ warning.
 In the editor, a change is heard in the running game as it is made, before it is saved. The window also shows each
 bus's level, what ducking and compression take from it, the loudness of the whole game (ITU-R BS.1770 / EBU R 128:
 platforms ask for about -24 LUFS on a television), and under **Playing now** every sound with why it is heard or not:
-too far, muted, held by a mix, still loading, or crowded out by louder ones. A game with Rust code of its own plays in a
+too far, muted, held by a mix, still loading, a channel its file lacks, or crowded out by louder ones. A game with Rust code of its own plays in a
 library with its own copy of the plugin, so the window neither shows nor changes what it plays.
 
 ## Walls and places
@@ -91,7 +105,9 @@ them, 13 ms for a search through 400 rooms, 0.02 to 0.07 ms for each sound, and 
   many there are (up to 4,096). Of them the loudest by volume and priority are heard, `Sounds Heard at Once` at most;
   the rest only advance, and come back where they would have been. A sound that is heard keeps its place until another
   is a quarter louder, so two alike do not take turns. The buses are a `Desk` (`mixer/src/desk.rs`) that the game thread
-  makes whole and hands over; levels and filters glide from the old one to the new.
+  makes whole and hands over; levels and filters glide from the old one to the new. The sources that share a file hear a
+  `Feed` (`mixer/src/feed.rs`): it goes through the sound once a block, reading only the channels somebody hears, and
+  Quasar's patch bay gives each its own.
 - **`component/src/engine.rs`**: the output device (`Pulsar-Audio`), files up to 10 s decoded whole into a cache with a
   budget (`Pulsar-Audio-Load-n`), and longer ones a second or so ahead of what is heard (`Pulsar-Audio-Stream`), each a
   registered service. WAV, Ogg Vorbis, MP3 and FLAC, read through `virtual_fs`, so a packaged game streams from its pak.
@@ -107,6 +123,9 @@ them, 13 ms for a search through 400 rooms, 0.02 to 0.07 ms for each sound, and 
 `cargo run --release -p audio_mixer --example crowd` measures 1,000 sounds with 256 heard: 4% of one core of a 2.3 GHz
 Xeon at their own pitch, 7.5% when each has another. A third argument adds buses with every effect on: 6 of them cost
 about 1.5% more, 64 about 17%.
+
+With `shared` 8 as a fifth argument (`0 0 8` after the counts) every 8 sounds are speakers of one file, which costs about
+2.5% more for the 256 that are heard.
 
 With `walls` as a fourth argument every sound is muffled and echoes: about 0.03% more for each, and 2.5% for the echo
 itself.

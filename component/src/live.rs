@@ -60,6 +60,8 @@ pub struct Snapshot {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayingSound {
     pub asset: String,
+    /// The channel of it that plays, from 1 on; 0 for all.
+    pub channel: u32,
     /// The name of the object it belongs to; `None` for a script's own.
     pub object: Option<String>,
     pub bus: String,
@@ -79,6 +81,8 @@ pub enum State {
     Heard,
     /// Its file is being read.
     Loading,
+    /// The file has only so many channels.
+    NoChannel(usize),
     /// Its own volume is 0.
     NoVolume,
     /// Metres from the listener, and metres it is heard up to.
@@ -140,6 +144,8 @@ pub(crate) struct Seen<'a> {
     pub listener: Option<&'a ViewPose>,
     pub is_mixed: bool,
     pub is_loading: bool,
+    /// How many channels its file has, once that is known.
+    pub channels: Option<usize>,
 }
 
 /// How loud it is in decibels, and why it is heard or not.
@@ -163,6 +169,10 @@ pub(crate) fn state(seen: &Seen<'_>, mixing: &Mixing) -> (f32, State) {
     };
     let state = if seen.is_loading {
         State::Loading
+    } else if let Some(channels) = seen.channels
+        && seen.sound.channel as usize > channels
+    {
+        State::NoChannel(channels)
     } else if bus.is_paused() {
         State::BusPaused(name(at))
     } else if seen.is_mixed {
