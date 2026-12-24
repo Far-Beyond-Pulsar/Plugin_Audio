@@ -636,16 +636,12 @@ pub fn update(ctx: &mut SystemContext<'_>) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use audio_mixer::BLOCK;
-    use pulsar_solids::{
-        ChangeLog, ColumnArea, Mover, Panel, PlacedSource, Region, SolidColumns, SolidSource,
-        SolidsRegistration,
-    };
+    use pulsar_solids::{Mover, Panel};
 
     use super::*;
     use crate::engine::tests::{file, tone, until};
+    use crate::ground::tests::{Leads, WallSource, Walls};
     use crate::live::State;
     use crate::mixer::MixerFile;
 
@@ -995,68 +991,6 @@ mod tests {
         assert!(game.session.playing[0].control.seconds() > before);
     }
 
-    /// Walls that stand in the scene, as a terrain or a collider gives them.
-    struct Walls(Arc<WallSource>);
-
-    #[derive(Default)]
-    struct WallSource {
-        /// Lowest and highest corner of each block, over ground at 0.
-        blocks: Mutex<(Vec<[[f64; 3]; 2]>, ChangeLog)>,
-        doors: Mutex<Vec<Mover>>,
-        panes: Mutex<Vec<Panel>>,
-    }
-
-    impl WallSource {
-        fn set(&self, blocks: Vec<[[f64; 3]; 2]>) {
-            let mut state = self.blocks.lock().unwrap();
-            state.0 = blocks;
-            state.1.push(Region::EVERYWHERE);
-        }
-    }
-
-    impl SolidSource for WallSource {
-        fn columns(&self, area: &ColumnArea, out: &mut SolidColumns) -> bool {
-            let blocks = self.blocks.lock().unwrap().0.clone();
-            for (column, [x, z]) in area.centres() {
-                out.add(column, f64::NEG_INFINITY, 0.0);
-                for [min, max] in &blocks {
-                    if (min[0]..max[0]).contains(&x) && (min[2]..max[2]).contains(&z) {
-                        out.add(column, min[1], max[1]);
-                    }
-                }
-            }
-            true
-        }
-
-        fn changes(&self, cursor: u64, out: &mut Vec<Region>) -> u64 {
-            self.blocks.lock().unwrap().1.since(cursor, out)
-        }
-
-        fn movers(&self, region: &Region, out: &mut Vec<Mover>) {
-            let doors = self.doors.lock().unwrap();
-            out.extend(doors.iter().filter(|door| door.bounds().meets(region)));
-        }
-
-        fn panels(&self, region: &Region, width: f32, out: &mut Vec<Panel>) {
-            let panes = self.panes.lock().unwrap();
-            let is_near = |pane: &&Panel| pane.thick < width && pane.bounds().meets(region);
-            out.extend(panes.iter().filter(is_near));
-        }
-    }
-
-    inventory::submit! {
-        SolidsRegistration {
-            origin: env!("CARGO_PKG_NAME"),
-            name: "test.walls",
-            sources: |world, out| {
-                out.extend(world.query::<&Walls>().map(|(entity, walls)| PlacedSource {
-                    id: entity.bits(),
-                    source: walls.0.clone(),
-                }));
-            },
-        }
-    }
-
     /// The level, whole: what goes on in the background is waited for.
     fn settled(game: &mut Game, what: &str, done: impl Fn(f32, f32) -> bool) -> (f32, f32) {
         let mut ears = (0.0, 0.0);
@@ -1126,18 +1060,6 @@ mod tests {
         });
     }
 
-    struct Leads([pulsar_solids::Passage; 2]);
-
-    inventory::submit! {
-        pulsar_solids::PassagesRegistration {
-            origin: env!("CARGO_PKG_NAME"),
-            name: "test.leads",
-            passages: |world, out| {
-                out.extend(world.query::<&Leads>().flat_map(|(_, leads)| leads.0));
-            },
-        }
-    }
-
     #[test]
     fn a_sound_goes_on_as_one_walks_through_a_portal() {
         let dir = tempfile::tempdir().unwrap();
@@ -1162,7 +1084,7 @@ mod tests {
         };
         let leads = game.world.spawn();
         let there = pulsar_solids::Passage { entry, exit };
-        game.world.insert(leads, Leads([there, back]));
+        game.world.insert(leads, Leads(vec![there, back]));
         game.listener.position = [0.0, 1.6, -3.9];
         let beyond = Place::Point {
             position: [201.0, 1.6, 5.0],

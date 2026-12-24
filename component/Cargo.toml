@@ -15,11 +15,7 @@ default = ["gpu", "playback"]
 # server has no ears and builds without it: what asks for a sound asks nobody.
 playback = [
     "dep:audio_mixer",
-    "dep:audio_space",
-    "dep:pulsar_solids",
     "dep:cpal",
-    "dep:editor_task_queue",
-    "dep:profiling",
     "dep:pulsar_component_lifecycle",
 ]
 # The rendering half: the rows, the passes and their settings. A dedicated
@@ -46,22 +42,24 @@ pulsar_world_registry = { workspace = true }
 pulsar_component_lifecycle = { workspace = true, optional = true }
 pulsar_scene_model = { workspace = true }
 # The audio threads are services in the engine's thread registry.
-editor_task_queue = { workspace = true, optional = true }
+editor_task_queue = { workspace = true }
 # The `project.audio` settings.
 pulsar_settings = { workspace = true }
 # Sound files are read through the virtual file system (packaged games too),
 # relative to the open project.
 engine_fs = { workspace = true }
 engine_state = { workspace = true }
-profiling = { workspace = true, optional = true }
+profiling = { workspace = true }
 # The `audio::` functions of scripts and Blueprints.
 pulsar_script_vm = { workspace = true }
 glam = { workspace = true }
 # Playback: decoding, streaming and mixing.
 audio_mixer = { workspace = true, optional = true }
+# How noises spread, for characters that listen.
+audio_api = { workspace = true }
 # How sound gets around what is solid, and what is.
-audio_space = { workspace = true, optional = true }
-pulsar_solids = { workspace = true, optional = true }
+audio_space = { workspace = true }
+pulsar_solids = { workspace = true }
 # The output device.
 cpal = { version = "0.16", optional = true }
 # The editor's speaker icons: their rows and the join that places them.
