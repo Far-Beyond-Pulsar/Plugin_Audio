@@ -19,7 +19,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use quasar_dsp::biquad::BiquadFilter;
 use quasar_dsp::vbap::ramp_add;
 
-use crate::head::SPEAKERS;
 use crate::voice::{approach, load, per_block, store};
 use crate::wave::{AROUND, Wave, bits};
 use crate::{BLOCK, RATE};
@@ -478,8 +477,8 @@ impl Desk {
     }
 
     /// Every bus into the one it plays into, and the first into `out`.
-    /// `loudness` is how loud a speaker around the head is in its ear.
-    pub(crate) fn mix(&mut self, out: &mut Wave, loudness: Option<&[[f32; SPEAKERS]; 2]>) {
+    /// `loudness` is how loud each speaker around is on the left and right.
+    pub(crate) fn mix(&mut self, out: &mut Wave, loudness: Option<&[[f32; 2]; AROUND]>) {
         for strip in &mut self.strips {
             strip.open();
         }
@@ -589,7 +588,7 @@ impl Strip {
 
     /// Filter what the bus holds, add it to `into`, and empty the bus.
     /// Whether anything was added.
-    fn play(&mut self, into: &mut Wave, loudness: Option<&[[f32; SPEAKERS]; 2]>) -> bool {
+    fn play(&mut self, into: &mut Wave, loudness: Option<&[[f32; 2]; AROUND]>) -> bool {
         let state = &mut self.state;
         if std::mem::take(&mut self.fed) {
             state.tail = TAIL;
@@ -654,8 +653,11 @@ impl Strip {
         let mut heard = wave.ears;
         if let Some(loudness) = loudness {
             for at in bits(around) {
-                let gain = loudness[at / SPEAKERS][at % SPEAKERS];
-                ramp_add(&mut heard[at / SPEAKERS], wave.around(at), gain, gain);
+                for (heard, gain) in heard.iter_mut().zip(loudness[at]) {
+                    if gain > 0.0 {
+                        ramp_add(heard, wave.around(at), gain, gain);
+                    }
+                }
             }
         }
         let mut gains = [1.0; BLOCK];

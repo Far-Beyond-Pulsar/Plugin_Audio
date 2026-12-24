@@ -49,6 +49,7 @@ pub enum HeardOn {
     /// What the system says its output is; speakers where it does not say.
     #[default]
     Automatic,
+    /// Two, or as many as the output has around the room.
     Speakers,
     Headphones,
 }
@@ -209,8 +210,9 @@ pub fn register(cfg: &'static ConfigManager) {
             "heard_on",
             SchemaEntry::new(
                 "On headphones, positional sources are heard all around: behind, above and below \
-                 too. Automatic goes by what the system says is plugged in, which only Windows \
-                 does; elsewhere it means speakers. Set Listening On lets a player choose",
+                 too. Speakers are two, or as many as the system has around the room (4, 5.1 or \
+                 7.1). Automatic goes by what the system says is plugged in, which only Windows \
+                 does; elsewhere it means two speakers. Set Listening On lets a player choose",
                 defaults.heard_on.name(),
             )
             .label("Listening On")

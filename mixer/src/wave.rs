@@ -5,14 +5,16 @@ use quasar_dsp::vbap::ramp_add;
 use crate::BLOCK;
 use crate::head::SPEAKERS;
 
-/// Signals for the speakers around the head: each ear's own.
+/// Signals for the speakers around the head: each ear's own. Those of a room
+/// are the first of them.
 pub(crate) const AROUND: usize = 2 * SPEAKERS;
 
 /// What plays in a block: a left and a right signal as they are heard, and
-/// one for each speaker around the head, which the head has yet to colour.
+/// one for each speaker around the listener: of the room, or around the head,
+/// which that has yet to colour.
 pub(crate) struct Wave {
     pub ears: [[f32; BLOCK]; 2],
-    /// The left ear's speakers, then the right ear's.
+    /// The left ear's speakers, then the right ear's; or those of the room.
     around: Box<[[f32; BLOCK]; AROUND]>,
     /// The ones of `around` something was added to, a bit for each. The
     /// others are silent.
@@ -71,17 +73,20 @@ impl Wave {
 
     /// Go from one level to another.
     pub fn ramp(&mut self, from: f32, to: f32) {
-        let slope = (to - from) / BLOCK as f32;
-        let around = &mut self.around;
-        let mut change = |channel: &mut [f32; BLOCK]| {
-            for (i, sample) in channel.iter_mut().enumerate() {
-                *sample *= from + slope * i as f32;
-            }
-        };
-        self.ears.iter_mut().for_each(&mut change);
-        for at in bits(self.fed) {
-            change(&mut around[at]);
+        for ear in &mut self.ears {
+            ramp(ear, from, to);
         }
+        for at in bits(self.fed) {
+            ramp(&mut self.around[at], from, to);
+        }
+    }
+}
+
+/// Take a block from one level to another.
+pub(crate) fn ramp(block: &mut [f32], from: f32, to: f32) {
+    let slope = (to - from) / BLOCK as f32;
+    for (i, sample) in block.iter_mut().enumerate() {
+        *sample *= from + slope * i as f32;
     }
 }
 

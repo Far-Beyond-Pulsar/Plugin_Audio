@@ -114,7 +114,7 @@ with no material).
 them, 13 ms for a search through 400 rooms, 0.02 to 0.07 ms for each sound, 0.5 ms for what the place echoes, and 3 ms to
 compare 4,000 things that move with the openings. A portal adds 2 ms once, and 0.012 ms for each sound.
 
-## On headphones
+## On headphones and on speakers around the room
 
 Sounds with a place in the world are heard from all around on headphones: behind, above and below as well as from the
 sides. Each ear gets a sound when it would reach it and as the head colours it on the way. The echo of a room comes from
@@ -124,7 +124,10 @@ all around too. Music and sounds with no place in the world are played as they w
   the system says its output is. Windows says so for headsets and most headphones; elsewhere it means speakers.
 - **Set Listening On** (`audio::set_listening_on`) is for the settings of a player and wins over the project's.
   **Listening On** says what is chosen. A change is heard at once, with a fade of two hundredths of a second.
-- On speakers sounds are placed between the two of them, as before.
+- On two speakers sounds are placed between them. On 4, 5.1 or 7.1 speakers a sound comes from the ones next to where it
+  is (Quasar's panner again), and from all of them when it is overhead. Music and sounds with no place stay on the front
+  two, the echo of a room comes from all but the centre, and the bass speaker is left to the system. This is on Windows,
+  which says which channel is which speaker; elsewhere the front two play.
 - A headset with a surround mode of its own should have it off: sounds would be placed twice.
 
 How it works:
@@ -132,7 +135,8 @@ How it works:
 - **`mixer/src/head.rs`**: 26 speakers stand around the head, and a sound is added to the three closest to where it comes
   from (Quasar's panner), for each ear at its own time. One filter for each speaker and ear then makes two signals of
   them all, so the filters cost the same for one sound or for a thousand.
-- **`mixer/src/stage.rs`** is the one place that says what a direction becomes, on speakers or around the head.
+- **`mixer/src/stage.rs`** is the one place that says what a direction becomes, on speakers or around the head, and
+  what each channel of the device gets.
 - Buses hold what the speakers play until the end of the mix, so a bus's filters, compressor and volume work the same.
 - **`mixer/head/`** is the head, a measured one: where it is from, its licence, and how close this comes to it.
 
@@ -188,4 +192,4 @@ With `shared` 8 as a fifth argument (`0 0 8` after the counts) every 8 sounds ar
 With `walls` as a fourth argument every sound is muffled and echoes: about 0.03% more for each, and 2.5% for the echo
 itself.
 
-Not yet: sound cues, and speakers around the listener.
+Not yet: sound cues.

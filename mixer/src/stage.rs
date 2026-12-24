@@ -1,14 +1,16 @@
 //! Where a sound with a direction goes on its way to the listener, for each
-//! way of listening: how loud it is on the left and right, or which of the
-//! speakers around the head get it, and when.
+//! way of listening: how loud it is on each speaker of the room, or which of
+//! the speakers around the head get it, and when.
 
-use std::f32::consts::{FRAC_PI_4, SQRT_2, TAU};
+use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_4, SQRT_2, TAU};
 
-use quasar_dsp::vbap::VbapPanner;
+use quasar_dsp::AudioBuffer;
+use quasar_dsp::master_decoder::{SpeakerLayout, layout_lfe, layout_panner, layout_positions};
+use quasar_dsp::vbap::{VbapPanner, ramp_add};
 
 use crate::BLOCK;
 use crate::head::{self, Head, SPEAKERS};
-use crate::wave::Wave;
+use crate::wave::{AROUND, Wave};
 
 /// What the game is listened to with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -16,9 +18,51 @@ pub enum Stage {
     /// Two speakers: sounds are placed between them.
     #[default]
     Speakers,
+    /// Speakers around the room: sounds come from the ones next to where they
+    /// are.
+    Surround(Surround),
     /// Sounds are placed around the head.
     Headphones,
 }
+
+/// Speakers around the room, in the order Windows knows them: the front left
+/// and right, the centre and the bass (from six on), the back, the sides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surround {
+    Four,
+    /// 5.1.
+    Six,
+    /// 7.1.
+    Eight,
+}
+
+impl Stage {
+    /// What a device with so many channels has around it.
+    pub fn of_channels(channels: usize) -> Self {
+        match channels {
+            4 => Self::Surround(Surround::Four),
+            6 => Self::Surround(Surround::Six),
+            8 => Self::Surround(Surround::Eight),
+            _ => Self::Speakers,
+        }
+    }
+}
+
+impl Surround {
+    fn layout(self) -> SpeakerLayout {
+        match self {
+            Self::Four => SpeakerLayout::Quad,
+            Self::Six => SpeakerLayout::Surround51,
+            Self::Eight => SpeakerLayout::Surround714,
+        }
+    }
+}
+
+/// The most speakers a [`Stage`] has.
+pub const MOST_SPEAKERS: usize = 8;
+/// The most of them that share a sound: overhead, where a room has none, it
+/// is on all.
+pub(crate) const SHARES: usize = MOST_SPEAKERS;
 
 /// How loud a sound is, and where it comes from.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -51,52 +95,115 @@ pub(crate) const PAST: usize = 64;
 /// The shares of a sound at one direction.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Spot {
-    /// How loud it is in each ear as it is.
+    /// How loud it is on the left and right as it is.
     pub ears: [f32; 2],
-    /// The speakers around the head that get it, and how loud.
-    pub around: [(u8, f32); 3],
+    /// The speakers around that get it, and how loud.
+    pub around: [(u8, f32); SHARES],
     /// When each ear gets it, in [`FINE`] parts of a sample.
     delays: [u16; 2],
 }
 
-/// Turns directions into shares.
+/// Turns directions into shares, and what the speakers get into what the
+/// device plays.
 pub(crate) struct Stand {
-    /// What speakers around the head are panned and delayed by; without them
-    /// there are only the left and the right.
-    around: Option<Around>,
+    around: Around,
+    /// The last block, for each channel of the device.
+    pub out: AudioBuffer,
 }
 
-struct Around {
+/// What is around the listener.
+enum Around {
+    /// Only a left and a right.
+    Nothing,
+    Room(Box<Ring>),
+    Head(Box<Listener>),
+}
+
+/// The speakers of a room.
+struct Ring {
+    panner: VbapPanner,
+    /// Those the echo of a place comes from: all but the centre and the bass.
+    echo: Vec<usize>,
+    /// How loud each of them is on the left and the right.
+    loudness: [[f32; 2]; AROUND],
+}
+
+/// A head, and speakers around it that only it hears.
+struct Listener {
     head: Head,
     panner: VbapPanner,
     /// For each fraction of a sample.
     between: Box<[[f32; NEAR]; FINE]>,
-    /// When each ear gets what the speakers of [`ROOM`] play.
-    room: [[u16; 2]; ROOM.len()],
+    /// When each ear gets what the speakers of [`ECHO`] play.
+    echo: [[u16; 2]; ECHO.len()],
+    loudness: [[f32; 2]; AROUND],
 }
 
-/// Speakers the room is heard from: around, and two of them higher up.
-const ROOM: [u8; 8] = [1, 3, 5, 7, 9, 11, 12, 15];
+/// Speakers around the head the echo of a place comes from: around, and two
+/// of them higher up.
+const ECHO: [u8; 8] = [1, 3, 5, 7, 9, 11, 12, 15];
+
+impl Ring {
+    fn new(surround: Surround) -> Self {
+        let layout = surround.layout();
+        let (positions, bass) = (layout_positions(&layout), layout_lfe(&layout));
+        let mut loudness = [[0.0; 2]; AROUND];
+        for (at, position) in positions.iter().enumerate() {
+            loudness[at] = match position[0] {
+                _ if bass.contains(&at) => [0.0; 2],
+                side if side < -0.1 => [1.0, 0.0],
+                side if side > 0.1 => [0.0, 1.0],
+                _ => [FRAC_1_SQRT_2; 2],
+            };
+        }
+        let sides = positions.iter().enumerate().filter(|(_, p)| p[0] != 0.0);
+        Self {
+            panner: layout_panner(&layout),
+            echo: sides.map(|(at, _)| at).collect(),
+            loudness,
+        }
+    }
+}
+
+impl Listener {
+    fn new() -> Self {
+        let (head, speakers) = (Head::new(), head::speakers());
+        let mut loudness = [[0.0; 2]; AROUND];
+        for (at, loudness) in loudness.iter_mut().enumerate() {
+            loudness[at / SPEAKERS] = head.loudness(at);
+        }
+        Self {
+            panner: VbapPanner::new(&speakers, &[]),
+            between: Box::new(std::array::from_fn(between)),
+            echo: ECHO.map(|speaker| fine(head.delays(speakers[usize::from(speaker)]))),
+            loudness,
+            head,
+        }
+    }
+}
 
 impl Stand {
-    /// The most [`Self::room`] says.
-    pub const MOST_ROOM: usize = ROOM.len();
+    /// The most [`Self::echoes`] says.
+    pub const MOST_ECHOES: usize = ECHO.len();
 
     pub fn new(stage: Stage) -> Self {
-        let around = (stage == Stage::Headphones).then(|| {
-            let (head, speakers) = (Head::new(), head::speakers());
-            Around {
-                panner: VbapPanner::new(&speakers, &[]),
-                between: Box::new(std::array::from_fn(between)),
-                room: ROOM.map(|speaker| fine(head.delays(speakers[usize::from(speaker)]))),
-                head,
+        let (around, channels) = match stage {
+            Stage::Speakers => (Around::Nothing, 2),
+            Stage::Surround(surround) => {
+                let ring = Ring::new(surround);
+                let channels = ring.panner.num_outputs();
+                (Around::Room(Box::new(ring)), channels)
             }
-        });
-        Self { around }
+            Stage::Headphones => (Around::Head(Box::new(Listener::new())), 2),
+        };
+        Self {
+            around,
+            out: AudioBuffer::new(channels as u16, BLOCK as u16),
+        }
     }
 
     pub fn is_around(&self) -> bool {
-        self.around.is_some()
+        !matches!(self.around, Around::Nothing)
     }
 
     /// Where a sound that comes from `to` goes.
@@ -108,37 +215,165 @@ impl Stand {
                 ..Spot::default()
             };
         }
-        let Some(around) = &self.around else {
-            let pan = to[0].clamp(-1.0, 1.0);
-            let angle = (pan + 1.0) * FRAC_PI_4;
-            // Scaled so that one in the middle is as loud as one with no place.
-            return Spot {
-                ears: [angle.cos() * SQRT_2, angle.sin() * SQRT_2],
-                ..Spot::default()
-            };
+        let panner = match &self.around {
+            Around::Nothing => {
+                let pan = to[0].clamp(-1.0, 1.0);
+                let angle = (pan + 1.0) * FRAC_PI_4;
+                // Scaled so that one in the middle is as loud as one with no
+                // place.
+                return Spot {
+                    ears: [angle.cos() * SQRT_2, angle.sin() * SQRT_2],
+                    ..Spot::default()
+                };
+            }
+            Around::Room(ring) => &ring.panner,
+            Around::Head(listener) => &listener.panner,
         };
         let to = to.map(|side| side / far);
         let there = far.min(1.0);
         let mut gains = [0.0; SPEAKERS];
+        let gains = &mut gains[..panner.num_outputs()];
         let up = to[1].clamp(-1.0, 1.0).asin();
-        around.panner.gains(to[0].atan2(-to[2]), up, &mut gains);
-        // Its speakers say nearly the same, so they add up as amplitudes do.
-        let scale = there / gains.iter().sum::<f32>().max(1e-6);
+        panner.gains(to[0].atan2(-to[2]), up, gains);
         let mut spot = Spot {
             ears: [1.0 - there; 2],
             ..Spot::default()
+        };
+        let scale = match &self.around {
+            Around::Head(listener) => {
+                spot.delays = fine(listener.head.delays(to));
+                // Its speakers say nearly the same, so they add up as
+                // amplitudes do.
+                there / gains.iter().sum::<f32>().max(1e-6)
+            }
+            // As loud as the two speakers that play one with no place.
+            _ => there * SQRT_2,
         };
         let used = gains.iter().enumerate().filter(|(_, gain)| **gain > 0.0);
         for (share, (speaker, gain)) in spot.around.iter_mut().zip(used) {
             *share = (speaker as u8, gain * scale);
         }
-        spot.delays = fine(around.head.delays(to));
         spot
     }
 
+    /// Add a block to the speakers `on`, each from one gain to another, as it
+    /// goes from where `from` says to where `to` does. `samples` has the
+    /// [`PAST`] ones before the block too.
+    pub fn add(
+        &self,
+        wave: &mut Wave,
+        samples: &[f32; PAST + BLOCK],
+        (from, to): (&Spot, &Spot),
+        on: &[(usize, (f32, f32))],
+        [delayed, spare]: &mut [[f32; BLOCK]; 2],
+    ) {
+        match &self.around {
+            Around::Nothing => {}
+            Around::Room(_) => {
+                for (speaker, gains) in on {
+                    wave.add_around(*speaker, block_of(samples), *gains);
+                }
+            }
+            Around::Head(listener) => {
+                for ear in 0..2 {
+                    listener.delayed(samples, (from, to), ear, delayed, spare);
+                    for (speaker, gains) in on {
+                        wave.add_around(ear * SPEAKERS + speaker, delayed, *gains);
+                    }
+                }
+            }
+        }
+    }
+
+    /// How many signals that have nothing to do with each other the echo of a
+    /// place is heard as.
+    pub fn echoes(&self) -> usize {
+        match &self.around {
+            Around::Nothing => 2,
+            Around::Room(ring) => ring.echo.len(),
+            Around::Head(_) => ECHO.len(),
+        }
+    }
+
+    /// Add the echo's `at`th signal to `wave`. `samples` has the [`PAST`]
+    /// ones before the block too.
+    pub fn add_echo(&self, at: usize, samples: &[f32; PAST + BLOCK], wave: &mut Wave) {
+        match &self.around {
+            Around::Nothing => ramp_add(&mut wave.ears[at], block_of(samples), 1.0, 1.0),
+            Around::Room(ring) => {
+                // All of them together as loud as the two.
+                let gain = (2.0 / ring.echo.len() as f32).sqrt();
+                wave.add_around(ring.echo[at], block_of(samples), (gain, gain));
+            }
+            Around::Head(listener) => {
+                let gain = (ECHO.len() as f32).sqrt().recip();
+                let mut out = [0.0; BLOCK];
+                for (ear, delay) in listener.echo[at].into_iter().enumerate() {
+                    listener.delay(samples, delay, &mut out);
+                    let speaker = usize::from(ECHO[at]);
+                    wave.add_around(ear * SPEAKERS + speaker, &out, (gain, gain));
+                }
+            }
+        }
+    }
+
+    /// How loud what each speaker around plays is on the left and the right.
+    pub fn loudness(&self) -> Option<&[[f32; 2]; AROUND]> {
+        match &self.around {
+            Around::Nothing => None,
+            Around::Room(ring) => Some(&ring.loudness),
+            Around::Head(listener) => Some(&listener.loudness),
+        }
+    }
+
+    /// What the device plays of `wave`, into `out`.
+    pub fn play(&mut self, wave: &mut Wave) {
+        match &mut self.around {
+            Around::Nothing => {}
+            Around::Room(_) => {
+                for channel in 0..self.out.channels() {
+                    let samples = wave.around(usize::from(channel));
+                    self.out.channel_mut(channel).copy_from_slice(samples);
+                }
+                for (channel, samples) in wave.ears.iter().enumerate() {
+                    let out = self.out.channel_mut(channel as u16);
+                    ramp_add(out, samples, 1.0, 1.0);
+                }
+                return;
+            }
+            Around::Head(listener) => listener.head.play(wave),
+        }
+        for (channel, samples) in wave.ears.iter().enumerate() {
+            let out = self.out.channel_mut(channel as u16);
+            out.copy_from_slice(samples);
+        }
+    }
+
+    /// `out` as two speakers would play it.
+    pub fn folded(&self) -> [[f32; BLOCK]; 2] {
+        let mut folded = [[0.0; BLOCK]; 2];
+        for (side, folded) in folded.iter_mut().enumerate() {
+            for channel in 0..self.out.channels() {
+                let gain = match &self.around {
+                    Around::Room(ring) => ring.loudness[usize::from(channel)][side],
+                    _ => f32::from(u8::from(side == usize::from(channel))),
+                };
+                ramp_add(folded, self.out.channel(channel), gain, gain);
+            }
+        }
+        folded
+    }
+}
+
+/// The block at the end of `samples`.
+fn block_of(samples: &[f32; PAST + BLOCK]) -> &[f32; BLOCK] {
+    samples.last_chunk().expect("it is shorter")
+}
+
+impl Listener {
     /// `samples` (after the [`PAST`] ones before them) as they reach `ear`,
     /// going from where `from` says to where `to` does.
-    pub fn delayed(
+    fn delayed(
         &self,
         samples: &[f32; PAST + BLOCK],
         (from, to): (&Spot, &Spot),
@@ -146,12 +381,11 @@ impl Stand {
         out: &mut [f32; BLOCK],
         spare: &mut [f32; BLOCK],
     ) {
-        let Some(around) = &self.around else { return };
-        around.delay(samples, to.delays[ear], out);
+        self.delay(samples, to.delays[ear], out);
         if from.delays[ear] != to.delays[ear] {
             // From the one to the other, and not through all in between: a
             // sound that jumps does not whistle.
-            around.delay(samples, from.delays[ear], spare);
+            self.delay(samples, from.delays[ear], spare);
             for (i, (out, before)) in out.iter_mut().zip(spare).enumerate() {
                 let share = (i + 1) as f32 / BLOCK as f32;
                 *out = *before + (*out - *before) * share;
@@ -159,44 +393,6 @@ impl Stand {
         }
     }
 
-    /// How many signals that have nothing to do with each other a room is
-    /// heard as.
-    pub fn room(&self) -> usize {
-        if self.is_around() { ROOM.len() } else { 2 }
-    }
-
-    /// Add the room's `at`th signal to `wave`. `samples` has the [`PAST`]
-    /// ones before the block too.
-    pub fn add_room(&self, at: usize, samples: &[f32; PAST + BLOCK], wave: &mut Wave) {
-        let Some(around) = &self.around else {
-            for (out, sample) in wave.ears[at].iter_mut().zip(&samples[PAST..]) {
-                *out += sample;
-            }
-            return;
-        };
-        let speaker = ROOM[at] as usize;
-        let gain = (ROOM.len() as f32).sqrt().recip();
-        let mut out = [0.0; BLOCK];
-        for (ear, delay) in around.room[at].into_iter().enumerate() {
-            around.delay(samples, delay, &mut out);
-            wave.add_around(ear * SPEAKERS + speaker, &out, (gain, gain));
-        }
-    }
-
-    /// How loud what a speaker around the head plays is in its ear.
-    pub fn loudness(&self) -> Option<&[[f32; SPEAKERS]; 2]> {
-        self.around.as_ref().map(|around| &around.head.loudness)
-    }
-
-    /// What the ears hear of `wave`, into its `ears`.
-    pub fn play(&mut self, wave: &mut Wave) {
-        if let Some(around) = &mut self.around {
-            around.head.play(wave);
-        }
-    }
-}
-
-impl Around {
     fn delay(&self, samples: &[f32; PAST + BLOCK], delay: u16, out: &mut [f32; BLOCK]) {
         let delay = usize::from(delay).min((PAST - NEAR) * FINE);
         let shares = &self.between[delay % FINE];

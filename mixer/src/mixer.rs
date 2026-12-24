@@ -16,14 +16,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use quasar_core::spsc::{SpscConsumer, SpscProducer, spsc_channel};
-use quasar_dsp::{AudioBuffer, OutputMeter, OutputSafety, OutputSafetyConfig};
+use quasar_dsp::{OutputMeter, OutputSafety, OutputSafetyConfig};
 
 use crate::desk::Desk;
 use crate::feed::Feed;
 use crate::room::{Room, RoomControl};
 use crate::stage::{Stage, Stand};
 use crate::voice::{Scratch, Step, Voice, approach, per_block};
-use crate::wave::Wave;
+use crate::wave::{Wave, ramp};
 use crate::{BLOCK, RATE};
 
 /// Level under which a sound is not worth mixing: -80 dB.
@@ -252,7 +252,6 @@ pub struct Mixer {
     room: Box<Room>,
     scratch: Box<Scratch>,
     limiter: OutputSafety,
-    out: AudioBuffer,
 }
 
 impl Mixer {
@@ -311,22 +310,20 @@ impl Mixer {
             room: Box::new(Room::new()),
             scratch: Box::default(),
             limiter,
-            out: AudioBuffer::new(2, BLOCK as u16),
         };
         (mixer, handle)
     }
 
-    /// Mix the next [`BLOCK`] frames: the left and the right ear's.
+    /// Mix the next [`BLOCK`] frames: those of the left and the right, which
+    /// are the two in front with [`Surround`](crate::stage::Surround).
     pub fn block(&mut self) -> [&[f32]; 2] {
         let began = Instant::now();
         self.play(true);
-        for (channel, mix) in self.mix.ears.iter().enumerate() {
-            self.out.channel_mut(channel as u16).copy_from_slice(mix);
-        }
-        self.limiter.process(&mut self.out);
+        self.limiter.process(&mut self.stand.out);
         if let Some(tap) = &mut self.tap {
-            for (left, right) in self.out.channel(0).iter().zip(self.out.channel(1)) {
-                let _ = tap.push([*left, *right]);
+            let [left, right] = self.stand.folded();
+            for (left, right) in left.into_iter().zip(right) {
+                let _ = tap.push([left, right]);
             }
         }
         let load = began.elapsed().as_secs_f32() * RATE as f32 / BLOCK as f32;
@@ -334,7 +331,15 @@ impl Mixer {
         // A second's memory or so: the figure is for people.
         let load = before + (load - before) * 0.02;
         self.shared.load.store(load.to_bits(), Ordering::Relaxed);
-        [self.out.channel(0), self.out.channel(1)]
+        [0, 1].map(|channel| self.stand.out.channel(channel))
+    }
+
+    /// What the speaker `at` plays of the last [`block`](Self::block), in the
+    /// order of [`Surround`](crate::stage::Surround). `None` past the last one
+    /// of the stage.
+    pub fn speaker(&self, at: usize) -> Option<&[f32]> {
+        let out = &self.stand.out;
+        (at < usize::from(out.channels())).then(|| out.channel(at as u16))
     }
 
     /// Let the time of one block pass with nothing heard: there is no device.
@@ -362,11 +367,9 @@ impl Mixer {
         }
     }
 
-    /// Take the stand that waits, if nothing is heard any more, or go on to
-    /// where that is so.
+    /// Take the stand that waits, once nothing is heard any more.
     fn change_stand(&mut self) {
-        if self.next.is_some()
-            && self.open <= 0.0
+        if self.open <= 0.0
             && self.replaced.len() < self.replaced.capacity()
             && let Some(next) = self.next.take()
         {
@@ -376,17 +379,24 @@ impl Mixer {
                 voice.stand_on(&self.stand);
             }
         }
+    }
+
+    /// Fade out while a stand waits, and in again after it was taken.
+    fn fade(&mut self) {
         let from = self.open;
         let to = if self.next.is_some() { 0.0 } else { 1.0 };
         self.open = approach(from, to, per_block(0.0));
         if (from, self.open) != (1.0, 1.0) {
-            self.mix.ramp(from, self.open);
+            for channel in 0..self.stand.out.channels() {
+                ramp(self.stand.out.channel_mut(channel), from, self.open);
+            }
         }
     }
 
     /// The next block of every sound into `mix`.
     fn play(&mut self, heard: bool) {
         self.refit();
+        self.change_stand();
         self.desk.begin(self.shared.held.load(Ordering::Relaxed));
         self.take_new();
         self.choose(if heard {
@@ -444,7 +454,7 @@ impl Mixer {
         self.mix.clear();
         self.desk.mix(&mut self.mix, self.stand.loudness());
         self.stand.play(&mut self.mix);
-        self.change_stand();
+        self.fade();
         self.shared.mixed.store(mixed, Ordering::Relaxed);
         self.shared
             .playing

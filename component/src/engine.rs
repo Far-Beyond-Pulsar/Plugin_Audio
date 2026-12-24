@@ -197,6 +197,8 @@ struct Hearing {
     heard_on: HeardOn,
     /// The output is worn on the head, as far as the system says.
     is_worn: bool,
+    /// The speakers the output has.
+    speakers: Stage,
     stage: Stage,
 }
 
@@ -212,8 +214,8 @@ impl Shared {
         let mut hearing = lock(&self.hearing);
         change(&mut hearing);
         let stage = match hearing.heard_on {
-            HeardOn::Speakers => Stage::Speakers,
-            HeardOn::Automatic if !hearing.is_worn => Stage::Speakers,
+            HeardOn::Speakers => hearing.speakers,
+            HeardOn::Automatic if !hearing.is_worn => hearing.speakers,
             HeardOn::Automatic | HeardOn::Headphones => Stage::Headphones,
         };
         if std::mem::replace(&mut hearing.stage, stage) != stage {
@@ -651,7 +653,8 @@ fn open_device(shared: &Arc<Shared>, failed: &Sender<DeviceEvent>) -> Result<Dev
     let stream = build(&device, &config.config(), shared, failed.clone())
         .map_err(|error| error.to_string())?;
     let is_worn = worn::is_default_output();
-    shared.hear(|hearing| hearing.is_worn = is_worn);
+    let speakers = speakers(usize::from(config.channels()));
+    shared.hear(|hearing| (hearing.is_worn, hearing.speakers) = (is_worn, speakers));
     stream.play().map_err(|error| error.to_string())?;
     tracing::info!(
         "audio: playing on '{name}', {} channels at {} Hz",
@@ -662,6 +665,17 @@ fn open_device(shared: &Arc<Shared>, failed: &Sender<DeviceEvent>) -> Result<Dev
         _stream: stream,
         name,
     })
+}
+
+/// The speakers an output with so many channels has. Windows says which channel
+/// is which; other systems have orders of their own, and there only the front
+/// left and right are played on.
+fn speakers(channels: usize) -> Stage {
+    if cfg!(windows) {
+        Stage::of_channels(channels)
+    } else {
+        Stage::Speakers
+    }
 }
 
 /// Samples converted at a time for a device that does not take `f32`.

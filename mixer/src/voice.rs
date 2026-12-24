@@ -7,11 +7,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::feed::{Feed, Tap, Tapped};
 use crate::reel::{READ, Reel, Sound};
 use crate::room::{Air, AirControl, Muffle, Room};
-use crate::stage::{PAST, Placed, Spot, Stand};
+use crate::stage::{PAST, Placed, SHARES, Spot, Stand};
 use crate::wave::Wave;
 use quasar_dsp::vbap::ramp_add;
 
-use crate::head::SPEAKERS;
 use crate::{BLOCK, RATE};
 
 /// The slowest and fastest a sound plays.
@@ -281,7 +280,7 @@ impl Moment {
         self.spot.ears[ear] * self.level * self.loudness()
     }
 
-    /// How loud it is on one of the speakers around the head.
+    /// How loud it is on one of the speakers around.
     fn on(&self, speaker: u8) -> f32 {
         let shares = self.spot.around.iter();
         let share: f32 = shares.filter(|on| on.0 == speaker).map(|on| on.1).sum();
@@ -520,14 +519,14 @@ impl Voice {
         }
     }
 
-    /// Add a block to the speakers around the head.
+    /// Add a block to the speakers around.
     fn play_around(
         &mut self,
         mix: &mut Wave,
         stand: &Stand,
         (from, to): (&Moment, &Moment),
         block: &[f32; BLOCK],
-        [delayed, spare]: &mut [[f32; BLOCK]; 2],
+        spare: &mut [[f32; BLOCK]; 2],
     ) {
         let mut samples = [0.0; PAST + BLOCK];
         samples[..PAST].copy_from_slice(&*self.past);
@@ -544,7 +543,7 @@ impl Voice {
         let (before, after) = (shares(from), shares(to));
         let left = before.into_iter().filter(|on| !after.contains(on));
         let speakers = after.into_iter().chain(left);
-        let mut on = [(0, (0.0, 0.0)); 6];
+        let mut on = [(0, (0.0, 0.0)); 2 * SHARES];
         let mut count = 0;
         for (_, speaker) in speakers.filter(|on| on.0) {
             let gains = (from.on(speaker), to.on(speaker));
@@ -553,14 +552,8 @@ impl Voice {
                 count += 1;
             }
         }
-        if count == 0 {
-            return;
-        }
-        for ear in 0..2 {
-            stand.delayed(&samples, (&from.spot, &to.spot), ear, delayed, spare);
-            for (speaker, gains) in &on[..count] {
-                mix.add_around(ear * SPEAKERS + speaker, delayed, *gains);
-            }
+        if count > 0 {
+            stand.add(mix, &samples, (&from.spot, &to.spot), &on[..count], spare);
         }
     }
 }

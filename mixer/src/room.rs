@@ -54,7 +54,7 @@ pub(crate) struct Room {
     out: AudioBuffer,
     /// The end of each of its signals' last block, for the ears that get it
     /// later.
-    past: [[f32; PAST]; Stand::MOST_ROOM],
+    past: [[f32; PAST]; Stand::MOST_ECHOES],
     /// What sounds sent into it in this block.
     pub sent: [f32; BLOCK],
     /// Whether any did.
@@ -70,8 +70,8 @@ impl Room {
         reverb.set_wet(1.0);
         Self {
             reverb,
-            out: AudioBuffer::new(Stand::MOST_ROOM as u16, BLOCK as u16),
-            past: [[0.0; PAST]; Stand::MOST_ROOM],
+            out: AudioBuffer::new(Stand::MOST_ECHOES as u16, BLOCK as u16),
+            past: [[0.0; PAST]; Stand::MOST_ECHOES],
             sent: [0.0; BLOCK],
             fed: false,
             decay: [0.0; 3],
@@ -100,7 +100,7 @@ impl Room {
             let bands = [low, low, low, middle, middle, middle, high, high];
             self.reverb.set_t60(&Band8::new(bands));
         }
-        let signals = stand.room();
+        let signals = stand.echoes();
         self.reverb.process_bus(&self.sent, &mut self.out, signals);
         self.sent = [0.0; BLOCK];
         for (at, past) in self.past.iter_mut().enumerate().take(signals) {
@@ -108,7 +108,7 @@ impl Room {
             samples[..PAST].copy_from_slice(past);
             samples[PAST..].copy_from_slice(self.out.channel(at as u16));
             past.copy_from_slice(&samples[BLOCK..]);
-            stand.add_room(at, &samples, into);
+            stand.add_echo(at, &samples, into);
         }
         true
     }

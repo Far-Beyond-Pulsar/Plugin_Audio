@@ -1,19 +1,19 @@
 //! What a crowded scene costs the device's thread: many looping sounds, the
 //! loudest of them mixed.
 //!
-//! `cargo run --release -p audio_mixer --example crowd [playing] [mixed] [buses] [walls] [shared] [headphones]`
+//! `cargo run --release -p audio_mixer --example crowd [playing] [mixed] [buses] [walls] [shared] [stage]`
 //!
 //! Every bus filters, equalises and compresses what it holds. With `walls` 1
 //! every sound comes through one, into a room. With `shared` 8, every 8 of them
-//! are speakers of one file, each with a channel of it. With `headphones` 1 all
-//! are around the listener, who turns.
+//! are speakers of one file, each with a channel of it. With `stage` 1 all are
+//! around the listener, who turns, on headphones, and with 2 on 7.1 speakers.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use audio_mixer::{
     Air, BLOCK, Bus, BusControl, Clip, Compressor, Desk, Feed, Mixer, Placed, RATE, Range, Sound,
-    Stage, Start, Tone, Voice, VoiceControl,
+    Stage, Start, Surround, Tone, Voice, VoiceControl,
 };
 
 /// `count` buses in a chain of groups of four, each with all it can have.
@@ -51,11 +51,14 @@ fn main() {
     let buses: usize = args.next().unwrap_or(0);
     let walls = args.next().unwrap_or(0) > 0;
     let shared: usize = args.next().unwrap_or(0).min(32);
-
-    let headphones = args.next().unwrap_or(0) > 0;
+    let stage = match args.next().unwrap_or(0) {
+        0 => Stage::Speakers,
+        1 => Stage::Headphones,
+        _ => Stage::Surround(Surround::Eight),
+    };
     // Where sound `n` is after `block` blocks.
     let place = |n: usize, block: usize, level: f32| {
-        if !headphones {
+        if stage == Stage::Speakers {
             return Placed::centred(level);
         }
         let angle = n as f32 * 2.4 + block as f32 * 0.02;
@@ -81,9 +84,7 @@ fn main() {
     ] {
         let (mut mixer, handle) = Mixer::new(playing.max(1));
         handle.set_most_heard(mixed);
-        if headphones {
-            handle.set_stage(Stage::Headphones);
-        }
+        handle.set_stage(stage);
         if buses > 0 {
             handle.set_desk(desk(buses));
         }

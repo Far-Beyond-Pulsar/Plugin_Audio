@@ -62,8 +62,6 @@ pub(crate) struct Head {
     /// For the speakers of the left ear, and then for those of the right.
     filters: Box<[[f32; TAPS]; SIGNALS]>,
     delays: Box<[f32; DELAYS]>,
-    /// How loud a speaker is in its ear, all pitches alike.
-    pub loudness: [[f32; SPEAKERS]; 2],
     /// The end of what each speaker played last.
     past: Box<[[f32; TAPS]; SIGNALS]>,
     /// The speakers that played something in the last block.
@@ -91,15 +89,19 @@ impl Head {
             };
             std::array::from_fn(|tap| number(speaker * TAPS + tap))
         }));
-        let loud = |filter: &[f32; TAPS]| filter.iter().map(|tap| tap * tap).sum::<f32>().sqrt();
         Self {
-            loudness: [0, 1]
-                .map(|ear| std::array::from_fn(|speaker| loud(&filters[ear * SPEAKERS + speaker]))),
             filters,
             delays: Box::new(std::array::from_fn(|at| number(SPEAKERS * TAPS + at))),
             past: Box::new([[0.0; TAPS]; SIGNALS]),
             rings: 0,
         }
+    }
+
+    /// How loud the speaker of the signal `at` is in its ear, all pitches
+    /// alike.
+    pub fn loudness(&self, at: usize) -> f32 {
+        let power: f32 = self.filters[at].iter().map(|tap| tap * tap).sum();
+        power.sqrt()
     }
 
     /// Samples after which the left and the right ear get a sound from `to`.
