@@ -25,7 +25,8 @@ fn main() {
     let control = VoiceControl::new(Placed::centred(volume), 1.0, 1.0);
     engine.play(PlayCommand {
         asset: std::path::absolute(&asset)
-            .map_or(asset, |path| path.to_string_lossy().into_owned()),
+            .map_or(asset, |path| path.to_string_lossy().into_owned())
+            .into(),
         control: Arc::clone(&control),
         start: Start::default(),
     });

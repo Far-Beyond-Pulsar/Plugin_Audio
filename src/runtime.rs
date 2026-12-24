@@ -1,6 +1,9 @@
 //! What the audio plugin registers for a game (and the editor).
 
-use audio_component::{AmbientSoundComponent, AudioSourceComponent, SoundEffectComponent};
+use audio_component::{
+    AmbientSoundComponent, AudioSourceComponent, FootstepComponent, ImpactSoundComponent,
+    SoundEffectComponent,
+};
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use pulsar_component_lifecycle::ActorTable;
 use pulsar_world_registry::System;
@@ -35,6 +38,20 @@ fn lifecycle<T>() -> Option<ActorTable> {
     None
 }
 
+/// An Impact Sound component hears what hits its object.
+#[cfg(feature = "playback")]
+fn impacts() -> Option<ActorTable> {
+    Some(ActorTable {
+        handler_events: &[audio_component::system::HIT],
+        event: Some(audio_component::system::struck),
+        ..lifecycle::<ImpactSoundComponent>()?
+    })
+}
+#[cfg(not(feature = "playback"))]
+fn impacts() -> Option<ActorTable> {
+    None
+}
+
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.components()
         .class::<AudioSourceComponent>(ClassSpec {
@@ -48,6 +65,14 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         })
         .class::<SoundEffectComponent>(ClassSpec {
             actor: lifecycle::<SoundEffectComponent>(),
+            ..ClassSpec::default()
+        })
+        .class::<ImpactSoundComponent>(ClassSpec {
+            actor: impacts(),
+            ..ClassSpec::default()
+        })
+        .class::<FootstepComponent>(ClassSpec {
+            actor: lifecycle::<FootstepComponent>(),
             ..ClassSpec::default()
         });
 
@@ -138,6 +163,8 @@ mod tests {
             "AudioSourceComponent",
             "AmbientSoundComponent",
             "SoundEffectComponent",
+            "ImpactSoundComponent",
+            "FootstepComponent",
         ] {
             assert!(
                 ours.iter()

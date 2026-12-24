@@ -132,7 +132,7 @@ impl SoundPanel {
             .get_or_insert_with(|| AudioEngine::start(Listening::Device));
         engine.hold(false);
         engine.play(PlayCommand {
-            asset: self.path.to_string_lossy().into_owned(),
+            asset: self.path.to_string_lossy().into_owned().into(),
             control: Arc::clone(&control),
             start: Start {
                 looping: self.looping,

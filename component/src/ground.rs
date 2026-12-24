@@ -6,37 +6,12 @@ use std::sync::Arc;
 
 use glam::DVec3;
 use pulsar_solids::{ColumnArea, PlacedSource, Region, SolidColumns, SolidSource};
-use quasar_space::{
-    COLUMN, COLUMNS, Map, Mover, Panel, Passage, Shut, Solid, Stuff, TILE, Tile, tile_at,
-};
+use quasar_space::{COLUMN, COLUMNS, Map, Mover, Panel, Passage, Shut, Solid, TILE, Tile, tile_at};
+
+use crate::surface::Surface;
 
 /// One source, as [`pulsar_solids::sources`] gives it.
 pub type Source = (&'static str, PlacedSource);
-
-/// What sound meets in something made of `surface`, by the names that physics
-/// materials have.
-fn stuff(surface: &str) -> Stuff {
-    match surface {
-        "concrete" => Stuff::CONCRETE,
-        "stone" => Stuff::STONE,
-        "dirt" => Stuff::EARTH,
-        "sand" => Stuff::SAND,
-        "grass" => Stuff::GRASS,
-        "wood" => Stuff::WOOD,
-        "metal" => Stuff::METAL,
-        "glass" => Stuff::GLASS,
-        "plastic" => Stuff::PLASTIC,
-        "rubber" => Stuff::RUBBER,
-        "ice" => Stuff::ICE,
-        "cloth" => Stuff::CLOTH,
-        "flesh" => Stuff::FLESH,
-        "asphalt" => Stuff::ASPHALT,
-        "gravel" => Stuff::GRAVEL,
-        "mud" => Stuff::MUD,
-        "snow" => Stuff::SNOW,
-        _ => Stuff::UNKNOWN,
-    }
-}
 
 /// Whether both are the same things.
 pub fn same(a: &[Source], b: &[Source]) -> bool {
@@ -186,7 +161,7 @@ impl Tiles {
         map.shut(movers.into_iter().map(|mover| Mover {
             centre: mover.centre.to_array(),
             half: mover.half.map(|half| half.to_array()),
-            stuff: stuff(mover.surface),
+            stuff: Surface::named(mover.surface).stuff(),
         }))
     }
 
@@ -215,7 +190,7 @@ impl Tiles {
         let panels = panels.iter().map(|panel| Panel {
             corners: panel.corners.map(|corner| corner.to_array()),
             metres: panel.thick,
-            stuff: stuff(panel.surface),
+            stuff: Surface::named(panel.surface).stuff(),
         });
         let columns = |column: &mut dyn FnMut(&[Solid])| {
             let mut pieces = Vec::new();
@@ -224,7 +199,7 @@ impl Tiles {
                 pieces.extend(solids.iter().map(|solid| Solid {
                     low: solid.bottom,
                     high: solid.top,
-                    stuff: stuff(solid.surface),
+                    stuff: Surface::named(solid.surface).stuff(),
                 }));
                 column(&pieces);
             });

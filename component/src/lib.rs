@@ -1,11 +1,15 @@
 //! Audio (`pulsar.audio`): the component crate of the plugin that owns sound.
 //!
 //! - The components ([`component`]): a positional source, an ambient bed or
-//!   zone, and a placeless sound effect, with their `play` and `stop`.
+//!   zone, and a placeless sound effect, with their `play` and `stop`; what an
+//!   object sounds like when it hits something, and a character's steps.
 //! - Sounds with no component ([`natives`]): the `audio::` functions of
 //!   scripts and Blueprints.
 //! - The system ([`system`]): once a tick, what to start and how loud each
 //!   sound is from the view.
+//! - Impacts and footsteps (`strikes`, `steps`): which are heard, and the
+//!   engine's own recordings of them (`recorded`), by what things are of
+//!   ([`surface`]).
 //! - The engine ([`engine`]): the output device, loading and streaming.
 //! - The project's mixer ([`mixer`]): its buses, saved mixes and ducking, a
 //!   file. What a running session makes of it is `mixing`'s.
@@ -20,6 +24,7 @@
 //! Playback itself is Quasar's. The plugin's root crate
 //! (`audio_plugin`) submits the classes, the functions and the system.
 
+pub mod asset;
 pub mod component;
 #[cfg(feature = "playback")]
 pub mod engine;
@@ -33,11 +38,18 @@ pub mod mixer;
 mod mixing;
 pub mod natives;
 pub mod noises;
+#[cfg(feature = "playback")]
+pub mod recorded;
 pub mod settings;
 #[cfg(feature = "playback")]
 mod space;
 #[cfg(feature = "playback")]
 pub mod spatial;
+#[cfg(feature = "playback")]
+mod steps;
+#[cfg(feature = "playback")]
+mod strikes;
+pub mod surface;
 #[cfg(feature = "playback")]
 pub mod system;
 #[cfg(feature = "playback")]

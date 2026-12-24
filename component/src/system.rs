@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use pulsar_component_lifecycle::{ActorCx, WorldActor};
+use pulsar_events::gamma::DynValue;
 use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Entity, World};
 use pulsar_settings::project::Watch;
@@ -30,6 +31,9 @@ use crate::mixing::Mixing;
 use crate::settings::{AudioConfig, HeardOn};
 use crate::space::{self, Space, Walls, Way};
 use crate::spatial::{distance, placed, zone_level};
+use crate::steps::Walkers;
+pub use crate::strikes::HIT;
+use crate::strikes::{self, Struck};
 
 struct Playing {
     /// Unlike any other's of the session.
@@ -69,6 +73,20 @@ struct AudioSession {
     changed: Vec<Entity>,
     /// Sources that ended since the last tick.
     ended: Vec<Entity>,
+    /// Hits since the last tick.
+    struck: Vec<Struck>,
+    walkers: Walkers,
+    /// What [`roll`] rolls.
+    dice: u64,
+}
+
+/// Numbers that look random (SplitMix64).
+fn roll(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut bits = *state;
+    bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    bits ^ (bits >> 31)
 }
 
 impl Playing {
@@ -279,6 +297,9 @@ impl AudioSession {
             started: HashSet::new(),
             changed: Vec::new(),
             ended: Vec::new(),
+            struck: Vec::new(),
+            walkers: Walkers::default(),
+            dice: 0,
         }
     }
 
@@ -290,11 +311,13 @@ impl AudioSession {
         scope.get_or_insert_with(|| Self::new(listening))
     }
 
+    /// `game` seconds passed in the world since the last tick.
     fn tick(
         &mut self,
         world: &mut World,
         requests: Vec<AudioRequest>,
         listener: Option<&ViewPose>,
+        game: f32,
     ) {
         self.apply_settings(engine_state::settings::global_config());
         if let Some(wanted) = take_wanted(world) {
@@ -312,6 +335,7 @@ impl AudioSession {
         for request in requests {
             self.take_request(request, listener);
         }
+        self.take_moves(world, listener, game);
         let ended = self.follow(world, listener, seconds);
         let starting = std::mem::take(&mut self.starting);
         if !starting.is_empty() {
@@ -339,11 +363,11 @@ impl AudioSession {
             };
             let (level, state) = live::state(&seen, mixing);
             PlayingSound {
-                asset: sound.asset.clone(),
+                asset: sound.asset.to_string(),
                 channel: sound.channel,
                 object: match playing.player {
                     Player::Component(instance) => name_of(world, instance),
-                    Player::Handle(_) => None,
+                    Player::Handle(_) | Player::Nobody => None,
                 },
                 bus: sound.bus.clone(),
                 looping: sound.looping,
@@ -467,6 +491,22 @@ impl AudioSession {
         self.playing.push(playing);
     }
 
+    /// Start what is heard of the hits and the steps since the last tick.
+    fn take_moves(&mut self, world: &World, listener: Option<&ViewPose>, seconds: f32) {
+        let mut dice = || roll(&mut self.dice);
+        let mut sounds = Vec::new();
+        if !self.struck.is_empty() {
+            let struck = std::mem::take(&mut self.struck);
+            sounds = strikes::sounds(world, struck, listener, &mut dice);
+        }
+        if !self.walkers.is_empty() {
+            sounds.extend(self.walkers.sounds(world, seconds, listener, &mut dice));
+        }
+        for sound in sounds {
+            self.start(Player::Nobody, sound, listener);
+        }
+    }
+
     fn stop(&mut self, player: Player, fade: f32) {
         for playing in self.playing.iter().filter(|p| p.player == player) {
             playing.control.stop(fade);
@@ -522,7 +562,7 @@ impl AudioSession {
                 playing.control.set_bus(self.mixing.id(&sound.bus));
                 // What it plays, and how it started, stay.
                 playing.sound = Sound {
-                    asset: std::mem::take(&mut playing.sound.asset),
+                    asset: playing.sound.asset.clone(),
                     looping: playing.sound.looping,
                     fade_in: playing.sound.fade_in,
                     ..sound
@@ -655,6 +695,50 @@ lifecycle!(AudioSourceComponent);
 lifecycle!(AmbientSoundComponent);
 lifecycle!(SoundEffectComponent);
 
+impl WorldActor for ImpactSoundComponent {
+    fn enabled(&self) -> bool {
+        self.enabled
+    }
+}
+
+/// The [`strikes::HIT`]s of an Impact Sound component's object.
+pub fn struck(
+    _: &mut World,
+    cx: &mut ActorCx<'_>,
+    instance: Entity,
+    name: &str,
+    fields: &[DynValue],
+) {
+    if !cx.kind().is_playing() {
+        return;
+    }
+    match Struck::read(instance, cx, fields) {
+        Some(struck) => AudioSession::of(cx.session()).struck.push(struck),
+        None => tracing::warn!(event = name, "audio: a hit with unexpected fields"),
+    }
+}
+
+impl WorldActor for FootstepComponent {
+    fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn begin_play(_: &mut World, cx: &mut ActorCx<'_>, instance: Entity) {
+        if cx.kind().is_playing() {
+            AudioSession::of(cx.session()).walkers.add(instance);
+        }
+    }
+
+    fn end_play(_: &mut World, cx: &mut ActorCx<'_>) {
+        let instance = cx.instance;
+        if let (Some(session), Some(instance)) =
+            (cx.session().resource_mut::<AudioSession>(), instance)
+        {
+            session.walkers.remove(instance);
+        }
+    }
+}
+
 // ── The session's hooks ─────────────────────────────────────────────────────
 
 /// The game left a level for another one, with the level's objects gone: what
@@ -668,7 +752,7 @@ pub fn level_ended(world: &mut World, scope: &mut SessionScope) {
     }
     let gone = |world: &World, player: Player| match player {
         Player::Component(instance) => !world.is_alive(instance),
-        Player::Handle(_) => true,
+        Player::Handle(_) | Player::Nobody => true,
     };
     let mut never_started = Vec::new();
     for request in take_requests(world) {
@@ -731,7 +815,7 @@ pub fn update(ctx: &mut SystemContext<'_>) {
     profiling::profile_scope!("Audio::Update");
     let listener = scope.resource::<ViewPose>().copied();
     let listener = listener.as_ref();
-    AudioSession::of(scope).tick(ctx.world, requests, listener);
+    AudioSession::of(scope).tick(ctx.world, requests, listener, ctx.delta_seconds);
 }
 
 #[cfg(test)]
@@ -740,10 +824,15 @@ mod tests {
     use quasar_audio::BLOCK;
 
     use super::*;
+    use crate::asset::Asset;
     use crate::engine::tests::{file, tone, until};
     use crate::ground::tests::{Leads, WallSource, Walls};
     use crate::live::State;
     use crate::mixer::MixerFile;
+    use crate::recorded::Bank;
+
+    /// Seconds of the game in a tick.
+    const TICK: f32 = 1.0 / 60.0;
 
     /// A world and its session, heard by the test.
     struct Game {
@@ -767,7 +856,7 @@ mod tests {
 
         fn play(&mut self, asset: &str, volume: f32, looping: bool, place: Place) -> i64 {
             let sound = Sound {
-                asset: asset.to_owned(),
+                asset: asset.into(),
                 volume,
                 pitch: 1.0,
                 priority: 1.0,
@@ -792,7 +881,7 @@ mod tests {
         fn tick(&mut self) -> Vec<[f32; 2]> {
             let requests = take_requests(&mut self.world);
             self.session
-                .tick(&mut self.world, requests, Some(&self.listener));
+                .tick(&mut self.world, requests, Some(&self.listener), TICK);
             let mut heard = vec![[0.0; 2]; 4 * BLOCK];
             self.session.engine.render(&mut heard);
             heard
@@ -1465,5 +1554,41 @@ mod tests {
                     State::BusSilent("Ambience".into()),
                 ]
         });
+    }
+
+    /// A sound of the engine's own is heard as any other.
+    #[test]
+    fn a_step_is_heard_on_its_side() {
+        let mut game = Game::new();
+        let step = Bank::StepGravel.take(None, 0);
+        let sound = Sound {
+            asset: Asset::Own(step),
+            channel: 0,
+            volume: 1.0,
+            pitch: 1.0,
+            priority: 1.0,
+            looping: false,
+            fade_in: 0.0,
+            place: Place::Point {
+                position: [2.0, 0.0, 0.0],
+                min_distance: 2.0,
+                max_distance: 25.0,
+                ignores_walls: false,
+            },
+            bus: crate::mixer::EFFECTS.to_owned(),
+        };
+        let listener = game.listener;
+        game.session.start(Player::Nobody, sound, Some(&listener));
+        let mut loudest = [0.0f32; 2];
+        until("it ends", || {
+            for frame in game.tick() {
+                loudest = [0, 1].map(|ear| loudest[ear].max(frame[ear].abs()));
+            }
+            game.session.playing.is_empty()
+        });
+        assert!(
+            loudest[1] > 0.05 && loudest[0] < 0.1 * loudest[1],
+            "{loudest:?}"
+        );
     }
 }

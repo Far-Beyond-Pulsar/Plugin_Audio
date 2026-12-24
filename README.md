@@ -5,8 +5,10 @@
 | `AudioSourceComponent` | a sound at its object: distance falloff and stereo pan from the view | blue speaker |
 | `AmbientSoundComponent` | a looping bed, everywhere or within a radius that fades out | green speaker in rings |
 | `SoundEffectComponent` | a sound with no position, played by `play` | gold speaker with a spark |
+| `ImpactSoundComponent` | what its object sounds like when it hits something | none |
+| `FootstepComponent` | the steps of a character | none |
 
-Each has `play` and `stop` Blueprint methods (the first also `set_source_channel`), a `priority` (default 1) and the `bus` of the mixer it plays into. A call queues a request in the world, which
+Each of the first three has `play` and `stop` Blueprint methods (the first also `set_source_channel`), a `priority` (default 1) and the `bus` of the mixer it plays into. A call queues a request in the world, which
 the `pulsar.audio.update` system takes on the next tick, so a sound outlives an object destroyed by the same script.
 The listener is the session's `ViewPose`. The editor's own, unplayed world is silent.
 
@@ -23,6 +25,25 @@ speakers, or from any number of them, each into the bus its author gives it.
   it plays, once for all the sources that share the reading. Two that play it from different places read it twice.
 - All the channels of a file with more than two are mixed as its layout asks (5.1, 7.1).
 - A channel the file lacks is silent, and **Playing now** says so.
+
+## Impacts and footsteps
+
+Both are added to an object and need nothing else set. The **surface type** of the physics materials says which
+recordings are played: 16 surfaces to walk on, and 9 kinds of thing that hit or are hit.
+
+- **Impact Sound** needs a collider, and a body on one of the two things that meet. Each thing plays its own sound, and
+  the ground is heard too, though it has no component. A sound is louder the faster the two meet and lower the larger
+  the object is. `Surface` says what the object is made of when its physics material does not.
+- **Footstep** goes on a character. A step is due each `Stride` it has walked, longer in a run, and when it lands.
+  Steps are louder the faster it goes. One that is carried, by a lift or a train, or put elsewhere makes none.
+- No recording is played twice in a row by one character, and each time the pitch is a little different.
+- `Sound Asset` on either plays a file of the game's instead, whatever the surface is.
+- Of all that hits something in one tick, the 8 that are heard best are played: `Min Speed` and the distance decide
+  first.
+
+The recordings come with the plugin (`component/sounds`, 1 MB, public domain): `component/sounds/SOURCES.md` says where
+each is from and how to replace one. What an object is made of comes from `physics_api`: the `Hit` event says how fast
+two things met and their surfaces, `Physics::bulk` how large an object is, and a ray what a character stands on.
 
 ## Playing a sound without a component
 
