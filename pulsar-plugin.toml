@@ -7,13 +7,15 @@ name = "Audio"
 description = "Sound: positional sources, ambient beds and zones, and sound effects, mixed through the project's own buses on their own audio thread"
 enabled_by_default = true
 provides = [
-  { id = "pulsar.audio.classes", kind = "class", members = ["AudioSourceComponent", "AmbientSoundComponent", "SoundEffectComponent"], version = 1 },
+  { id = "pulsar.audio.classes", kind = "class", members = ["AudioSourceComponent", "AmbientSoundComponent", "SoundEffectComponent", "ImpactSoundComponent", "FootstepComponent"], version = 1 },
   # How noises spread, for characters that listen.
   { id = "pulsar.audio.api", kind = "api", members = ["audio_api"], version = 1 },
 ]
 # Draws the speaker icons in the editor; without it sound still plays.
 requires = [
   { id = "pulsar.view_icons.api", optional = true },
+  # What hits what and what a foot stands on. Without it nothing is heard of either.
+  { id = "pulsar.physics.api", optional = true },
 ]
 
 # The plugin's root crate (the package in this directory): the one place it

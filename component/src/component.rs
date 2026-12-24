@@ -1,9 +1,12 @@
-//! The three kinds of sound source, and their script methods.
+//! The components that make sounds, and their script methods.
 //!
 //! - [`AudioSourceComponent`]: a sound at its object, heard from the view.
 //! - [`AmbientSoundComponent`]: a bed that plays everywhere, or in a zone.
 //! - [`SoundEffectComponent`]: a sound with no place in the world (an
 //!   interface or pickup sound).
+//! - [`ImpactSoundComponent`]: what its object sounds like when it hits
+//!   something.
+//! - [`FootstepComponent`]: the steps of a character.
 //!
 //! A script's `play` and `stop` do not touch a device: they queue an
 //! [`AudioRequest`] in the world, which the audio system takes on the next
@@ -19,13 +22,17 @@ use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Entity, World};
 use serde::{Deserialize, Serialize};
 
+use crate::asset::Asset;
 use crate::mixer::{AMBIENCE, BusName, EFFECTS, INTERFACE};
 use crate::settings::HeardOn;
+use crate::surface::Surface;
 
 /// The class names scripts and level files use.
 pub const AUDIO_SOURCE_CLASS_NAME: &str = "AudioSourceComponent";
 pub const AMBIENT_SOUND_CLASS_NAME: &str = "AmbientSoundComponent";
 pub const SOUND_EFFECT_CLASS_NAME: &str = "SoundEffectComponent";
+pub const IMPACT_SOUND_CLASS_NAME: &str = "ImpactSoundComponent";
+pub const FOOTSTEP_CLASS_NAME: &str = "FootstepComponent";
 
 pulsar_world_registry::asset_path_type! {
     /// A sound file, project-relative. The formats the audio thread decodes.
@@ -206,6 +213,113 @@ impl Default for SoundEffectComponent {
     }
 }
 
+/// The sound of its object hitting something, and of what it hits. The
+/// engine has recordings for each surface; they are louder the faster the two
+/// meet, and lower the larger the object is. It needs a collider, and a body on one of the two.
+#[engine_class(category = "Audio", clone, debug, serialize, deserialize)]
+#[category("Sound", category_color = "#E07B4C")]
+#[category("Falloff", category_color = "#E07B4C")]
+#[serde(default)]
+pub struct ImpactSoundComponent {
+    #[property(category = "Sound")]
+    pub enabled: bool,
+    /// What the object is made of; `Default` is what its physics material
+    /// says.
+    #[property(category = "Sound")]
+    pub surface: Surface,
+    /// A sound (.wav, .ogg, .mp3 or .flac) in place of the engine's own:
+    /// louder the harder it hits, and never twice at the same pitch.
+    #[property(category = "Sound")]
+    pub sound_asset: SoundAssetPath,
+    #[property(min = 0.0, max = 4.0, step = 0.05, category = "Sound")]
+    pub volume: f32,
+    /// The bus of the project's mixer it plays into.
+    #[property(category = "Sound")]
+    pub bus: BusName,
+    /// Metres per second below which a hit is not heard.
+    #[property(min = 0.0, max = 100.0, step = 0.1, category = "Sound")]
+    pub min_speed: f32,
+    /// How many times as loud as it is the sound counts when more sounds are
+    /// audible than are heard at once.
+    #[property(min = 0.0, max = 100.0, step = 0.5, category = "Sound")]
+    pub priority: f32,
+    /// Full volume within this distance (metres).
+    #[property(min = 0.01, max = 10000.0, step = 0.1, category = "Falloff")]
+    pub min_distance: f32,
+    /// Silent from this distance on (metres).
+    #[property(min = 0.02, max = 100000.0, step = 0.5, category = "Falloff")]
+    pub max_distance: f32,
+}
+
+impl Default for ImpactSoundComponent {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            surface: Surface::Default,
+            sound_asset: SoundAssetPath::default(),
+            volume: 1.0,
+            bus: EFFECTS.into(),
+            min_speed: 0.5,
+            priority: 1.0,
+            min_distance: 2.0,
+            max_distance: 40.0,
+        }
+    }
+}
+
+/// The footsteps of the character it is on: one for each stride it walks, and
+/// one as it lands. The engine has recordings for each surface; they are
+/// louder the faster the character goes.
+#[engine_class(category = "Audio", clone, debug, serialize, deserialize)]
+#[category("Sound", category_color = "#B98AE0")]
+#[category("Falloff", category_color = "#B98AE0")]
+#[serde(default)]
+pub struct FootstepComponent {
+    #[property(category = "Sound")]
+    pub enabled: bool,
+    /// A step (.wav, .ogg, .mp3 or .flac) in place of the engine's own, on
+    /// any ground.
+    #[property(category = "Sound")]
+    pub sound_asset: SoundAssetPath,
+    /// Metres from one step to the next in a walk. Steps get longer in a run.
+    #[property(min = 0.1, max = 10.0, step = 0.05, category = "Sound")]
+    pub stride: f32,
+    #[property(min = 0.0, max = 4.0, step = 0.05, category = "Sound")]
+    pub volume: f32,
+    /// The bus of the project's mixer it plays into.
+    #[property(category = "Sound")]
+    pub bus: BusName,
+    /// How many times as loud as it is the sound counts when more sounds are
+    /// audible than are heard at once.
+    #[property(min = 0.0, max = 100.0, step = 0.5, category = "Sound")]
+    pub priority: f32,
+    /// Full volume within this distance (metres).
+    #[property(min = 0.01, max = 10000.0, step = 0.1, category = "Falloff")]
+    pub min_distance: f32,
+    /// Silent from this distance on (metres).
+    #[property(min = 0.02, max = 100000.0, step = 0.5, category = "Falloff")]
+    pub max_distance: f32,
+}
+
+impl Default for FootstepComponent {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sound_asset: SoundAssetPath::default(),
+            stride: 0.75,
+            volume: 1.0,
+            bus: EFFECTS.into(),
+            priority: 1.0,
+            min_distance: 2.0,
+            max_distance: 25.0,
+        }
+    }
+}
+
+#[world_component]
+impl ImpactSoundComponent {}
+#[world_component]
+impl FootstepComponent {}
 #[world_component]
 impl AudioSourceComponent {}
 #[world_component]
@@ -222,6 +336,8 @@ pub enum Player {
     Component(Entity),
     /// A script, by the handle [`play`] gave it.
     Handle(i64),
+    /// Nobody: it plays out where it is.
+    Nobody,
 }
 
 /// What a script asked for, taken by the audio system on the next tick.
@@ -265,7 +381,7 @@ pub struct Wanted {
 /// A sound as it was when it was asked for.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sound {
-    pub asset: String,
+    pub asset: Asset,
     /// The channel of it that is played, from 1 on; 0 for all.
     pub channel: u32,
     pub volume: f32,
@@ -469,7 +585,7 @@ impl AudioSourceComponent {
     pub fn sound(&self, world: &World, instance: Entity) -> Sound {
         Sound {
             bus: self.bus.0.clone(),
-            asset: self.sound_asset.0.clone(),
+            asset: self.sound_asset.0.clone().into(),
             channel: self.source_channel.0,
             volume: self.volume,
             pitch: self.pitch,
@@ -490,7 +606,7 @@ impl AmbientSoundComponent {
     pub fn sound(&self, world: &World, instance: Entity) -> Sound {
         Sound {
             bus: self.bus.0.clone(),
-            asset: self.sound_asset.0.clone(),
+            asset: self.sound_asset.0.clone().into(),
             channel: 0,
             volume: self.volume,
             pitch: 1.0,
@@ -510,7 +626,7 @@ impl SoundEffectComponent {
     pub fn sound(&self, _world: &World, _instance: Entity) -> Sound {
         Sound {
             bus: self.bus.0.clone(),
-            asset: self.sound_asset.0.clone(),
+            asset: self.sound_asset.0.clone().into(),
             channel: 0,
             volume: self.volume,
             pitch: self.pitch,
@@ -609,7 +725,7 @@ mod tests {
         let taken = take_requests(&mut world);
         assert!(
             matches!(&taken[..], [AudioRequest::Play { sound, .. }]
-                if sound.asset == "assets/audio/coin.wav" && sound.place == Place::Screen),
+                if sound.asset == "assets/audio/coin.wav".into() && sound.place == Place::Screen),
             "{taken:?}"
         );
         assert!(take_requests(&mut world).is_empty());

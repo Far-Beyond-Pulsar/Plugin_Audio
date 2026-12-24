@@ -3,9 +3,9 @@
 //!
 //! - The game's thread asks for sounds and changes them through their
 //!   [`VoiceControl`]. It never waits for a disk, a decoder or a device.
-//! - Loader threads read short sounds whole, several files at once, and keep
-//!   them for the next time ([`Sounds`]): a file once, with all its channels,
-//!   whatever plays it.
+//! - Loader threads read short sounds whole ([`Asset`]), several at once,
+//!   and keep them for the next time ([`Sounds`]): a file once, with
+//!   all its channels, whatever plays it.
 //! - The streaming thread decodes long sounds while they play. Those that
 //!   start together from the same place share one reading ([`Feed`]).
 //! - The device thread owns the output. A device that fails or is no longer
@@ -29,6 +29,7 @@ use quasar_audio::{
     Stage, Start, StreamFeeder, StreamStep, Voice, VoiceControl, stream,
 };
 
+use crate::asset::Asset;
 use crate::settings::HeardOn;
 use crate::worn;
 
@@ -63,8 +64,7 @@ pub enum Listening {
 
 /// A sound to start.
 pub struct PlayCommand {
-    /// The authored reference: project-relative, or absolute.
-    pub asset: String,
+    pub asset: Asset,
     pub control: Arc<VoiceControl>,
     pub start: Start,
 }
@@ -84,7 +84,7 @@ impl PlayCommand {
 fn alike(commands: Vec<PlayCommand>) -> Vec<Vec<PlayCommand>> {
     let mut groups: Vec<Vec<PlayCommand>> = Vec::new();
     // By their files: a level may start hundreds at once.
-    let mut of_asset: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut of_asset: HashMap<Asset, Vec<usize>> = HashMap::new();
     for command in commands {
         let known = of_asset.entry(command.asset.clone()).or_default();
         match known.iter().find(|at| groups[**at][0].is_like(&command)) {
@@ -99,7 +99,7 @@ fn alike(commands: Vec<PlayCommand>) -> Vec<Vec<PlayCommand>> {
 }
 
 /// The way to the streaming thread: a file, by its reference, to decode.
-type Streams = Sender<(String, StreamFeeder)>;
+type Streams = Sender<(Asset, StreamFeeder)>;
 
 /// What is known of a sound file.
 enum Loaded {
@@ -120,16 +120,16 @@ struct Entry {
     used: u64,
 }
 
-/// The sound files of a session, by the reference they are authored with.
+/// The sounds of a session that were read.
 #[derive(Default)]
 struct Sounds {
-    entries: HashMap<String, Entry>,
+    entries: HashMap<Asset, Entry>,
     clock: u64,
     bytes: usize,
 }
 
 impl Sounds {
-    fn get(&mut self, asset: &str) -> Option<&mut Loaded> {
+    fn get(&mut self, asset: &Asset) -> Option<&mut Loaded> {
         self.clock += 1;
         let clock = self.clock;
         self.entries.get_mut(asset).map(|entry| {
@@ -138,7 +138,7 @@ impl Sounds {
         })
     }
 
-    fn insert(&mut self, asset: String, loaded: Loaded) {
+    fn insert(&mut self, asset: Asset, loaded: Loaded) {
         self.clock += 1;
         if let Loaded::Whole(clip) = &loaded {
             self.bytes += clip.bytes();
@@ -153,7 +153,7 @@ impl Sounds {
         if self.bytes <= budget {
             return;
         }
-        let mut idle: Vec<(u64, String, usize)> = self
+        let mut idle: Vec<(u64, Asset, usize)> = self
             .entries
             .iter()
             .filter_map(|(asset, entry)| match &entry.loaded {
@@ -163,7 +163,7 @@ impl Sounds {
                 _ => None,
             })
             .collect();
-        idle.sort_unstable();
+        idle.sort_unstable_by_key(|(used, ..)| *used);
         for (_, asset, bytes) in idle {
             if self.bytes <= budget {
                 break;
@@ -285,7 +285,7 @@ enum DeviceEvent {
 pub struct AudioEngine {
     shared: Arc<Shared>,
     /// `None` once closing: the loaders and the streaming thread end.
-    files: Option<Sender<String>>,
+    files: Option<Sender<Asset>>,
     streams: Option<Streams>,
     device: Sender<DeviceEvent>,
     services: Vec<ServiceHandle<()>>,
@@ -381,15 +381,15 @@ impl AudioEngine {
     }
 
     /// Decode a sound ahead of its first use, while there is room to keep it.
-    pub fn preload(&self, asset: &str) {
+    pub fn preload(&self, asset: &Asset) {
         let mut sounds = lock(&self.shared.sounds);
         let room = sounds.bytes < self.shared.clip_budget.load(Ordering::Relaxed);
         if self.shared.listening != Listening::Nobody && room && sounds.get(asset).is_none() {
-            self.load(&mut sounds, asset.to_owned(), Vec::new());
+            self.load(&mut sounds, asset.clone(), Vec::new());
         }
     }
 
-    fn load(&self, sounds: &mut Sounds, asset: String, waiting: Vec<PlayCommand>) {
+    fn load(&self, sounds: &mut Sounds, asset: Asset, waiting: Vec<PlayCommand>) {
         sounds.insert(asset.clone(), Loaded::Loading(waiting));
         if let Some(files) = &self.files {
             // The loaders end only after this sender is gone.
@@ -404,14 +404,14 @@ impl AudioEngine {
     }
 
     /// Whether the file is still being read.
-    pub fn is_loading(&self, asset: &str) -> bool {
+    pub fn is_loading(&self, asset: &Asset) -> bool {
         let sounds = lock(&self.shared.sounds);
         let entry = sounds.entries.get(asset);
         entry.is_some_and(|entry| matches!(entry.loaded, Loaded::Loading(_)))
     }
 
     /// How many channels the file has, once that is known.
-    pub fn channels(&self, asset: &str) -> Option<usize> {
+    pub fn channels(&self, asset: &Asset) -> Option<usize> {
         match &lock(&self.shared.sounds).entries.get(asset)?.loaded {
             Loaded::Whole(clip) => Some(clip.channels()),
             Loaded::Long(channels) => Some(*channels),
@@ -517,19 +517,18 @@ pub fn open(asset: &str) -> Result<SoundReader, String> {
 
 /// A stream of the file `command` names, decoded from now on.
 fn open_stream(command: &PlayCommand, streams: &Streams) -> Option<Sound> {
-    let asset = command.asset.clone();
-    let (reader, feeder) = stream(command.start.looping, {
-        let asset = asset.clone();
-        move || open(&asset)
-    });
+    let Asset::File(file) = command.asset.clone() else {
+        return None;
+    };
+    let (reader, feeder) = stream(command.start.looping, move || open(&file));
     // Without its feeder the sound would wait for ever.
-    streams.send((asset, feeder)).ok()?;
+    streams.send((command.asset.clone(), feeder)).ok()?;
     Some(Sound::Stream(reader))
 }
 
 fn load_thread(
     shared: &Shared,
-    wanted: &Mutex<Receiver<String>>,
+    wanted: &Mutex<Receiver<Asset>>,
     streams: Option<&Streams>,
     ctx: &TaskContext,
 ) {
@@ -564,8 +563,11 @@ fn load_thread(
     }
 }
 
-fn load(asset: &str, listening: Listening) -> Result<Loaded, String> {
-    let reader = open(asset)?;
+fn load(asset: &Asset, listening: Listening) -> Result<Loaded, String> {
+    let reader = match asset {
+        Asset::File(file) => open(file)?,
+        Asset::Own(recording) => recording.open()?,
+    };
     let info = reader.info();
     if listening == Listening::Nobody {
         // A length the file does not tell counts as a second.
@@ -580,8 +582,8 @@ fn load(asset: &str, listening: Listening) -> Result<Loaded, String> {
     Ok(Loaded::Whole(Arc::new(clip)))
 }
 
-fn stream_thread(new: &Receiver<(String, StreamFeeder)>, ctx: &TaskContext) {
-    let mut streams: Vec<(String, StreamFeeder)> = Vec::new();
+fn stream_thread(new: &Receiver<(Asset, StreamFeeder)>, ctx: &TaskContext) {
+    let mut streams: Vec<(Asset, StreamFeeder)> = Vec::new();
     let mut busy = false;
     loop {
         ctx.heartbeat();
@@ -895,7 +897,7 @@ pub(crate) mod tests {
     fn play(engine: &AudioEngine, asset: &str, looping: bool) -> Arc<VoiceControl> {
         let control = VoiceControl::new(Placed::centred(0.5), 1.0, 1.0);
         engine.play(PlayCommand {
-            asset: asset.to_owned(),
+            asset: asset.into(),
             control: Arc::clone(&control),
             start: Start {
                 looping,
@@ -907,7 +909,7 @@ pub(crate) mod tests {
 
     fn is_loaded(engine: &AudioEngine, asset: &str) -> bool {
         matches!(
-            lock(&engine.shared.sounds).get(asset),
+            lock(&engine.shared.sounds).get(&asset.into()),
             Some(Loaded::Whole(_) | Loaded::Long(_) | Loaded::Failed)
         )
     }
@@ -927,7 +929,7 @@ pub(crate) mod tests {
         let short = tone(dir.path(), "short.wav", 0.2);
         let long = tone(dir.path(), "long.wav", 120.0);
         let engine = AudioEngine::start(Listening::Caller);
-        engine.preload(&short);
+        engine.preload(&short.as_str().into());
         until("the short sound loads", || is_loaded(&engine, &short));
         let music = play(&engine, &long, false);
         let shot = play(&engine, &short, false);
@@ -963,7 +965,7 @@ pub(crate) mod tests {
             });
             // The third asks while the file is being read.
             let command = |control: &Arc<VoiceControl>| PlayCommand {
-                asset: asset.clone(),
+                asset: asset.as_str().into(),
                 control: Arc::clone(control),
                 start,
             };
@@ -975,7 +977,7 @@ pub(crate) mod tests {
                 let [left, right] = out[BLOCK - 1];
                 (left - level(0)).abs() < 5e-3 && (right - level(7)).abs() < 5e-3
             });
-            assert_eq!(engine.channels(&asset), Some(8));
+            assert_eq!(engine.channels(&asset.as_str().into()), Some(8));
             let at = speakers[0].seconds();
             assert!(
                 speakers
@@ -1043,17 +1045,17 @@ pub(crate) mod tests {
     fn over_its_budget_the_cache_drops_the_longest_unused_and_keeps_what_plays() {
         let mut sounds = Sounds::default();
         for name in ["playing", "old", "used"] {
-            sounds.insert(name.to_owned(), whole(1000));
+            sounds.insert(name.into(), whole(1000));
         }
         let one = sounds.bytes / 3;
-        let playing = match sounds.get("playing") {
+        let playing = match sounds.get(&"playing".into()) {
             Some(Loaded::Whole(clip)) => Arc::clone(clip),
             _ => unreachable!(),
         };
-        sounds.get("used");
+        sounds.get(&"used".into());
         sounds.trim(2 * one);
-        assert!(sounds.get("old").is_none());
-        assert!(sounds.get("used").is_some());
+        assert!(sounds.get(&"old".into()).is_none());
+        assert!(sounds.get(&"used".into()).is_some());
         sounds.trim(0);
         assert_eq!(sounds.entries.len(), 1);
         drop(playing);
