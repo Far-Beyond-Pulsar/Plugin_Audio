@@ -5,6 +5,7 @@ use std::collections::{BinaryHeap, HashMap};
 
 use crate::loss;
 use crate::map::{Door, Map};
+use crate::shut::Shut;
 
 type Plan = [f32; 2];
 
@@ -16,6 +17,9 @@ const MOST_BENDS: u32 = 64;
 const MOST_BEAMS: usize = 100_000;
 /// A bend less than this, in radians, is none.
 const STRAIGHT: f32 = 0.01;
+/// Metres that a decibel lost in a shut door counts for as sound looks for
+/// its way: it goes around by another door if that is not much further.
+const DETOUR: f32 = 1.0;
 /// The ways to a sound that are measured to the end, the shortest in plan.
 const TRIED: usize = 4;
 
@@ -49,6 +53,8 @@ struct Root {
     height: f32,
     /// Metres from the listener.
     far: f32,
+    /// Metres that the shut doors before it count for.
+    shut: f32,
     /// The beam whose end it is at; `NONE` for the listener.
     beam: u32,
     bends: u32,
@@ -68,6 +74,9 @@ struct Beam {
     /// Whether every opening since its root is open at the root's height: its
     /// lengths in plan are then all there is.
     level: bool,
+    /// Metres that the shut doors up to it count for, all the way from the
+    /// listener.
+    shut: f32,
 }
 
 /// The shortest ways to an opening so far, to places spread evenly along it.
@@ -90,7 +99,8 @@ impl Reached {
 
     /// Whether all that `root` sees of an opening is reached in a shorter way:
     /// to one of the places known, and along the opening from there.
-    fn is_shorter(&self, root: &Root, ends: &[Plan; 2], part: &[Plan; 2]) -> bool {
+    /// `far` is what `root` is from the listener, shut doors counted.
+    fn is_shorter(&self, root: &Root, far: f32, ends: &[Plan; 2], part: &[Plan; 2]) -> bool {
         if self.height.is_nan() {
             return false;
         }
@@ -99,13 +109,13 @@ impl Reached {
         [part[0], between(part[0], part[1], 0.5), part[1]]
             .iter()
             .all(|to| {
-                let far = root.far + length(sub(*to, root.at));
+                let far = far + length(sub(*to, root.at));
                 let mut ways = self.far.iter().zip(&known);
                 ways.any(|(known, at)| known + length(sub(*to, *at)) + climb < far - 1e-3)
             })
     }
 
-    fn add(&mut self, root: &Root, ends: &[Plan; 2], part: &[Plan; 2]) {
+    fn add(&mut self, root: &Root, far: f32, ends: &[Plan; 2], part: &[Plan; 2]) {
         if self.height.is_nan() {
             self.height = root.height;
         }
@@ -116,7 +126,7 @@ impl Reached {
         for (i, at) in Self::places(ends).into_iter().enumerate() {
             let t = i as f32 / 4.0;
             if from - 1e-4 <= t && t <= to + 1e-4 {
-                self.far[i] = self.far[i].min(root.far + length(sub(at, root.at)) + climb);
+                self.far[i] = self.far[i].min(far + length(sub(at, root.at)) + climb);
             }
         }
     }
@@ -124,6 +134,7 @@ impl Reached {
 
 /// A corner to go on from.
 struct Next {
+    /// From the listener, shut doors counted.
     far: f32,
     corner: Corner,
     root: Root,
@@ -171,7 +182,7 @@ pub struct Arrival {
     /// Metres it goes before that place. The rest is the straight line from
     /// there to the listener, wherever they have moved to.
     pub before: f64,
-    /// Decibels its corners take, by band ([`crate::BANDS`]).
+    /// Decibels its corners and shut doors take, by band ([`crate::BANDS`]).
     pub loss: [f32; 3],
     /// Corners it goes around.
     pub bends: u32,
@@ -207,6 +218,7 @@ struct Known {
 
 /// Every way sound comes to one place.
 pub struct Search {
+    shut: Shut,
     listener: [f32; 3],
     reach: f32,
     roots: Vec<Root>,
@@ -228,8 +240,9 @@ struct Gate {
 
 impl Search {
     /// From `listener`, for sounds up to `reach` metres of way.
-    pub fn new(map: &Map, listener: [f64; 3], reach: f32) -> Self {
+    pub fn new(map: &Map, shut: Shut, listener: [f64; 3], reach: f32) -> Self {
         let mut search = Self {
+            shut,
             listener: map.local(listener),
             reach,
             roots: Vec::new(),
@@ -245,6 +258,7 @@ impl Search {
             at: [place[0], place[2]],
             height: place[1],
             far: 0.0,
+            shut: 0.0,
             beam: NONE,
             bends: 0,
         };
@@ -269,6 +283,11 @@ impl Search {
         }
         search.sort_beams();
         search
+    }
+
+    /// What was shut.
+    pub fn shut(&self) -> &Shut {
+        &self.shut
     }
 
     /// Corners and beams, to report.
@@ -296,6 +315,7 @@ impl Search {
             from: NONE,
             sides,
             level: true,
+            shut: root.shut,
         });
         while at < self.beams.len() && self.beams.len() < MOST_BEAMS {
             let beam = self.beams[at];
@@ -321,13 +341,15 @@ impl Search {
                 if root.far + length(sub(nearest(root.at, &door.ends), root.at)) > self.reach {
                     continue;
                 }
+                let shut = beam.shut + self.shut.loss(door_id)[1] * DETOUR;
+                let far = root.far + shut;
                 let reached = &mut known.doors[door_id as usize];
-                if reached.is_shorter(&root, &door.ends, &seen.part) {
+                if reached.is_shorter(&root, far, &door.ends, &seen.part) {
                     continue;
                 }
                 let level = beam.level && (door.low..=door.high).contains(&root.height);
                 if level {
-                    reached.add(&root, &door.ends, &seen.part);
+                    reached.add(&root, far, &door.ends, &seen.part);
                 }
                 let through = self.beams.len() as u32;
                 self.beams.push(Beam {
@@ -337,6 +359,7 @@ impl Search {
                     from: at as u32,
                     sides: Some(seen.sides),
                     level,
+                    shut,
                 });
                 if root.bends >= MOST_BENDS {
                     continue;
@@ -397,9 +420,11 @@ impl Search {
             at,
             height: way.points[way.points.len() - 1][1],
             far,
+            shut: entered.shut,
             beam,
             bends: old.bends + 1,
         };
+        let far = far + entered.shut;
         let corner = (at.map(|v| (v * 16.0).round() as i32), entered.room, side);
         let best = known.corners.entry(corner).or_insert(f32::INFINITY);
         if far < *best - 1e-3 {
@@ -439,8 +464,9 @@ impl Search {
             let root = &self.roots[beam.root as usize];
             let to = sub(plan, root.at);
             let is_seen = beam.sides.is_none_or(|sides| is_between(sides, to));
-            let mut way = (root.far + length(to), *id);
-            if is_seen && way.0 <= self.reach {
+            let far = root.far + length(to);
+            let mut way = (far + beam.shut, *id);
+            if is_seen && far <= self.reach {
                 for best in &mut tried {
                     if way.0 < best.0 {
                         std::mem::swap(best, &mut way);
@@ -457,8 +483,8 @@ impl Search {
         let ways = tried.iter().filter(|(_, beam)| *beam != NONE);
         let best = ways
             .map(|(_, beam)| self.way(map, *beam, plan, height))
-            .min_by(|a, b| a.length.total_cmp(&b.length))
-            .filter(|way| way.length <= self.reach)?;
+            .filter(|way| way.length <= self.reach)
+            .min_by(|a, b| a.counted().total_cmp(&b.counted()))?;
         Some(best.arrival(map, place))
     }
 
@@ -475,10 +501,12 @@ impl Search {
         let near = [0, 1, 2].map(|i| self.listener[i] + away[i] * inside);
         let rest = f64::from(distance(near, there));
         let solid = map.solid_between(self.listener, near);
-        if solid <= 0.0 {
+        if solid <= 0.0 && self.shut.is_empty() {
             return clear;
         }
-        let through = loss::through_wall(solid);
+        let walls = loss::through_wall(solid);
+        let doors = self.shut.between(self.listener, near);
+        let through = [0, 1, 2].map(|band| walls[band] + doors[band]);
         let far = distance(self.listener, there);
         let Some(around) = self.arrival(map, map.world(near)) else {
             return Heard {
@@ -487,8 +515,11 @@ impl Search {
             };
         };
         if around.is_direct() {
-            // It passes what is too thin for its length to count.
-            return clear;
+            // It passes what is too thin for its length to count, and doors.
+            return Heard {
+                loss: around.loss,
+                ..clear
+            };
         }
         // Both ways at once: their powers add up, and each pulls the place it
         // seems to come from to itself.
@@ -531,6 +562,7 @@ impl Search {
         let mut gates = vec![height];
         let mut corners = vec![(0.0, end)];
         let (mut at, mut target, mut along) = (beam, end, 0.0);
+        let mut shut = [0.0f32; 3];
         while at != NONE {
             let root = self.roots[self.beams[at as usize].root as usize];
             let line = sub(root.at, target);
@@ -540,6 +572,8 @@ impl Search {
                 let beam = &self.beams[last as usize];
                 if beam.door != NONE {
                     let door = &map.doors[beam.door as usize];
+                    let taken = self.shut.loss(beam.door);
+                    shut = [0, 1, 2].map(|band| shut[band] + taken[band]);
                     let t = crossing(target, root.at, &door.ends);
                     gates.push(Gate {
                         along: along + t * plan,
@@ -564,7 +598,10 @@ impl Search {
         for corner in &mut corners {
             corner.0 = along - corner.0;
         }
-        Way::taut(self.listener[1], &gates, corners)
+        Way {
+            shut,
+            ..Way::taut(self.listener[1], &gates, corners)
+        }
     }
 }
 
@@ -689,6 +726,8 @@ struct Way {
     points: Vec<[f32; 3]>,
     /// Whether each is indoors.
     indoors: Vec<bool>,
+    /// Decibels its shut doors take.
+    shut: [f32; 3],
 }
 
 impl Arrival {
@@ -782,7 +821,13 @@ impl Way {
             length,
             points,
             indoors,
+            shut: [0.0; 3],
         }
+    }
+
+    /// Its length, shut doors counted.
+    fn counted(&self) -> f32 {
+        self.length + self.shut[1] * DETOUR
     }
 
     /// `end` is where it ends: the place of the sound itself.
@@ -790,7 +835,7 @@ impl Way {
         let mut arrival = Arrival {
             from: end,
             before: 0.0,
-            loss: [0.0; 3],
+            loss: self.shut,
             bends: 0,
         };
         // The legs between bends.

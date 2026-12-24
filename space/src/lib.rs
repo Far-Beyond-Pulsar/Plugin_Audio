@@ -7,6 +7,9 @@
 //! has to go around. After it, how any sound arrives is read off
 //! ([`Search::hear`]), so what it costs does not grow with the sounds.
 //!
+//! Doors and gates move, and the space is not cut again for them: which
+//! openings they shut, and how far, is a [`Shut`]'s to say.
+//!
 //! What the place around the listener does to every sound in it is a
 //! [`Place`]'s to say.
 //!
@@ -23,10 +26,12 @@ mod loss;
 mod map;
 mod place;
 mod search;
+mod shut;
 mod tile;
 
 pub use loss::{BANDS, through_wall};
 pub use map::Map;
 pub use place::Place;
 pub use search::{Arrival, Heard, Search};
+pub use shut::{Mover, Shut};
 pub use tile::{COLUMN, COLUMNS, TILE, Tile, tile_at};

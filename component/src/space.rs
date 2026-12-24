@@ -2,7 +2,8 @@
 //!
 //! A thread of its own reads what is solid around the listener
 //! ([`pulsar_solids`]: terrain, voxels, colliders), a tile at a time, and
-//! searches it ([`audio_space`]) whenever the listener or the level moved.
+//! searches it ([`audio_space`]) whenever the listener, the level or a door
+//! moved.
 //! The game's thread tells it where everything is and takes the last answer;
 //! it never waits. Between two answers a sound goes on coming from the same
 //! corner, wherever the listener walks.
@@ -12,8 +13,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use audio_mixer::Air;
-use audio_space::{COLUMN, COLUMNS, Heard, Map, Place, Search, TILE, Tile, tile_at};
+use audio_space::{COLUMN, COLUMNS, Heard, Map, Mover, Place, Search, Shut, TILE, Tile, tile_at};
 use editor_task_queue::{ServiceDescription, ServiceHandle, TaskContext, ThreadRole};
+use glam::DVec3;
 use pulsar_scenedb::World;
 use pulsar_solids::{ColumnArea, PlacedSource, Region, SolidColumns, SolidSource};
 
@@ -215,13 +217,18 @@ fn run(shared: &Shared, ctx: &TaskContext) {
         profiling::profile_scope!("Audio::Space");
         let map = ground.around(listener);
         is_read = ground.is_read;
+        let shut = ground.shut(&map, listener);
         let is_near = |at: &[f64; 3]| (0..3).all(|i| (at[i] - listener[i]).abs() < MOVED);
         let found = match &solved {
-            Some((solved, at)) if Arc::ptr_eq(&solved.map, &map) && is_near(at) => {
+            Some((solved, at))
+                if Arc::ptr_eq(&solved.map, &map)
+                    && is_near(at)
+                    && solved.search.shut().is_like(&shut) =>
+            {
                 Arc::clone(solved)
             }
             _ => {
-                let search = Search::new(&map, listener, REACH as f32);
+                let search = Search::new(&map, shut, listener, REACH as f32);
                 let found = Arc::new(Solved { map, search });
                 solved = Some((Arc::clone(&found), listener));
                 found
@@ -230,7 +237,10 @@ fn run(shared: &Shared, ctx: &TaskContext) {
         let heard = |(id, place): &(u64, [f64; 3])| (*id, found.search.hear(&found.map, *place));
         let answer = Answer {
             heard: Arc::new(sounds.iter().map(heard).collect()),
-            place: found.map.place(listener).unwrap_or_default(),
+            place: found
+                .map
+                .place(found.search.shut(), listener)
+                .unwrap_or_default(),
             solved: Some(found),
         };
         *lock(&shared.answer) = answer;
@@ -322,6 +332,19 @@ impl Ground {
             self.map = Arc::new(Map::new(tiles));
         }
         Arc::clone(&self.map)
+    }
+
+    /// What the doors around `listener` shut now.
+    fn shut(&self, map: &Map, listener: [f64; 3]) -> Shut {
+        let around = Region::around(listener.into(), DVec3::splat(REACH));
+        let mut movers = Vec::new();
+        for (source, _) in &self.sources {
+            source.movers(&around, &mut movers);
+        }
+        map.shut(movers.into_iter().map(|mover| Mover {
+            centre: mover.centre.to_array(),
+            half: mover.half.map(|half| half.to_array()),
+        }))
     }
 
     fn read(&self, place: [i32; 2]) -> Tile {

@@ -583,7 +583,8 @@ mod tests {
 
     use audio_mixer::BLOCK;
     use pulsar_solids::{
-        ChangeLog, ColumnArea, PlacedSource, Region, SolidColumns, SolidSource, SolidsRegistration,
+        ChangeLog, ColumnArea, Mover, PlacedSource, Region, SolidColumns, SolidSource,
+        SolidsRegistration,
     };
 
     use super::*;
@@ -816,6 +817,7 @@ mod tests {
     struct WallSource {
         /// Lowest and highest corner of each block, over ground at 0.
         blocks: Mutex<(Vec<[[f64; 3]; 2]>, ChangeLog)>,
+        doors: Mutex<Vec<Mover>>,
     }
 
     impl WallSource {
@@ -842,6 +844,11 @@ mod tests {
 
         fn changes(&self, cursor: u64, out: &mut Vec<Region>) -> u64 {
             self.blocks.lock().unwrap().1.since(cursor, out)
+        }
+
+        fn movers(&self, region: &Region, out: &mut Vec<Mover>) {
+            let doors = self.doors.lock().unwrap();
+            out.extend(doors.iter().filter(|door| door.bounds().meets(region)));
         }
     }
 
@@ -905,6 +912,19 @@ mod tests {
         (0..80).for_each(|_| _ = settled(&mut game, "it goes on", |_, _| true));
         let (left, right) = settled(&mut game, "it goes on", |_, _| true);
         assert!(right < 0.6 * open.1, "{left} {right}, {open:?} before");
+
+        // A door shuts the doorway.
+        *walls.doors.lock().unwrap() = vec![Mover {
+            centre: [5.75, 3.0, -2.1].into(),
+            half: [
+                glam::Vec3::X * 0.7,
+                glam::Vec3::Y * 3.0,
+                glam::Vec3::Z * 0.03,
+            ],
+        }];
+        settled(&mut game, "the door is shut", |_, r| r < 0.2 * right);
+        walls.doors.lock().unwrap().clear();
+        settled(&mut game, "it is open again", |_, r| r > 0.9 * right);
 
         // Digging the wall away lets it through again at once.
         walls.set(vec![ceiling]);

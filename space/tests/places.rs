@@ -4,7 +4,7 @@ mod level;
 
 use std::sync::Arc;
 
-use audio_space::{Map, Place, Tile};
+use audio_space::{Map, Place, Shut, Tile};
 use level::{Block, block, map};
 
 /// Walls half a metre thick around a room at (4, 4), with a door 1 m wide and
@@ -23,7 +23,7 @@ fn room(width: f64, length: f64, height: f64) -> Vec<Block> {
 
 fn place(width: f64, length: f64, height: f64) -> Place {
     let map = map(&room(width, length, height), height, 4);
-    map.place([5.0, 1.0, 5.0]).unwrap()
+    map.place(&Shut::default(), [5.0, 1.0, 5.0]).unwrap()
 }
 
 #[test]
@@ -50,7 +50,7 @@ fn a_hall_rings_longer_than_a_bathroom_and_a_bathroom_is_louder() {
 #[test]
 fn under_the_sky_nothing_comes_back() {
     let map = map(&[], f64::INFINITY, 2);
-    let field = map.place([5.0, 1.0, 5.0]).unwrap();
+    let field = map.place(&Shut::default(), [5.0, 1.0, 5.0]).unwrap();
     assert_eq!((field.sky, field.fill()), (1.0, 0.0));
 }
 
@@ -59,7 +59,7 @@ fn under_the_sky_nothing_comes_back() {
 fn where_there_is_not_even_a_floor_nothing_comes_back() {
     let nothing = Arc::new(Tile::open(f64::NEG_INFINITY));
     let map = Map::new([([0, 0], Arc::clone(&nothing)), ([1, 0], nothing)]);
-    let place = map.place([5.0, -20.0, 5.0]).unwrap();
+    let place = map.place(&Shut::default(), [5.0, -20.0, 5.0]).unwrap();
     assert!(place.volume.is_finite() && place.decay().iter().all(|v| v.is_finite()));
     assert_eq!((place.sky, place.fill()), (1.0, 0.0));
 }
@@ -67,8 +67,8 @@ fn where_there_is_not_even_a_floor_nothing_comes_back() {
 #[test]
 fn a_doorway_belongs_to_the_rooms_on_both_sides() {
     let map = map(&room(6.0, 5.0, 3.0), 3.0, 4);
-    let inside = map.place([5.0, 1.0, 5.0]).unwrap();
-    let between = map.place([10.25, 1.0, 5.5]).unwrap();
+    let inside = map.place(&Shut::default(), [5.0, 1.0, 5.0]).unwrap();
+    let between = map.place(&Shut::default(), [10.25, 1.0, 5.5]).unwrap();
     assert!(
         between.volume > 2.0 * inside.volume,
         "{between:?}, {inside:?}"

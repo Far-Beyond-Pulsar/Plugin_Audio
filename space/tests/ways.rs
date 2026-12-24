@@ -4,7 +4,7 @@ mod level;
 
 use std::sync::Arc;
 
-use audio_space::{Arrival, COLUMNS, Map, Search, Tile};
+use audio_space::{Arrival, COLUMNS, Map, Search, Shut, Tile};
 use level::{Random, block, exact, map, rooms};
 
 /// Metres from the listener to the end of an arrival.
@@ -37,7 +37,7 @@ fn sound_comes_the_shortest_way_through_rooms() {
         let here = place();
         let sounds: Vec<_> = (0..200).map(|_| place()).collect();
         let listener = [here[0], 1.6, here[1]];
-        let search = Search::new(&map, listener, 200.0);
+        let search = Search::new(&map, Shut::default(), listener, 200.0);
         for (sound, (want, first)) in sounds.iter().zip(exact(&walls, here, &sounds)) {
             let heard = search.arrival(&map, [sound[0], 1.6, sound[1]]);
             if !want.is_finite() {
@@ -78,7 +78,7 @@ fn sound_comes_the_shortest_way_through_rooms() {
 fn nothing_in_between_is_a_straight_line() {
     let map = map(&[], f64::INFINITY, 4);
     let listener = [10.0, 1.6, 12.0];
-    let search = Search::new(&map, listener, 80.0);
+    let search = Search::new(&map, Shut::default(), listener, 80.0);
     for sound in [[11.0, 1.6, 12.0], [50.0, 9.0, 60.0], [10.0, 0.2, 40.0]] {
         let heard = search.arrival(&map, sound).expect("it is heard");
         assert_eq!(
@@ -99,14 +99,14 @@ fn sound_goes_over_a_wall_or_around_it_whichever_is_shorter() {
     let wall = block([20.0, 0.0, 10.0], [20.5, 3.0, 30.0]);
     let map = map(&[wall], f64::INFINITY, 3);
     let over = {
-        let search = Search::new(&map, [15.0, 1.6, 20.0], 80.0);
+        let search = Search::new(&map, Shut::default(), [15.0, 1.6, 20.0], 80.0);
         search.arrival(&map, [25.0, 1.6, 20.0]).unwrap()
     };
     assert!((over.from[1] - 3.0).abs() < 0.05, "over the top: {over:?}");
     assert!((over.from[0] - 20.0).abs() < 0.2, "{over:?}");
     assert_eq!(over.bends, 2);
     let around = {
-        let search = Search::new(&map, [19.0, 1.6, 10.5], 80.0);
+        let search = Search::new(&map, Shut::default(), [19.0, 1.6, 10.5], 80.0);
         search.arrival(&map, [21.5, 1.6, 10.5]).unwrap()
     };
     assert!(
@@ -125,7 +125,7 @@ fn sound_comes_down_the_stairwell() {
         block([10.0, 3.0, 2.0], [12.0, 3.3, 16.0]),
     ];
     let map = map(&floor, 6.3, 1);
-    let search = Search::new(&map, [4.0, 1.6, 8.0], 60.0);
+    let search = Search::new(&map, Shut::default(), [4.0, 1.6, 8.0], 60.0);
     let heard = search
         .arrival(&map, [4.0, 4.9, 8.0])
         .expect("the hole lets it through");
@@ -150,13 +150,13 @@ fn a_wall_muffles_and_a_doorway_says_where() {
     ];
     let open = map(&wall, 3.0, 1);
     let (listener, sound) = ([8.0, 1.6, 3.0], [12.0, 1.6, 3.0]);
-    let heard = Search::new(&open, listener, 60.0).hear(&open, sound);
+    let heard = Search::new(&open, Shut::default(), listener, 60.0).hear(&open, sound);
     assert!(heard.from[2] > 7.8, "through the doorway: {heard:?}");
     assert!((5.0..7.0).contains(&heard.before), "{heard:?}");
     assert!(heard.loss[0] > 6.0 && heard.loss.is_sorted(), "{heard:?}");
 
     let shut = map(&[block([10.0, 0.0, 0.0], [10.25, 3.0, 16.0])], 3.0, 1);
-    let through = Search::new(&shut, listener, 60.0).hear(&shut, sound);
+    let through = Search::new(&shut, Shut::default(), listener, 60.0).hear(&shut, sound);
     assert_eq!((through.from, through.before), (sound, 0.0));
     assert!(through.loss[1] > heard.loss[1] + 10.0, "{through:?}");
 }
@@ -173,11 +173,11 @@ fn what_is_far_away_comes_in_by_the_door_too() {
         block([20.0, 3.0, 20.0], [28.0, 3.2, 28.0]),
     ];
     let map = map(&house, f64::INFINITY, 4);
-    let inside = Search::new(&map, [27.0, 1.6, 26.0], 30.0);
+    let inside = Search::new(&map, Shut::default(), [27.0, 1.6, 26.0], 30.0);
     let thunder = inside.hear(&map, [30.0, 40.0, 2_000.0]);
     assert!((23.5..24.5).contains(&thunder.from[0]), "{thunder:?}");
     assert!(thunder.before > 1_900.0, "{thunder:?}");
-    let outside = Search::new(&map, [24.0, 1.6, 34.0], 30.0);
+    let outside = Search::new(&map, Shut::default(), [24.0, 1.6, 34.0], 30.0);
     let place = [30.0, 40.0, 2_000.0];
     assert_eq!(outside.hear(&map, place), audio_space::Heard::clear(place));
 }
@@ -208,7 +208,7 @@ fn sound_crosses_where_there_is_not_even_a_floor() {
     let map = Map::new(tiles);
     // From over nothing, and from the last of the floor.
     for listener in [[4.0, 1.6, 8.0], [38.0, 1.6, 8.0]] {
-        let search = Search::new(&map, listener, 80.0);
+        let search = Search::new(&map, Shut::default(), listener, 80.0);
         for sound in [[6.0, 1.6, 3.0], [42.0, 1.6, 8.0], [60.0, 1.6, 8.0]] {
             let heard = search.hear(&map, sound);
             let is_behind = (listener[0] < 20.0) != (sound[0] < 20.0);

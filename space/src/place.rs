@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 
 use crate::map::{Door, Map};
+use crate::shut::Shut;
 
 /// Share of a sound that a wall takes each time it meets one, by band
 /// ([`BANDS`](crate::BANDS)): plaster, wood and some furniture.
@@ -66,7 +67,7 @@ impl Place {
 
 impl Map {
     /// The place around a point: `None` where the map has no open space.
-    pub fn place(&self, at: [f64; 3]) -> Option<Place> {
+    pub fn place(&self, shut: &Shut, at: [f64; 3]) -> Option<Place> {
         let (first, _) = self.room_at(self.local(at))?;
         let mut boxes = vec![first];
         let mut known = HashSet::from([first]);
@@ -97,8 +98,10 @@ impl Map {
             let tall = height(room.low, room.high);
             let mut walls = 2.0 * (width + length) * tall;
             let (from, to) = room.doors;
-            for door in &self.doors[from as usize..to as usize] {
-                let open = area(door);
+            for door_id in from..to {
+                let door = &self.doors[door_id as usize];
+                // What stands in it is wall.
+                let open = area(door) * (1.0 - shut.share(door_id));
                 walls -= open;
                 if known.contains(&door.into) {
                     continue;
