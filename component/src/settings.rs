@@ -8,11 +8,16 @@
 use engine_state::settings::{
     ConfigManager, DropdownOption, FieldType, NS_PROJECT, NamespaceSchema, SchemaEntry, Validator,
 };
-use quasar_audio::MOST_WITH_WALLS;
 
 /// The project settings owner.
 pub const OWNER: &str = "audio";
 pub const MIXER: &str = "mixer";
+
+/// The most sounds that can be heard off the surfaces near them. A server
+/// has the settings and not the mixer, so the number is written here too.
+const MOST_REFLECTED: usize = 16;
+#[cfg(feature = "playback")]
+const _: () = assert!(MOST_REFLECTED == quasar_audio::MOST_WITH_WALLS);
 
 /// How a positional source's loudness falls between its two distances.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -151,7 +156,7 @@ impl AudioConfig {
             reverb: get("reverb")
                 .and_then(|v| v.as_float().ok())
                 .map_or(defaults.reverb, |v| v.clamp(0.0, 2.0) as f32),
-            reflections: int("reflections", defaults.reflections).min(MOST_WITH_WALLS),
+            reflections: int("reflections", defaults.reflections).min(MOST_REFLECTED),
             clip_cache_bytes: int("clip_cache_mb", defaults.clip_cache_bytes >> 20)
                 .saturating_mul(1 << 20),
         }
@@ -286,7 +291,7 @@ pub fn register(cfg: &'static ConfigManager) {
                 0 => "None".to_owned(),
                 v => format!("{v} sounds"),
             }))
-            .validator(Validator::int_range(0, MOST_WITH_WALLS as i64)),
+            .validator(Validator::int_range(0, MOST_REFLECTED as i64)),
         )
         .setting(
             "max_voices",
