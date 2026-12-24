@@ -1,4 +1,4 @@
-//! What a corner or a wall takes from a sound.
+//! What a corner takes from a sound.
 
 /// The middles of the three bands levels are kept in, in hertz.
 pub const BANDS: [f32; 3] = [250.0, 1_000.0, 4_000.0];
@@ -31,17 +31,6 @@ pub(crate) fn around(angle: f32, before: f32, after: f32, indoors: bool) -> [f32
     })
 }
 
-/// Decibels each band loses going straight through `metres` of wall: 6 more
-/// each time the wall is twice as heavy or the sound twice as high.
-pub fn through_wall(metres: f32) -> [f32; 3] {
-    if metres <= 0.0 {
-        return [0.0; 3];
-    }
-    // 15 cm of brick.
-    let heavy = 6.0 * (metres / 0.15).log2();
-    [32.0, 44.0, 56.0].map(|brick: f32| (brick + heavy).max(6.0))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -56,12 +45,5 @@ mod tests {
         assert!(slight.iter().zip(sharp).all(|(a, b)| *a < b));
         assert!((13.0..15.1).contains(&sharp[1]), "{sharp:?}");
         assert!(inside.iter().zip(sharp).all(|(a, b)| *a < b), "{inside:?}");
-    }
-
-    #[test]
-    fn thick_walls_take_more() {
-        assert_eq!(through_wall(0.0), [0.0; 3]);
-        assert_eq!(through_wall(0.15), [32.0, 44.0, 56.0]);
-        assert_eq!(through_wall(0.3)[0], 38.0);
     }
 }

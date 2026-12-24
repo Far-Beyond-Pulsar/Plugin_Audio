@@ -1,8 +1,9 @@
 //! Tiles joined into one space: its boxes and the openings between them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use crate::tile::{COLUMN, COLUMNS, NONE, Open, Span, TILE, Tile, give};
+use crate::stuff::{Between, Stuff};
+use crate::tile::{COLUMN, COLUMNS, NONE, Open, Panel, Span, TILE, Tile, give};
 
 /// The least height two boxes share for sound to pass.
 const GAP: f32 = 0.1;
@@ -11,6 +12,8 @@ const GAP: f32 = 0.1;
 pub(crate) struct Room {
     pub low: f32,
     pub high: f32,
+    /// Its first column, in the map's frame.
+    pub corner: [i32; 2],
     /// Metres along x and z.
     pub size: [f32; 2],
     pub doors: (u32, u32),
@@ -39,6 +42,9 @@ pub struct Map {
     tiles: BTreeMap<[i32; 2], (u32, std::sync::Arc<Tile>)>,
     pub(crate) rooms: Vec<Room>,
     pub(crate) doors: Vec<Door>,
+    panels: Vec<Panel>,
+    /// Those that are, at least in part, in each cell ([`cells_of`]).
+    cells: HashMap<[i32; 2], Vec<u32>>,
 }
 
 /// One side of an opening before it is known what is beside it.
@@ -79,6 +85,7 @@ impl Map {
             map.origin = [0, 1].map(|i| f64::from((min[i] + max[i]).div_euclid(2)) * TILE);
         }
         map.open_doors(count);
+        map.take_panels();
         map
     }
 
@@ -168,25 +175,82 @@ impl Map {
         Some((*first, tile, column.map(|v| v.rem_euclid(side) as usize)))
     }
 
-    fn spans(&self, column: [i32; 2]) -> &[Span] {
+    pub(crate) fn spans(&self, column: [i32; 2]) -> &[Span] {
         self.column(column)
             .map_or(&[], |(_, tile, [x, z])| tile.column(x, z))
     }
 
-    /// Metres of solid on the straight line between two places.
-    pub(crate) fn solid_between(&self, a: [f32; 3], b: [f32; 3]) -> f32 {
+    /// What is solid on the straight line between two places.
+    pub(crate) fn between(&self, a: [f32; 3], b: [f32; 3]) -> Between {
+        let mut sum = Between::default();
         let along = [0, 1, 2].map(|i| b[i] - a[i]);
         let length = along.iter().map(|v| v * v).sum::<f32>().sqrt();
-        let steps = (length / (COLUMN as f32 * 0.5)).ceil().max(1.0);
-        let mut solid = 0;
-        for step in 0..steps as usize {
-            let t = (step as f32 + 0.5) / steps;
-            let place = [0, 1, 2].map(|i| a[i] + along[i] * t);
-            let column = [0, 2].map(|i| (f64::from(place[i]) / COLUMN).floor() as i32);
-            let open = self.column_room(column, place[1]);
-            solid += usize::from(open.is_none_or(|(_, off)| off > 0.0));
+        let width = COLUMN as f32;
+        let mut column = [0, 2].map(|i| (f64::from(a[i]) / COLUMN).floor() as i32);
+        // From one column to the next (Amanatides and Woo 1987).
+        let step = [0, 2].map(|i| if along[i] < 0.0 { -1 } else { 1 });
+        let next = |i: usize, column: i32| {
+            let edge = (column + i32::from(step[i] > 0)) as f32 * width;
+            let t = (edge - a[i * 2]) / along[i * 2];
+            if t.is_finite() { t } else { f32::INFINITY }
+        };
+        let mut at = 0.0f32;
+        while at < 1.0 {
+            let ends = [0, 1].map(|i| next(i, column[i]));
+            let i = usize::from(ends[1] < ends[0]);
+            let end = ends[i].clamp(at, 1.0);
+            let metres = (end - at) * length;
+            let heights = [at, end].map(|t| a[1] + along[1] * t);
+            match self.column(column) {
+                Some((_, tile, column)) => tile.between(column, heights, metres, &mut sum),
+                None => sum.add(&Stuff::UNKNOWN, metres),
+            }
+            at = end;
+            column[i] += step[i];
         }
-        length * solid as f32 / steps
+        let mut near: Vec<u32> = Vec::new();
+        if !self.panels.is_empty() {
+            let ends = [0, 2].map(|i| [a[i].min(b[i]), a[i].max(b[i])]);
+            for cell in cells_of(ends, 0.0).filter(|cell| is_on(*cell, a, b)) {
+                near.extend(self.cells.get(&cell).into_iter().flatten());
+            }
+            near.sort_unstable();
+            near.dedup();
+        }
+        for panel in near {
+            let panel = &self.panels[panel as usize];
+            sum.add(&panel.stuff, panel.crossed(a, b, self.origin));
+        }
+        sum
+    }
+
+    /// The panels of all tiles, each once, by where they are.
+    fn take_panels(&mut self) {
+        let tiles = self.tiles.values();
+        let mut panels: Vec<Panel> = tiles.flat_map(|(_, t)| &t.panels).copied().collect();
+        let key = |panel: &Panel| panel.corners.map(|corner| corner.map(f64::to_bits));
+        panels.sort_unstable_by_key(key);
+        panels.dedup_by_key(|panel| key(panel));
+        for (id, panel) in panels.iter().enumerate() {
+            let corners = panel.corners.map(|corner| self.local(corner));
+            let ends = [0, 2].map(|i| {
+                let along = corners.map(|corner| corner[i]);
+                [
+                    along.into_iter().fold(f32::INFINITY, f32::min),
+                    along.into_iter().fold(f32::NEG_INFINITY, f32::max),
+                ]
+            });
+            for cell in cells_of(ends, 0.01) {
+                self.cells.entry(cell).or_default().push(id as u32);
+            }
+        }
+        self.panels = panels;
+    }
+
+    /// What is solid at the height `y` of a column of the map's frame.
+    pub(crate) fn stuff_at(&self, column: [i32; 2], y: f32) -> Option<&Stuff> {
+        let (_, tile, [x, z]) = self.column(column)?;
+        tile.stuff_at(x, z, y)
     }
 
     fn open_doors(&mut self, count: u32) {
@@ -223,15 +287,20 @@ impl Map {
             Room {
                 low: 0.0,
                 high: 0.0,
+                corner: [0; 2],
                 size: [0.0; 2],
                 doors: (0, 0),
             };
             count as usize
         ];
-        for (first, tile) in self.tiles.values() {
+        for (place, (first, tile)) in &self.tiles {
             for (id, open) in tile.boxes.iter().enumerate() {
                 let room = &mut self.rooms[*first as usize + id];
                 (room.low, room.high) = (open.low, open.high);
+                room.corner = [0, 1].map(|i| {
+                    let tiles = place[i] - (self.origin[i] / TILE).round() as i32;
+                    tiles * COLUMNS as i32 + open.min[i] as i32
+                });
                 room.size = [0, 1].map(|i| (open.max[i] - open.min[i]) as f32 * COLUMN as f32);
             }
         }
@@ -288,6 +357,28 @@ impl Map {
                 && (other.heights[0] >= way.heights[1] || other.heights[1] <= way.heights[0])
         })
     }
+}
+
+/// The width of a [`cells_of`] cell.
+const CELL: f32 = 2.0;
+
+/// The cells of a grid that a rectangle, `more` larger on every side, meets.
+pub(crate) fn cells_of(ends: [[f32; 2]; 2], more: f32) -> impl Iterator<Item = [i32; 2]> {
+    let [xs, zs] = ends.map(|[low, high]| {
+        let cell = |at: f32| (at / CELL).floor() as i32;
+        cell(low - more)..=cell(high + more)
+    });
+    zs.flat_map(move |z| xs.clone().map(move |x| [x, z]))
+}
+
+/// Whether the line from `a` to `b` comes by a cell.
+fn is_on(cell: [i32; 2], a: [f32; 3], b: [f32; 3]) -> bool {
+    let middle = cell.map(|v| (v as f32 + 0.5) * CELL);
+    let along = [b[0] - a[0], b[2] - a[2]];
+    let to = [middle[0] - a[0], middle[1] - a[2]];
+    let off = (along[0] * to[1] - along[1] * to[0]).abs();
+    // Half of its diagonal, and a little.
+    off <= along[0].hypot(along[1]) * CELL * 0.71 + 1e-3
 }
 
 struct Frame {

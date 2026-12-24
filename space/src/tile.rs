@@ -1,10 +1,13 @@
 //! A square of the level cut into boxes of open space.
 
+use crate::stuff::{Between, Stuff};
+
 /// The width of a tile.
 pub const TILE: f64 = 16.0;
 /// Columns along each side of a tile.
 pub const COLUMNS: usize = 128;
-/// The width of a column: a wall has to be this thick to be sure to count.
+/// The width of a column. A wall that is thinner may stand between two: it is
+/// a [`Panel`].
 pub const COLUMN: f64 = TILE / COLUMNS as f64;
 
 /// Open space lower than this is a crack.
@@ -44,13 +47,99 @@ pub(crate) struct Span {
     pub open: u32,
 }
 
+/// A solid stretch of a column.
+#[derive(Clone, Copy, Debug)]
+pub struct Solid {
+    pub low: f64,
+    pub high: f64,
+    pub stuff: Stuff,
+}
+
+/// Something flat that stands upright and is thinner than a column is wide: a
+/// pane, a fence, a curtain, or a part of one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Panel {
+    /// Around its middle, in the world's frame. A triangle has one twice.
+    pub corners: [[f64; 3]; 4],
+    /// How thick it is.
+    pub metres: f32,
+    pub stuff: Stuff,
+}
+
+/// A solid stretch of a column, by the number of what it is made of.
+#[derive(Clone, Copy, Debug)]
+struct Piece {
+    low: f32,
+    high: f32,
+    stuff: u32,
+}
+
+/// Where a panel stands in a column.
+#[derive(Clone, Copy, Debug)]
+struct Stand {
+    column: u32,
+    low: f32,
+    high: f32,
+    stuff: u32,
+}
+
+/// What is in each column, lowest first.
+#[derive(Clone, Debug)]
+struct Columns<T> {
+    all: Vec<T>,
+    /// Where each column's start, x fastest, and the end.
+    starts: Vec<u32>,
+}
+
+impl<T> Default for Columns<T> {
+    fn default() -> Self {
+        Self {
+            all: Vec::new(),
+            starts: Vec::new(),
+        }
+    }
+}
+
+impl<T: Copy> Columns<T> {
+    /// Those of the next column follow.
+    fn next(&mut self) {
+        self.starts.push(self.all.len() as u32);
+    }
+
+    /// After the last one.
+    fn end(&mut self) {
+        self.starts
+            .resize(COLUMNS * COLUMNS + 1, self.all.len() as u32);
+    }
+
+    fn of(&self, column: usize) -> &[T] {
+        &self.all[self.starts[column] as usize..self.starts[column + 1] as usize]
+    }
+
+    /// Each column as column `instead` of it was.
+    fn swap(&mut self, instead: &[u32]) {
+        let old = std::mem::take(self);
+        for from in instead {
+            self.next();
+            self.all.extend_from_slice(old.of(*from as usize));
+        }
+        self.end();
+    }
+}
+
 /// A tile's boxes.
 #[derive(Clone, Debug, Default)]
 pub struct Tile {
     pub(crate) boxes: Vec<Open>,
-    spans: Vec<Span>,
-    /// Where each column's spans start, x fastest, and the end.
-    starts: Vec<u32>,
+    spans: Columns<Span>,
+    /// What is solid, but for the panels.
+    pieces: Columns<Piece>,
+    /// The panels in the tile, also in part.
+    pub(crate) panels: Vec<Panel>,
+    /// By column, lowest first.
+    stands: Vec<Stand>,
+    /// All that anything here is made of, and what a metre of it weighs.
+    stuffs: Vec<(Stuff, [f32; 3])>,
 }
 
 /// How much two stretches of open space may differ in height and be one box.
@@ -67,29 +156,207 @@ fn near(a: f32, b: f32, give: f32) -> bool {
 
 impl Tile {
     /// `columns` gives the open height intervals of every column, lowest
-    /// first, x fastest: `COLUMNS * COLUMNS` of them.
+    /// first, x fastest: `COLUMNS * COLUMNS` of them. What is around them is
+    /// solid.
     pub fn new(columns: impl FnOnce(&mut dyn FnMut(&[[f64; 2]]))) -> Self {
         let mut tile = Self::default();
-        tile.starts.reserve(COLUMNS * COLUMNS + 1);
+        let mut solids = Vec::new();
         columns(&mut |open| {
-            tile.starts.push(tile.spans.len() as u32);
-            let spans = open.iter().map(|[low, high]| Span {
-                low: *low as f32,
-                high: *high as f32,
-                open: NONE,
-            });
-            tile.spans
-                .extend(spans.filter(|span| span.high - span.low > LOWEST));
+            solids.clear();
+            let mut low = f64::NEG_INFINITY;
+            let ends = open.iter().copied().chain([[f64::INFINITY; 2]]);
+            for [from, to] in ends {
+                solids.push(Solid {
+                    low,
+                    high: from,
+                    stuff: Stuff::UNKNOWN,
+                });
+                low = to;
+            }
+            tile.add(open, &solids);
         });
-        tile.starts
-            .resize(COLUMNS * COLUMNS + 1, tile.spans.len() as u32);
-        tile.drop_posts();
-        tile.cut();
-        if tile.boxes.len() > PLAIN {
-            tile.coarsen();
-            tile.cut();
-        }
+        tile.finish();
         tile
+    }
+
+    /// The tile at `place`. `columns` gives what is solid in every column,
+    /// lowest first and none over another, x fastest: `COLUMNS * COLUMNS` of
+    /// them. What is over the lowest and not solid is open. A column with
+    /// nothing in it is open all the way: a level that still loads, or past
+    /// its end.
+    pub fn of(
+        place: [i32; 2],
+        columns: impl FnOnce(&mut dyn FnMut(&[Solid])),
+        panels: Vec<Panel>,
+    ) -> Self {
+        let mut tile = Self::default();
+        let mut open = Vec::new();
+        columns(&mut |solids| {
+            open.clear();
+            let mut low = f64::NEG_INFINITY;
+            for (i, solid) in solids.iter().enumerate() {
+                if i > 0 && solid.low > low {
+                    open.push([low, solid.low]);
+                }
+                low = solid.high;
+            }
+            if low < f64::INFINITY {
+                open.push([low, f64::INFINITY]);
+            }
+            tile.add(&open, solids);
+        });
+        tile.spans.end();
+        tile.pieces.end();
+        tile.stand(place, panels);
+        tile.finish();
+        tile
+    }
+
+    /// The next column.
+    fn add(&mut self, open: &[[f64; 2]], solids: &[Solid]) {
+        self.spans.next();
+        let spans = open.iter().map(|[low, high]| Span {
+            low: *low as f32,
+            high: *high as f32,
+            open: NONE,
+        });
+        self.spans
+            .all
+            .extend(spans.filter(|span| span.high - span.low > LOWEST));
+        self.pieces.next();
+        for solid in solids.iter().filter(|solid| solid.low < solid.high) {
+            let stuff = self.number(&solid.stuff);
+            self.pieces.all.push(Piece {
+                low: solid.low as f32,
+                high: solid.high as f32,
+                stuff,
+            });
+        }
+    }
+
+    fn number(&mut self, stuff: &Stuff) -> u32 {
+        let known = self.stuffs.iter().rposition(|(known, _)| known == stuff);
+        let number = known.unwrap_or_else(|| {
+            self.stuffs.push((*stuff, stuff.weight()));
+            self.stuffs.len() - 1
+        });
+        number as u32
+    }
+
+    fn finish(&mut self) {
+        self.spans.end();
+        self.pieces.end();
+        self.drop_posts();
+        self.cut();
+        if self.boxes.len() > PLAIN {
+            self.coarsen();
+            self.cut();
+        }
+    }
+
+    /// Put `panels` where they stand: the columns their middle goes through
+    /// are shut there. Those of the columns that met the panel themselves have
+    /// it no more: it counts once, and as thick as it is.
+    fn stand(&mut self, place: [i32; 2], panels: Vec<Panel>) {
+        for panel in panels {
+            let stuff = self.number(&panel.stuff);
+            let before = self.stands.len();
+            panel.columns(place, |column, [low, high]| {
+                self.stands.push(Stand {
+                    column: column as u32,
+                    low,
+                    high,
+                    stuff,
+                });
+            });
+            if self.stands.len() > before {
+                self.panels.push(panel);
+            }
+        }
+        if self.stands.is_empty() {
+            return;
+        }
+        let order = |a: &Stand, b: &Stand| a.column.cmp(&b.column).then(a.low.total_cmp(&b.low));
+        self.stands.sort_unstable_by(order);
+        let (mut spans, mut pieces) = (Columns::default(), Columns::default());
+        for column in 0..COLUMNS * COLUMNS {
+            spans.next();
+            pieces.next();
+            let stands = self.stands_of(column);
+            for piece in self.pieces.of(column) {
+                let mut low = piece.low;
+                let same = stands.iter().filter(|stand| stand.stuff == piece.stuff);
+                let ends = same.map(|stand| (stand.low, stand.high));
+                for (from, to) in ends.chain([(piece.high, piece.high)]) {
+                    let high = from.min(piece.high);
+                    if low < high {
+                        pieces.all.push(Piece {
+                            low,
+                            high,
+                            ..*piece
+                        });
+                    }
+                    low = low.max(to);
+                }
+            }
+            for span in self.spans.of(column) {
+                let mut low = span.low;
+                let ends = stands.iter().map(|stand| (stand.low, stand.high));
+                for (from, to) in ends.chain([(span.high, span.high)]) {
+                    let high = from.min(span.high);
+                    if high - low > LOWEST {
+                        spans.all.push(Span { low, high, ..*span });
+                    }
+                    low = low.max(to);
+                }
+            }
+        }
+        spans.end();
+        pieces.end();
+        (self.spans, self.pieces) = (spans, pieces);
+    }
+
+    fn stands_of(&self, column: usize) -> &[Stand] {
+        let column = column as u32;
+        let first = self.stands.partition_point(|stand| stand.column < column);
+        let count = self.stands[first..].partition_point(|stand| stand.column == column);
+        &self.stands[first..first + count]
+    }
+
+    /// What is solid at the height `y` of a column.
+    pub(crate) fn stuff_at(&self, x: usize, z: usize, y: f32) -> Option<&Stuff> {
+        let column = x + z * COLUMNS;
+        let mut stands = self.stands_of(column).iter();
+        let stand = stands.find(|stand| stand.low <= y && y <= stand.high);
+        let piece = || {
+            let mut pieces = self.pieces.of(column).iter();
+            pieces.find(|piece| piece.low <= y && y <= piece.high)
+        };
+        let stuff = stand.map(|stand| stand.stuff);
+        let stuff = stuff.or_else(|| piece().map(|piece| piece.stuff));
+        stuff.map(|stuff| &self.stuffs[stuff as usize].0)
+    }
+
+    /// Add what is solid along a line of `metres` that goes from one height
+    /// of a column to another. Its panels are not counted.
+    pub(crate) fn between(
+        &self,
+        [x, z]: [usize; 2],
+        [from, to]: [f32; 2],
+        metres: f32,
+        sum: &mut Between,
+    ) {
+        let (low, high) = (from.min(to), from.max(to));
+        for piece in self.pieces.of(x + z * COLUMNS) {
+            let share = if high - low < 1e-6 {
+                f32::from(piece.low <= low && low <= piece.high)
+            } else {
+                (piece.high.min(high) - piece.low.max(low)) / (high - low)
+            };
+            if share > 0.0 {
+                sum.add_weight(&self.stuffs[piece.stuff as usize].1, share * metres);
+            }
+        }
     }
 
     /// Everything open above the height `ground`.
@@ -171,12 +438,8 @@ impl Tile {
         if instead.is_empty() {
             return;
         }
-        let old = std::mem::take(self);
-        for from in instead {
-            self.starts.push(self.spans.len() as u32);
-            self.spans.extend(old.spans_of(from as usize));
-        }
-        self.starts.push(self.spans.len() as u32);
+        self.spans.swap(&instead);
+        self.pieces.swap(&instead);
     }
 
     /// Give each square of columns what is open in all of them. Walls stay,
@@ -203,17 +466,18 @@ impl Tile {
             }
             open.push(both);
         }
-        *self = Self::default();
+        self.boxes.clear();
+        self.spans = Columns::default();
         for column in 0..COLUMNS * COLUMNS {
             let (x, z) = (column % COLUMNS / COARSE, column / COLUMNS / COARSE);
-            self.starts.push(self.spans.len() as u32);
-            self.spans.extend_from_slice(&open[x + z * squares]);
+            self.spans.next();
+            self.spans.all.extend_from_slice(&open[x + z * squares]);
         }
-        self.starts.push(self.spans.len() as u32);
+        self.spans.end();
     }
 
     fn spans_of(&self, column: usize) -> &[Span] {
-        &self.spans[self.starts[column] as usize..self.starts[column + 1] as usize]
+        self.spans.of(column)
     }
 
     fn metres_open(&self, column: usize) -> f32 {
@@ -237,8 +501,8 @@ impl Tile {
         for z in 0..COLUMNS {
             for x in 0..COLUMNS {
                 let at = x + z * COLUMNS;
-                for span in self.starts[at]..self.starts[at + 1] {
-                    if self.spans[span as usize].open == NONE {
+                for span in self.spans.starts[at]..self.spans.starts[at + 1] {
+                    if self.spans.all[span as usize].open == NONE {
                         self.grow(x, z, span as usize);
                     }
                 }
@@ -247,12 +511,13 @@ impl Tile {
     }
 
     fn grow(&mut self, x: usize, z: usize, first: usize) {
-        let first = self.spans[first];
+        let first = self.spans.all[first];
         let give = give(first.low, first.high);
         let like = |tile: &Self, x: usize, z: usize| {
             let at = x + z * COLUMNS;
-            (tile.starts[at] as usize..tile.starts[at + 1] as usize).find(|span| {
-                let span = &tile.spans[*span];
+            let spans = &tile.spans;
+            (spans.starts[at] as usize..spans.starts[at + 1] as usize).find(|span| {
+                let span = &spans.all[*span];
                 span.open == NONE
                     && near(span.low, first.low, give)
                     && near(span.high, first.high, give)
@@ -276,7 +541,7 @@ impl Tile {
         for z in z..end_z {
             for x in x..end_x {
                 if let Some(span) = like(self, x, z) {
-                    let span = &mut self.spans[span];
+                    let span = &mut self.spans.all[span];
                     span.open = id;
                     open.low = open.low.min(span.low);
                     open.high = open.high.max(span.high);
@@ -284,6 +549,117 @@ impl Tile {
             }
         }
         self.boxes.push(open);
+    }
+}
+
+impl Panel {
+    /// The columns of the tile at `place` that its middle goes through, side
+    /// by side without a gap, and from where to where it reaches there.
+    fn columns(&self, place: [i32; 2], mut visit: impl FnMut(usize, [f32; 2])) {
+        let corners = self.corners.map(|corner| {
+            let to = |i: usize| (corner[i] - f64::from(place[i / 2]) * TILE) / COLUMN;
+            [to(0), corner[1], to(2)]
+        });
+        let ends = |i: usize| {
+            let along = corners.map(|corner| corner[i]);
+            let pick = |f: fn(f64, f64) -> f64| along.into_iter().reduce(f).unwrap_or(0.0);
+            [pick(f64::min), pick(f64::max)]
+        };
+        // It is followed along the direction it is longer in.
+        let (xs, zs) = (ends(0), ends(2));
+        let is_along_x = xs[1] - xs[0] >= zs[1] - zs[0];
+        let (u, v) = if is_along_x { (0, 2) } else { (2, 0) };
+        let [from, to] = ends(u);
+        let (first, last) = if from <= to {
+            let corner = |end: f64| corners.iter().find(|corner| corner[u] == end);
+            (corner(from), corner(to))
+        } else {
+            (None, None)
+        };
+        let (Some(first), Some(last)) = (first, last) else {
+            return;
+        };
+        let slope = (last[v] - first[v]) / (to - from).max(1e-9);
+        let side = COLUMNS as f64;
+        let begin = (from - 0.5).ceil().clamp(0.0, side) as usize;
+        let end = ((to - 0.5).floor() + 1.0).clamp(0.0, side) as usize;
+        for along in begin..end {
+            let middle = along as f64 + 0.5;
+            // Where it is cut across: how high, and how far over.
+            let (mut heights, mut over) = ([f64::INFINITY, f64::NEG_INFINITY], [0.0; 2]);
+            for (i, a) in corners.iter().enumerate() {
+                let b = &corners[(i + 1) % 4];
+                let (low, high) = (a[u].min(b[u]), a[u].max(b[u]));
+                if !(low..=high).contains(&middle) {
+                    continue;
+                }
+                let t = if high > low {
+                    (middle - a[u]) / (b[u] - a[u])
+                } else {
+                    0.0
+                };
+                let y = a[1] + (b[1] - a[1]) * t;
+                heights = [heights[0].min(y), heights[1].max(y)];
+                over = [over[0] + a[v] + (b[v] - a[v]) * t, over[1] + 1.0];
+            }
+            if heights[0] >= heights[1] {
+                continue;
+            }
+            let over = over[0] / over[1];
+            let half = [(from - middle).max(-0.5), (to - middle).min(0.5)];
+            let across = half.map(|off| (over + slope * off).floor());
+            let [low, high] = [across[0].min(across[1]), across[0].max(across[1])];
+            for across in low.max(0.0) as usize..(high + 1.0).clamp(0.0, side) as usize {
+                let column = if is_along_x {
+                    along + across * COLUMNS
+                } else {
+                    across + along * COLUMNS
+                };
+                visit(column, heights.map(|y| y as f32));
+            }
+        }
+    }
+
+    /// The metres of it that a straight line goes through: 0 when it passes.
+    /// The line is in the frame of `origin`, x and z.
+    pub(crate) fn crossed(&self, a: [f32; 3], b: [f32; 3], origin: [f64; 2]) -> f32 {
+        let sub = |a: [f64; 3], b: [f64; 3]| [0, 1, 2].map(|i| a[i] - b[i]);
+        let dot = |a: [f64; 3], b: [f64; 3]| -> f64 { (0..3).map(|i| a[i] * b[i]).sum() };
+        let cross = |a: [f64; 3], b: [f64; 3]| {
+            [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ]
+        };
+        let [a, b] = [a, b].map(|v| {
+            let v = v.map(f64::from);
+            [v[0] + origin[0], v[1], v[2] + origin[1]]
+        });
+        // The diagonals, so that a corner given twice does no harm.
+        let c = self.corners;
+        let normal = cross(sub(c[2], c[0]), sub(c[3], c[1]));
+        let size = dot(normal, normal).sqrt();
+        let line = sub(b, a);
+        let through = dot(normal, line);
+        if size < 1e-12 || through.abs() < 1e-9 * size {
+            return 0.0;
+        }
+        let t = dot(normal, sub(c[0], a)) / through;
+        if !(0.0..=1.0).contains(&t) {
+            return 0.0;
+        }
+        let at = [0, 1, 2].map(|i| a[i] + line[i] * t);
+        let is_inside = (0..4).all(|i| {
+            let edge = sub(c[(i + 1) % 4], c[i]);
+            dot(normal, cross(edge, sub(at, c[i]))) >= -1e-9 * size
+        });
+        if !is_inside {
+            return 0.0;
+        }
+        // One that is grazed is not endless.
+        let slant = (through.abs() / (size * dot(line, line).sqrt())).max(0.05);
+        self.metres / slant as f32
     }
 }
 

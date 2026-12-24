@@ -8,12 +8,15 @@
 //! it never waits. Between two answers a sound goes on coming from the same
 //! corner, wherever the listener walks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use audio_mixer::Air;
-use audio_space::{COLUMN, COLUMNS, Heard, Map, Mover, Place, Search, Shut, TILE, Tile, tile_at};
+use audio_space::{
+    COLUMN, COLUMNS, Heard, Map, Mover, Panel, Place, Search, Shut, Solid, Stuff, TILE, Tile,
+    tile_at,
+};
 use editor_task_queue::{ServiceDescription, ServiceHandle, TaskContext, ThreadRole};
 use glam::DVec3;
 use pulsar_scenedb::World;
@@ -41,6 +44,27 @@ const AT_ONCE: usize = 16;
 
 /// One source, as [`pulsar_solids::sources`] gives it.
 type Source = (&'static str, PlacedSource);
+
+/// What sound meets in something made of `surface`, by the names that physics
+/// materials have.
+fn stuff(surface: &str) -> Stuff {
+    match surface {
+        "concrete" => Stuff::CONCRETE,
+        "stone" => Stuff::STONE,
+        "dirt" => Stuff::EARTH,
+        "sand" => Stuff::SAND,
+        "grass" => Stuff::GRASS,
+        "wood" => Stuff::WOOD,
+        "metal" => Stuff::METAL,
+        "glass" => Stuff::GLASS,
+        "plastic" => Stuff::PLASTIC,
+        "rubber" => Stuff::RUBBER,
+        "ice" => Stuff::ICE,
+        "cloth" => Stuff::CLOTH,
+        "flesh" => Stuff::FLESH,
+        _ => Stuff::UNKNOWN,
+    }
+}
 
 fn same(a: &[Source], b: &[Source]) -> bool {
     let is_same = |((name, a), (other, b)): (&Source, &Source)| {
@@ -253,6 +277,9 @@ fn run(shared: &Shared, ctx: &TaskContext) {
 struct Ground {
     sources: Vec<(Arc<dyn SolidSource>, u64)>,
     tiles: HashMap<[i32; 2], Arc<Tile>>,
+    /// Those that something changed in. Each is as it was until it is read
+    /// again: without it, all behind it would fall silent.
+    old: HashSet<[i32; 2]>,
     map: Arc<Map>,
     /// Every tile around the listener was read.
     is_read: bool,
@@ -264,20 +291,19 @@ impl Ground {
             .into_iter()
             .map(|(_, placed)| (placed.source, 0))
             .collect();
-        self.tiles.clear();
+        self.old.extend(self.tiles.keys());
     }
 
-    /// Forget the tiles that changed. Whether there were any.
-    fn take_changes(&mut self) -> bool {
+    /// Mark the tiles that changed.
+    fn take_changes(&mut self) {
         let mut regions = Vec::new();
         for (source, cursor) in &mut self.sources {
             *cursor = source.changes(*cursor, &mut regions);
         }
         if regions.is_empty() {
-            return false;
+            return;
         }
-        let before = self.tiles.len();
-        self.tiles.retain(|place, _| {
+        self.old.extend(self.tiles.keys().filter(|place| {
             let min = place.map(|v| f64::from(v) * TILE);
             let meets = |region: &Region| {
                 region.max.x >= min[0]
@@ -285,16 +311,15 @@ impl Ground {
                     && region.max.z >= min[1]
                     && region.min.z <= min[1] + TILE
             };
-            !regions.iter().any(meets)
-        });
-        self.tiles.len() != before
+            regions.iter().any(meets)
+        }));
     }
 
     /// The open space around `listener`, as far as it is read by now: the
     /// closest is read first.
     fn around(&mut self, listener: [f64; 3]) -> Arc<Map> {
         let began = Instant::now();
-        let mut changed = self.take_changes();
+        self.take_changes();
         let at = [listener[0], listener[2]];
         let far = |place: &[i32; 2]| {
             let off = [0, 1].map(|i| {
@@ -305,14 +330,16 @@ impl Ground {
         };
         let known = self.tiles.len();
         self.tiles.retain(|place, _| far(place) <= FORGET);
-        changed |= self.tiles.len() != known;
+        self.old.retain(|place| self.tiles.contains_key(place));
+        let mut changed = self.tiles.len() != known;
         let (min, max) = (
             tile_at(at[0] - REACH, at[1] - REACH),
             tile_at(at[0] + REACH, at[1] + REACH),
         );
         let mut missing: Vec<[i32; 2]> = (min[1]..=max[1])
             .flat_map(|z| (min[0]..=max[0]).map(move |x| [x, z]))
-            .filter(|place| far(place) <= REACH && !self.tiles.contains_key(place))
+            .filter(|place| far(place) <= REACH)
+            .filter(|place| !self.tiles.contains_key(place) || self.old.contains(place))
             .collect();
         missing.sort_by(|a, b| far(a).total_cmp(&far(b)));
         self.is_read = true;
@@ -322,6 +349,7 @@ impl Ground {
                 break;
             }
             self.tiles.insert(place, Arc::new(self.read(place)));
+            self.old.remove(&place);
             changed = true;
         }
         if changed {
@@ -344,6 +372,7 @@ impl Ground {
         map.shut(movers.into_iter().map(|mover| Mover {
             centre: mover.centre.to_array(),
             half: mover.half.map(|half| half.to_array()),
+            stuff: stuff(mover.surface),
         }))
     }
 
@@ -357,16 +386,36 @@ impl Ground {
         let mut sources = self.sources.iter();
         let is_known = sources.all(|(source, _)| source.columns(&area, &mut solids));
         // What still loads is open until it is there. A change says when.
-        if !is_known || solids.is_empty() {
+        if !is_known {
             return Tile::open(f64::NEG_INFINITY);
         }
-        Tile::new(|column| {
-            solids.open(area.len(), |open| match open {
-                // Nothing at all is solid here, not even the ground.
-                [] => column(&[[f64::NEG_INFINITY, f64::INFINITY]]),
-                open => column(open),
+        let corner = |v: f64, y: f64| DVec3::new(area.min[0] + v, y, area.min[1] + v);
+        let region = Region {
+            min: corner(-COLUMN, f64::NEG_INFINITY),
+            max: corner(TILE + COLUMN, f64::INFINITY),
+        };
+        let mut panels = Vec::new();
+        for (source, _) in &self.sources {
+            source.panels(&region, COLUMN as f32, &mut panels);
+        }
+        let panels = panels.iter().map(|panel| Panel {
+            corners: panel.corners.map(|corner| corner.to_array()),
+            metres: panel.thick,
+            stuff: stuff(panel.surface),
+        });
+        let columns = |column: &mut dyn FnMut(&[Solid])| {
+            let mut pieces = Vec::new();
+            solids.solid(area.len(), |solids| {
+                pieces.clear();
+                pieces.extend(solids.iter().map(|solid| Solid {
+                    low: solid.bottom,
+                    high: solid.top,
+                    stuff: stuff(solid.surface),
+                }));
+                column(&pieces);
             });
-        })
+        };
+        Tile::of(place, columns, panels.collect())
     }
 }
 

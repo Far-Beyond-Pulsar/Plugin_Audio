@@ -500,11 +500,11 @@ impl Search {
         let inside = (edge / far.max(1e-3)).min(1.0);
         let near = [0, 1, 2].map(|i| self.listener[i] + away[i] * inside);
         let rest = f64::from(distance(near, there));
-        let solid = map.solid_between(self.listener, near);
-        if solid <= 0.0 && self.shut.is_empty() {
+        let between = map.between(self.listener, near);
+        if between.is_clear() && self.shut.is_empty() {
             return clear;
         }
-        let walls = loss::through_wall(solid);
+        let walls = between.loss();
         let doors = self.shut.between(self.listener, near);
         let through = [0, 1, 2].map(|band| walls[band] + doors[band]);
         let far = distance(self.listener, there);

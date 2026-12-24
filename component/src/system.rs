@@ -637,7 +637,7 @@ mod tests {
 
     use audio_mixer::BLOCK;
     use pulsar_solids::{
-        ChangeLog, ColumnArea, Mover, PlacedSource, Region, SolidColumns, SolidSource,
+        ChangeLog, ColumnArea, Mover, Panel, PlacedSource, Region, SolidColumns, SolidSource,
         SolidsRegistration,
     };
 
@@ -1000,6 +1000,7 @@ mod tests {
         /// Lowest and highest corner of each block, over ground at 0.
         blocks: Mutex<(Vec<[[f64; 3]; 2]>, ChangeLog)>,
         doors: Mutex<Vec<Mover>>,
+        panes: Mutex<Vec<Panel>>,
     }
 
     impl WallSource {
@@ -1031,6 +1032,12 @@ mod tests {
         fn movers(&self, region: &Region, out: &mut Vec<Mover>) {
             let doors = self.doors.lock().unwrap();
             out.extend(doors.iter().filter(|door| door.bounds().meets(region)));
+        }
+
+        fn panels(&self, region: &Region, width: f32, out: &mut Vec<Panel>) {
+            let panes = self.panes.lock().unwrap();
+            let is_near = |pane: &&Panel| pane.thick < width && pane.bounds().meets(region);
+            out.extend(panes.iter().filter(is_near));
         }
     }
 
@@ -1103,6 +1110,7 @@ mod tests {
                 glam::Vec3::Y * 3.0,
                 glam::Vec3::Z * 0.03,
             ],
+            surface: "wood",
         }];
         settled(&mut game, "the door is shut", |_, r| r < 0.2 * right);
         walls.doors.lock().unwrap().clear();
@@ -1113,6 +1121,51 @@ mod tests {
         settled(&mut game, "the wall is gone", |l, r| {
             (l - open.0).abs() < 0.01 && (r - open.1).abs() < 0.01
         });
+    }
+
+    /// The same thin wall of one stuff after the other, all the way across.
+    #[test]
+    fn a_curtain_lets_more_through_than_a_window_and_a_window_than_steel() {
+        let dir = tempfile::tempdir().unwrap();
+        let asset = tone(dir.path(), "hum.wav", 0.5);
+        let mut game = Game::new();
+        game.session.config.reverb = 0.0;
+        game.session.settings.take();
+        let walls = Arc::new(WallSource::default());
+        let entity = game.world.spawn();
+        game.world.insert(entity, Walls(Arc::clone(&walls)));
+        game.listener.position = [0.0, 1.6, 0.0];
+        let ahead = Place::Point {
+            position: [0.0, 1.6, -4.0],
+            min_distance: 2.0,
+            max_distance: 60.0,
+            ignores_walls: false,
+        };
+        game.play(&asset, 1.0, true, ahead);
+        let (open, _) = settled(&mut game, "it is heard", |l, _| l > 0.1);
+        let ceiling = [[-90.0, 6.0, -90.0], [90.0, 7.0, 90.0]];
+        let mut behind = |surface, least: f32, most: f32| {
+            let corner = |x: f64, y: f64| [x, y, -2.03].into();
+            *walls.panes.lock().unwrap() = vec![Panel {
+                corners: [
+                    corner(-90.0, 0.0),
+                    corner(90.0, 0.0),
+                    corner(90.0, 6.0),
+                    corner(-90.0, 6.0),
+                ],
+                thick: 0.01,
+                surface,
+            }];
+            walls.set(vec![ceiling]);
+            let range = least * open..most * open;
+            let what = format!("behind {surface}");
+            (0..40).for_each(|_| _ = settled(&mut game, "it goes on", |_, _| true));
+            settled(&mut game, &what, |l, _| range.contains(&l))
+        };
+        behind("cloth", 0.5, 0.97);
+        behind("glass", 0.01, 0.1);
+        behind("metal", 0.0, 0.01);
+        behind("cloth", 0.5, 0.97);
     }
 
     #[test]

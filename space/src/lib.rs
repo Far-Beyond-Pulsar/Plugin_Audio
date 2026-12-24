@@ -10,6 +10,9 @@
 //! Doors and gates move, and the space is not cut again for them: which
 //! openings they shut, and how far, is a [`Shut`]'s to say.
 //!
+//! What comes through a wall is as its [`Stuff`] and how thick it is say. One
+//! too thin for the boxes to see stands in them as a [`Panel`].
+//!
 //! What the place around the listener does to every sound in it is a
 //! [`Place`]'s to say.
 //!
@@ -27,11 +30,13 @@ mod map;
 mod place;
 mod search;
 mod shut;
+mod stuff;
 mod tile;
 
-pub use loss::{BANDS, through_wall};
+pub use loss::BANDS;
 pub use map::Map;
 pub use place::Place;
 pub use search::{Arrival, Heard, Search};
 pub use shut::{Mover, Shut};
-pub use tile::{COLUMN, COLUMNS, TILE, Tile, tile_at};
+pub use stuff::Stuff;
+pub use tile::{COLUMN, COLUMNS, Panel, Solid, TILE, Tile, tile_at};

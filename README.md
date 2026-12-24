@@ -71,6 +71,11 @@ opening it comes by. Each corner makes it quieter and duller, and a little comes
 view is in echoes: how large it is, and how much of it is wall, doorway or sky, says how loud and for how long, so a hall
 rings and a field does not.
 
+What gets through a wall depends on what it is made of and how thick it is, and what a room echoes on what its walls, floor
+and ceiling are made of: the **surface type** of each collider's physics material (concrete, wood, glass, cloth and so on)
+says it. So a curtain dulls a voice, a window takes most of it, and a tiled bathroom rings where a carpeted room does not.
+A wall with no material is something between brick and a light partition.
+
 What is solid comes from `pulsar_solids`: terrain, voxels and the colliders that stand still. Nothing is baked, so a wall
 that is dug away or built is heard within a fraction of a second.
 
@@ -82,9 +87,12 @@ a wall that is built somewhere else each time, which is heard just as well and c
 - `Ignores Walls` on an Audio Source: it is heard as if nothing were in between.
 - **Playing now** says how much quieter the walls make each sound, and when nothing of one gets through.
 
-What a sound does not notice: posts, trunks and furniture up to 1.25 m wide, walls thinner than 12.5 cm where they fall
-between two columns of the grid, and a door in the middle of a long corridor with no frame around it. Not yet: walls of
-different materials, portals.
+Thin walls count however thin they are and wherever they stand: a pane, a plank fence, a curtain, or the walls of one mesh
+with its doorways left open.
+
+What a sound does not notice: posts, trunks and furniture up to 1.25 m wide, thin things that lean more than 20 degrees,
+and a door in the middle of a long corridor with no frame around it. Not yet: what voxels are made of (they count as a wall
+with no material), portals.
 
 - **`space/` (`audio_space`)** is the method, with no engine and no thread. The open space is cut into boxes, joined at
   their openings, and one search goes out from the listener through every opening it sees and around every corner. What a
@@ -94,9 +102,11 @@ different materials, portals.
 - **`component/src/space.rs`** reads the level around the listener (64 m) and searches it on a thread of its own
   (`Pulsar-Audio-Space`), which rests three times as long as it works. The game takes the last answer and never waits.
 - **`mixer/src/room.rs`**: what makes a sound duller, and the one reverberation all sounds share.
+- **`space/src/stuff.rs`**: what each kind of wall lets through and takes, by the mass law and published tables.
 
-`cargo run --release -p audio_space --example cost` on that machine: 2 ms to cut a tile of 16 m, 6 ms to join 100 of
-them, 13 ms for a search through 400 rooms, 0.02 to 0.07 ms for each sound, and 3 ms to compare 4,000 things that move with the openings.
+`cargo run --release -p audio_space --example cost` on that machine: 2 to 3 ms to cut a tile of 16 m, 6 ms to join 100 of
+them, 13 ms for a search through 400 rooms, 0.02 to 0.07 ms for each sound, 0.5 ms for what the place echoes, and 3 ms to
+compare 4,000 things that move with the openings.
 
 ## How it plays
 

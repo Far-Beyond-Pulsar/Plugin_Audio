@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use audio_space::{COLUMN, COLUMNS, Map, Mover, Search, Shut, TILE, Tile};
+use audio_space::{COLUMN, COLUMNS, Map, Mover, Panel, Search, Shut, Solid, Stuff, TILE, Tile};
 
 /// Rooms 8 m wide with a doorway in every wall, under a ceiling.
 fn open_at([x, z]: [f64; 2]) -> &'static [[f64; 2]] {
@@ -37,6 +37,64 @@ fn main() {
         .collect();
     let ms = |began: Instant| began.elapsed().as_secs_f64() * 1e3;
     println!("a tile: {:.2} ms", ms(began) / f64::from(TILES * TILES));
+    // The same rooms with walls 5 cm thick, as panels.
+    let wall = |along_x: bool, line: i32, from: f64, to: f64| {
+        let at = f64::from(line) * 8.0 + 0.03;
+        let corner = |along: f64, y: f64| {
+            if along_x {
+                [along, y, at]
+            } else {
+                [at, y, along]
+            }
+        };
+        Panel {
+            corners: [
+                corner(from, 0.0),
+                corner(to, 0.0),
+                corner(to, 3.0),
+                corner(from, 3.0),
+            ],
+            metres: 0.05,
+            stuff: Stuff::WOOD,
+        }
+    };
+    let mut panels = Vec::new();
+    for line in 0..TILES * 2 {
+        for room in 0..TILES * 2 {
+            let from = f64::from(room) * 8.0;
+            for along_x in [true, false] {
+                panels.push(wall(along_x, line, from, from + 3.0));
+                panels.push(wall(along_x, line, from + 4.5, from + 8.0));
+            }
+        }
+    }
+    let floor = [(f64::NEG_INFINITY, 0.0), (3.0, f64::INFINITY)].map(|(low, high)| Solid {
+        low,
+        high,
+        stuff: Stuff::CONCRETE,
+    });
+    let began = Instant::now();
+    let places = (0..TILES).flat_map(|z| (0..TILES).map(move |x| [x, z]));
+    let thin: Vec<_> = places
+        .map(|place| {
+            let near = |panel: &&Panel| {
+                (0..2).all(|i| {
+                    let low = f64::from(place[i]) * TILE;
+                    let along = panel.corners.map(|corner| corner[i * 2]);
+                    along.iter().any(|v| *v >= low - 1.0) && along.iter().any(|v| *v <= low + 17.0)
+                })
+            };
+            let near = panels.iter().filter(near).copied().collect();
+            let columns = |column: &mut dyn FnMut(&[Solid])| {
+                (0..COLUMNS * COLUMNS).for_each(|_| column(&floor));
+            };
+            (place, Arc::new(Tile::of(place, columns, near)))
+        })
+        .collect();
+    println!(
+        "one with thin walls: {:.2} ms",
+        ms(began) / f64::from(TILES * TILES)
+    );
     let began = Instant::now();
     let map = Map::new(tiles);
     let (boxes, openings) = map.size();
@@ -61,6 +119,7 @@ fn main() {
         let [i, j] = [n % 63, n / 63].map(f64::from);
         let wide = if n % 2 == 0 { 0.35 } else { 0.03 };
         Mover {
+            stuff: Stuff::UNKNOWN,
             centre: [i * 8.0 / 3.0 + 0.1, 1.0, j * 8.0 / 3.0 + 1.0],
             half: [[wide, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.35]],
         }
@@ -73,15 +132,34 @@ fn main() {
         shut.len(),
         ms(began)
     );
+    hear(&map, &search, middle, "a sound");
+    let thin = Map::new(thin);
+    let began = Instant::now();
+    let search = Search::new(&thin, Shut::default(), [middle, 1.6, middle], 64.0);
+    println!("a search between thin walls: {:.1} ms", ms(began));
+    hear(&thin, &search, middle, "a sound between them");
+    let began = Instant::now();
+    let places = (0..100).map(|n| {
+        thin.place(
+            &Shut::default(),
+            [middle + f64::from(n) * 0.01, 1.6, middle],
+        )
+    });
+    let known = places.flatten().count();
+    println!(
+        "the place of the listener: {:.3} ms ({known})",
+        ms(began) / 100.0
+    );
+}
+
+fn hear(map: &Map, search: &Search, middle: f64, what: &str) {
     let began = Instant::now();
     let mut bent = 0;
     for sound in 0..1000 {
         let away = |n: i32| f64::from((sound * n) % 80 - 40);
         let place = [middle + away(7), 1.6, middle + away(11)];
-        bent += usize::from(search.hear(&map, place).before > 0.0);
+        bent += usize::from(search.hear(map, place).before > 0.0);
     }
-    println!(
-        "a sound: {:.1} us ({bent} of 1000 around a corner)",
-        ms(began)
-    );
+    let us = began.elapsed().as_secs_f64() * 1e3;
+    println!("{what}: {us:.1} us ({bent} of 1000 around a corner)");
 }
