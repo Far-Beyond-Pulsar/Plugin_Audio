@@ -12,6 +12,7 @@ use pulsar_script_vm::{Host, NativeBuilder, NativeFn, Obj, ScriptError};
 use crate::component::{self, AudioRequest, AudioSourceComponent, Place, Player, Sound};
 use crate::graph::{Parameters, Value, key};
 use crate::mixer::{EFFECTS, INTERFACE};
+use crate::music::Time;
 use crate::settings::{AudioConfig, HeardOn};
 
 /// What the plugin's root registers.
@@ -19,6 +20,7 @@ pub fn all() -> Vec<NativeFn> {
     vec![
         play_sound(),
         play_sound_at(),
+        play_sound_in_time(),
         stop_sound(),
         set_sound_volume(),
         set_sound_pitch(),
@@ -58,6 +60,7 @@ fn play(
     looping: bool,
     bus: &str,
     place: Place,
+    on: Time,
 ) -> Result<i64, ScriptError> {
     if asset.trim().is_empty() {
         tracing::warn!("audio: a script played a sound without naming one");
@@ -74,6 +77,7 @@ fn play(
         place,
         bus: bus.to_owned(),
         parameters: Parameters::new(),
+        on,
     };
     Ok(component::play(host.world_mut()?, sound))
 }
@@ -90,7 +94,7 @@ fn play_sound() -> NativeFn {
     .attr("pin_type.sound", "SoundAssetPath")
     .params(["sound", "looping"])
     .build(|host: &mut Host, sound: String, looping: bool| {
-        play(host, sound, looping, INTERFACE, Place::Screen)
+        play(host, sound, looping, INTERFACE, Place::Screen, Time::Now)
     })
 }
 
@@ -118,9 +122,37 @@ fn play_sound_at() -> NativeFn {
                 max_distance: radius,
                 ignores_walls: false,
             };
-            play(host, sound, looping, EFFECTS, place)
+            play(host, sound, looping, EFFECTS, place, Time::Now)
         },
     )
+}
+
+fn play_sound_in_time() -> NativeFn {
+    node(
+        "audio::play_sound_in_time",
+        "Play Sound In Time",
+        "Play a sound file (project-relative) the same in both ears, exactly on the next beat of \
+         the music that plays: `on` is Beat, Bar or Section End. Without music it plays at once. \
+         The result is the sound's handle.",
+    )
+    .attr("pin_type.sound", "SoundAssetPath")
+    .attr("pin_type.on", "TimeName")
+    .params(["sound", "on"])
+    .build(|host: &mut Host, sound: String, on: String| {
+        // An unset pin is empty.
+        let on = match Time::named(&on) {
+            Some(on) => on,
+            None if on.trim().is_empty() => Time::Beat,
+            None => {
+                tracing::warn!(
+                    "audio: a script played a sound on '{on}', which is none of Beat, Bar and \
+                     Section End"
+                );
+                Time::Beat
+            }
+        };
+        play(host, sound, false, INTERFACE, Place::Screen, on)
+    })
 }
 
 fn stop_sound() -> NativeFn {
@@ -193,7 +225,7 @@ fn set_sound_parameter() -> NativeFn {
     node(
         "audio::set_sound_parameter",
         "Set Sound Parameter",
-        "Tell a playing sound graph a number of the game, by the sound's handle and the \
+        "Tell a playing sound graph or music a number of the game, by the sound's handle and the \
          parameter's name: the speed of an engine, how near a fight is.",
     )
     .params(["handle", "name", "value"])
@@ -206,9 +238,10 @@ fn set_sound_text_parameter() -> NativeFn {
     node(
         "audio::set_sound_text_parameter",
         "Set Sound Text Parameter",
-        "Tell a playing sound graph a text of the game, by the sound's handle and the \
+        "Tell a playing sound graph or music a text of the game, by the sound's handle and the \
          parameter's name: what something is made of. Called right after the play function it \
-         holds as the sound starts.",
+         holds as the sound starts. The parameter `section` of any music names a section to go \
+         to.",
     )
     .params(["handle", "name", "value"])
     .build(
@@ -229,7 +262,7 @@ fn set_parameter() -> NativeFn {
     node(
         "audio::set_parameter",
         "Set Audio Parameter",
-        "Tell every sound graph a number of the game, by the parameter's name: the time of \
+        "Tell every sound graph and all music a number of the game, by the parameter's name: the time of \
          day, the health of the player. A sound that was told its own keeps that. It holds \
          until the game ends.",
     )
@@ -243,7 +276,7 @@ fn set_text_parameter() -> NativeFn {
     node(
         "audio::set_text_parameter",
         "Set Audio Text Parameter",
-        "Tell every sound graph a text of the game, by the parameter's name: the weather, the \
+        "Tell every sound graph and all music a text of the game, by the parameter's name: the weather, the \
          kind of place the player is in. A sound that was told its own keeps that. It holds \
          until the game ends.",
     )

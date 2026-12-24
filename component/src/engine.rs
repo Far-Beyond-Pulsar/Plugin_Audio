@@ -30,8 +30,10 @@ use quasar_audio::{
 };
 
 use crate::asset::Asset;
-use crate::cue::{self, Graph, Loading};
+use crate::cue::{self, Graph, Loading, Read};
 use crate::graph::{self, SoundGraph};
+use crate::music::{self, Music};
+use crate::score::{self, Score};
 use crate::settings::HeardOn;
 use crate::worn;
 
@@ -69,9 +71,18 @@ pub struct PlayCommand {
     pub asset: Asset,
     pub control: Arc<VoiceControl>,
     pub start: Start,
-    /// Start when this voice is so many seconds into its sound
+    pub after: Option<After>,
+}
+
+/// When another voice is somewhere in its sound.
+#[derive(Clone)]
+pub struct After {
+    pub leader: Arc<VoiceControl>,
+    /// Seconds into that.
+    pub at: f64,
+    /// Go on in time with it ([`Voice::along`]), and do not only start there
     /// ([`Voice::after`]).
-    pub after: Option<(Arc<VoiceControl>, f64)>,
+    pub stays: bool,
 }
 
 impl PlayCommand {
@@ -80,7 +91,10 @@ impl PlayCommand {
     fn is_like(&self, other: &Self) -> bool {
         let same_after = match (&self.after, &other.after) {
             (None, None) => true,
-            (Some((one, at)), Some((other, then))) => Arc::ptr_eq(one, other) && at == then,
+            (Some(one), Some(other)) => {
+                Arc::ptr_eq(&one.leader, &other.leader)
+                    && (one.at, one.stays) == (other.at, other.stays)
+            }
             _ => false,
         };
         self.asset == other.asset
@@ -121,6 +135,7 @@ enum Loaded {
     /// and frames, when its header says so.
     Long(usize, Option<u64>),
     Graph(Arc<Graph>),
+    Music(Arc<Score>),
     /// Not heard (there is no output): only its length in frames matters.
     Unheard(u64),
     /// It cannot be read or decoded. That was logged, once.
@@ -277,7 +292,7 @@ impl Shared {
                 .first()
                 .zip(streams)
                 .and_then(|(first, streams)| open_stream(first, streams)),
-            Loaded::Loading(_) | Loaded::Graph(_) | Loaded::Failed => None,
+            Loaded::Loading(_) | Loaded::Graph(_) | Loaded::Music(_) | Loaded::Failed => None,
         };
         let Some(sound) = sound else {
             for command in commands {
@@ -288,8 +303,12 @@ impl Shared {
         let after = commands.first().and_then(|first| first.after.clone());
         let voices = commands.into_iter().map(|c| (c.control, c.start));
         let mut feed = Feed::new(sound, channels, voices.collect());
-        if let Some((leader, at)) = after {
-            feed = feed.after(leader, at);
+        if let Some(After { leader, at, stays }) = after {
+            feed = if stays {
+                feed.along(leader, at)
+            } else {
+                feed.after(leader, at)
+            };
         }
         batch.play_feed(feed);
     }
@@ -313,8 +332,12 @@ impl Shared {
 
 fn voice(batch: &mut Batch<'_>, command: PlayCommand, sound: Sound) {
     let mut voice = Voice::new(command.control, sound, command.start);
-    if let Some((leader, at)) = command.after {
-        voice = voice.after(leader, at);
+    if let Some(After { leader, at, stays }) = command.after {
+        voice = if stays {
+            voice.along(leader, at)
+        } else {
+            voice.after(leader, at)
+        };
     }
     batch.play(voice);
 }
@@ -447,23 +470,26 @@ impl AudioEngine {
         }
     }
 
-    /// The sound graph that `asset` names. It is asked for if nobody did yet.
-    pub fn graph(&self, asset: &Asset) -> Loading<Arc<Graph>> {
+    /// The sound graph or the music that `asset` names. It is asked for if
+    /// nobody did yet.
+    pub fn made(&self, asset: &Asset) -> Loading<Read> {
         if !self.is_ready(asset) {
             return Loading::Yet;
         }
         match lock(&self.shared.sounds).get(asset) {
-            Some(Loaded::Graph(graph)) => Loading::Done(Arc::clone(graph)),
+            Some(Loaded::Graph(graph)) => Loading::Done(Read::Graph(Arc::clone(graph))),
+            Some(Loaded::Music(score)) => Loading::Done(Read::Music(Arc::clone(score))),
             Some(Loaded::Loading(_)) | None => Loading::Yet,
             Some(_) => Loading::Failed,
         }
     }
 
-    /// Read the sound graphs again that are asked for from now on.
-    pub fn forget_graphs(&self) {
+    /// Read the sound graphs and the music again that are asked for from now
+    /// on.
+    pub fn forget_made(&self) {
         let mut sounds = lock(&self.shared.sounds);
-        let is_graph = |loaded: &Loaded| matches!(loaded, Loaded::Graph(_));
-        sounds.entries.retain(|_, entry| !is_graph(&entry.loaded));
+        let is_made = |loaded: &Loaded| matches!(loaded, Loaded::Graph(_) | Loaded::Music(_));
+        sounds.entries.retain(|_, entry| !is_made(&entry.loaded));
     }
 
     /// Keep decoded sounds up to `bytes`.
@@ -635,10 +661,13 @@ fn load_thread(
             Some(Loaded::Loading(waiting)) => std::mem::take(waiting),
             _ => Vec::new(),
         };
-        if let Loaded::Graph(graph) = &loaded {
-            for file in graph.files() {
-                shared.preload(&mut sounds, file);
-            }
+        let files = match &loaded {
+            Loaded::Graph(graph) => graph.files(),
+            Loaded::Music(score) => score.files(),
+            _ => &[],
+        };
+        for file in files {
+            shared.preload(&mut sounds, file);
         }
         if !waiting.is_empty() {
             let mut batch = shared.handle.batch();
@@ -658,6 +687,12 @@ fn load(asset: &Asset, listening: Listening) -> Result<Loaded, String> {
             let read = SoundGraph::read(&resolve(file)).map_err(named)?;
             cue::warn(file, &read);
             return Ok(Loaded::Graph(Arc::new(Graph::new(&read))));
+        }
+        Asset::File(file) if music::is_music(file) => {
+            let named = |error: String| format!("'{file}': {error}");
+            let read = Music::read(&resolve(file)).map_err(named)?;
+            score::warn(file, &read);
+            return Ok(Loaded::Music(Arc::new(Score::new(&read))));
         }
         Asset::File(file) => open(file)?,
         Asset::Own(recording) => recording.open()?,

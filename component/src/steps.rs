@@ -15,6 +15,7 @@ use pulsar_world_registry::ViewPose;
 use crate::asset::Asset;
 use crate::component::{FootstepComponent, Place, Sound, position_of};
 use crate::graph::{self, Parameters, Value};
+use crate::music::Time;
 use crate::recorded::{Bank, Recording};
 use crate::spatial::distance;
 use crate::strikes::surface_of;
@@ -233,6 +234,7 @@ impl Walkers {
                 },
                 bus: steps.bus.0.clone(),
                 parameters,
+                on: Time::Now,
             });
         }
         sounds

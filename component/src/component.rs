@@ -4,6 +4,7 @@
 //! - [`AmbientSoundComponent`]: a bed that plays everywhere, or in a zone.
 //! - [`SoundEffectComponent`]: a sound with no place in the world (an
 //!   interface or pickup sound).
+//! - [`MusicComponent`]: music that follows the game.
 //! - [`ImpactSoundComponent`]: what its object sounds like when it hits
 //!   something.
 //! - [`FootstepComponent`]: the steps of a character.
@@ -17,14 +18,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use engine_class_derive::{engine_class, world_component};
+use pulsar_events::gamma::{EventDescriptor, FieldType};
 use pulsar_reflection::{ReflectError, ReflectResult};
 use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Entity, World};
+use pulsar_script_vm::{EventDecl, EventField, Type};
 use serde::{Deserialize, Serialize};
 
 use crate::asset::Asset;
 use crate::graph::{Parameters, Value, key};
-use crate::mixer::{AMBIENCE, BusName, EFFECTS, INTERFACE};
+use crate::mixer::{AMBIENCE, BusName, EFFECTS, INTERFACE, MUSIC};
+use crate::music::{self, Time};
 use crate::settings::HeardOn;
 use crate::surface::Surface;
 
@@ -32,20 +36,22 @@ use crate::surface::Surface;
 pub const AUDIO_SOURCE_CLASS_NAME: &str = "AudioSourceComponent";
 pub const AMBIENT_SOUND_CLASS_NAME: &str = "AmbientSoundComponent";
 pub const SOUND_EFFECT_CLASS_NAME: &str = "SoundEffectComponent";
+pub const MUSIC_CLASS_NAME: &str = "MusicComponent";
 pub const IMPACT_SOUND_CLASS_NAME: &str = "ImpactSoundComponent";
 pub const FOOTSTEP_CLASS_NAME: &str = "FootstepComponent";
 
 pulsar_world_registry::asset_path_type! {
     /// A sound file, project-relative: a recording, in the formats the audio
-    /// threads decode, or a sound graph.
-    pub SoundAssetPath, empty = "No sound", extensions = ["wav", "ogg", "mp3", "flac", "sound"]
+    /// threads decode, a sound graph or a piece of music.
+    pub SoundAssetPath, empty = "No sound",
+    extensions = ["wav", "ogg", "mp3", "flac", "sound", "music"]
 }
 
 impl SoundAssetPath {
-    /// The endings of recordings: a sound graph is made of those.
+    /// The endings of recordings: sound graphs and music are made of those.
     pub fn recordings() -> impl Iterator<Item = &'static str> {
         let all = Self::EXTENSIONS.iter().copied();
-        all.filter(|extension| *extension != crate::graph::EXTENSION)
+        all.filter(|extension| ![crate::graph::EXTENSION, music::EXTENSION].contains(extension))
     }
 }
 
@@ -226,6 +232,59 @@ impl Default for SoundEffectComponent {
     }
 }
 
+/// Music, the same in both ears wherever its object is. A piece of music
+/// (.music) follows the game: it goes from section to section on the beat, by
+/// what it is told. Its events tell each beat.
+#[engine_class(category = "Audio", clone, debug, serialize, deserialize)]
+#[category("Sound", category_color = "#D95C8A")]
+#[serde(default)]
+pub struct MusicComponent {
+    #[property(category = "Sound")]
+    pub enabled: bool,
+    /// The piece of music (.music), or a sound file (.wav, .ogg, .mp3 or
+    /// .flac), which repeats. Project-relative.
+    #[property(category = "Sound")]
+    pub sound_asset: SoundAssetPath,
+    #[property(min = 0.0, max = 4.0, step = 0.05, category = "Sound")]
+    pub volume: f32,
+    /// The bus of the project's mixer it plays into.
+    #[property(category = "Sound")]
+    pub bus: BusName,
+    /// Speed and pitch: 2 is an octave up and twice the tempo.
+    #[property(min = 0.05, max = 4.0, step = 0.05, category = "Sound")]
+    pub pitch: f32,
+    /// Start when the game starts.
+    #[property(category = "Sound")]
+    pub play_on_start: bool,
+    /// Seconds to fade in.
+    #[property(min = 0.0, max = 60.0, step = 0.1, category = "Sound")]
+    pub fade_in: f32,
+    /// Seconds to fade out when it is stopped.
+    #[property(min = 0.0, max = 60.0, step = 0.1, category = "Sound")]
+    pub fade_out: f32,
+    /// How many times as loud as it is the sound counts when more sounds are
+    /// audible than are heard at once.
+    #[property(min = 0.0, max = 100.0, step = 0.5, category = "Sound")]
+    pub priority: f32,
+}
+
+impl Default for MusicComponent {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sound_asset: SoundAssetPath::default(),
+            volume: 1.0,
+            bus: MUSIC.into(),
+            pitch: 1.0,
+            play_on_start: true,
+            fade_in: 0.0,
+            fade_out: 1.0,
+            // It is missed more than any one sound.
+            priority: 20.0,
+        }
+    }
+}
+
 /// The sound of its object hitting something, and of what it hits. The
 /// engine has recordings for each surface; they are louder the faster the two
 /// meet, and lower the larger the object is. It needs a collider, and a body on one of the two.
@@ -339,6 +398,8 @@ impl AudioSourceComponent {}
 impl AmbientSoundComponent {}
 #[world_component]
 impl SoundEffectComponent {}
+#[world_component]
+impl MusicComponent {}
 
 // ── Requests ────────────────────────────────────────────────────────────────
 
@@ -377,7 +438,7 @@ pub enum AudioRequest {
         handle: i64,
         bus: String,
     },
-    /// Tell a sound graph a value of the game ([`crate::graph`]). What a
+    /// Tell a sound graph or music a value of the game ([`crate::graph`]). What a
     /// component is told also holds for what it plays later.
     SetParameter {
         player: Player,
@@ -397,7 +458,7 @@ pub struct Wanted {
     pub mixes: BTreeSet<String>,
     /// What the player listens with, where they chose it.
     pub heard_on: Option<HeardOn>,
-    /// What every sound graph goes by that was not told otherwise.
+    /// What every sound graph and music goes by that was not told otherwise.
     pub parameters: Parameters,
 }
 
@@ -415,8 +476,10 @@ pub struct Sound {
     pub place: Place,
     /// The name of the bus it plays into.
     pub bus: String,
-    /// What a sound graph goes by.
+    /// What a sound graph or music goes by.
     pub parameters: Parameters,
+    /// When it begins in the music that plays; at once when none does.
+    pub on: Time,
 }
 
 /// Where a sound is.
@@ -625,6 +688,7 @@ impl AudioSourceComponent {
             volume: self.volume,
             pitch: self.pitch,
             parameters: Parameters::new(),
+            on: Time::Now,
             priority: self.priority,
             looping: self.looping,
             fade_in: 0.0,
@@ -647,6 +711,7 @@ impl AmbientSoundComponent {
             volume: self.volume,
             pitch: 1.0,
             parameters: Parameters::new(),
+            on: Time::Now,
             priority: self.priority,
             looping: true,
             fade_in: self.fade_in,
@@ -668,9 +733,28 @@ impl SoundEffectComponent {
             volume: self.volume,
             pitch: self.pitch,
             parameters: Parameters::new(),
+            on: Time::Now,
             priority: self.priority,
             looping: false,
             fade_in: 0.0,
+            place: Place::Screen,
+        }
+    }
+}
+
+impl MusicComponent {
+    pub fn sound(&self, _world: &World, _instance: Entity) -> Sound {
+        Sound {
+            bus: self.bus.0.clone(),
+            asset: self.sound_asset.0.clone().into(),
+            channel: 0,
+            volume: self.volume,
+            pitch: self.pitch,
+            parameters: Parameters::new(),
+            on: Time::Now,
+            priority: self.priority,
+            looping: true,
+            fade_in: self.fade_in,
             place: Place::Screen,
         }
     }
@@ -689,6 +773,9 @@ fn tell(world: &mut World, instance: Entity, name: &str, value: Value) {
 
 macro_rules! sound_methods {
     ($component:ident, $name:expr) => {
+        sound_methods!($component, $name, |_: &$component| 0.0);
+    };
+    ($component:ident, $name:expr, $fade_out:expr) => {
         #[pulsar_scenedb::component_methods]
         impl $component {
             /// Play this component's sound from the start.
@@ -714,8 +801,8 @@ macro_rules! sound_methods {
                 Ok(())
             }
 
-            /// Tell the sound graph of this component a number, by the
-            /// name of its parameter, for what it plays now and later.
+            /// Tell the sound graph or music of this component a number, by
+            /// the name of its parameter, for what it plays now and later.
             #[world_method(category = "Audio")]
             fn set_parameter(
                 world: &mut World,
@@ -727,9 +814,9 @@ macro_rules! sound_methods {
                 Ok(())
             }
 
-            /// Tell the sound graph of this component a text, such as what
-            /// something is made of, by the name of its parameter, for what
-            /// it plays now and later.
+            /// Tell the sound graph or music of this component a text, such
+            /// as what something is made of, by the name of its parameter,
+            /// for what it plays now and later.
             #[world_method(category = "Audio")]
             fn set_text_parameter(
                 world: &mut World,
@@ -744,13 +831,9 @@ macro_rules! sound_methods {
             /// Stop what this component is playing.
             #[world_method(category = "Audio")]
             fn stop(world: &mut World, entity: Entity) -> Result<(), String> {
-                request(
-                    world,
-                    AudioRequest::Stop {
-                        player: Player::Component(entity),
-                        fade: 0.0,
-                    },
-                );
+                let fade = world.get::<$component>(entity).map_or(0.0, $fade_out);
+                let player = Player::Component(entity);
+                request(world, AudioRequest::Stop { player, fade });
                 Ok(())
             }
         }
@@ -777,6 +860,58 @@ impl AudioSourceComponent {
 }
 sound_methods!(AmbientSoundComponent, AMBIENT_SOUND_CLASS_NAME);
 sound_methods!(SoundEffectComponent, SOUND_EFFECT_CLASS_NAME);
+sound_methods!(MusicComponent, MUSIC_CLASS_NAME, |music| music.fade_out);
+#[pulsar_scenedb::component_methods]
+impl MusicComponent {
+    /// Go to a section of the music, by its name, when the music next changes
+    /// from one to another, and stay with what follows it. An empty name
+    /// leaves it to the music's parameters again.
+    #[world_method(category = "Audio")]
+    pub fn go_to_section(world: &mut World, entity: Entity, name: String) -> Result<(), String> {
+        tell(world, entity, music::SECTION, Value::Text(name));
+        Ok(())
+    }
+}
+
+// ── Events ──────────────────────────────────────────────────────────────────
+
+macro_rules! music_event {
+    ($(#[$doc:meta])* $id:ident = $name:literal, [$($field:literal: $kind:ident),*]) => {
+        $(#[$doc])*
+        pub const $id: &str = $name;
+        pulsar_world_registry::inventory::submit! {
+            pulsar_world_registry::ComponentEventRegistration {
+                class_name: MUSIC_CLASS_NAME,
+                descriptor: || EventDescriptor::dynamic($id, [$(($field, FieldType::$kind)),*]),
+                declaration: || EventDecl {
+                    name: $id.to_owned(),
+                    fields: vec![$(EventField::new($field, script_type(FieldType::$kind))),*],
+                },
+            }
+        }
+    };
+}
+
+fn script_type(field: FieldType) -> Type {
+    match field {
+        FieldType::Str => Type::Str,
+        _ => Type::Int,
+    }
+}
+
+music_event! {
+    /// Each beat of a Music component's piece: which of its bar it is, and
+    /// which bar of its section, both from 1 on.
+    BEAT = "MusicComponent.beat", ["beat": I64, "bar": I64]
+}
+music_event! {
+    /// The first beat of each bar.
+    BAR = "MusicComponent.bar", ["bar": I64, "section": Str]
+}
+music_event! {
+    /// Another section begins.
+    SECTION_BEGAN = "MusicComponent.section", ["section": Str]
+}
 
 #[cfg(test)]
 mod tests {

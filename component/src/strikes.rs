@@ -12,6 +12,7 @@ use pulsar_world_registry::ViewPose;
 use crate::asset::Asset;
 use crate::component::{ImpactSoundComponent, Place, Sound};
 use crate::graph::{self, Parameters, Value};
+use crate::music::Time;
 use crate::recorded::Bank;
 use crate::spatial::distance;
 use crate::surface::Surface;
@@ -172,6 +173,7 @@ pub fn sounds(
                 },
                 bus: impact.bus.0.clone(),
                 parameters: parameters.clone(),
+                on: Time::Now,
             });
         }
     }

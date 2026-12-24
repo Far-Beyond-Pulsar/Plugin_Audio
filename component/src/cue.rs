@@ -1,12 +1,13 @@
-//! A sound that plays: one recording, or those that a sound graph makes it
-//! of.
+//! A sound that plays: one recording, or those that a sound graph or a piece
+//! of music makes it of.
 //!
 //! A [`Graph`] is a [`SoundGraph`] ready to be played, shared by all that
 //! play it. A [`Cue`] is one of those: which recordings it chose, and what
 //! comes next. Its [`tick`](Cue::tick) starts what is due and sets the volume
 //! and the pitch of each [`Part`]; where they are heard from is up to whoever
 //! plays it. What follows another recording does so to the sample: it is
-//! started ahead of time, to begin as that ends.
+//! started ahead of time, to begin as that ends. How music goes on is
+//! [`score`](crate::score)'s.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -15,9 +16,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use quasar_audio::{Placed, Start, VoiceControl};
 
 use crate::asset::Asset;
-use crate::engine::{AudioEngine, PlayCommand};
-use crate::graph::{Input, Kind, Parameters, Point, SoundGraph, Value, check, key};
+use crate::engine::{After, AudioEngine, PlayCommand};
+use crate::graph::{Input, Kind, Parameter, Parameters, Point, SoundGraph, Value, check, key};
+use crate::music::Time;
 use crate::recorded::{Bank, Recording};
+use crate::score::{Beat, Performance, Score};
 
 /// Seconds before the end of a recording at which what follows it is started.
 const AHEAD: f64 = 0.25;
@@ -41,7 +44,7 @@ fn between(dice: &mut u64, [least, most]: [f32; 2]) -> f32 {
 
 /// How loud and how high something is against another: both are multiplied.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Tune {
+pub(crate) struct Tune {
     gain: f32,
     pitch: f32,
 }
@@ -54,7 +57,7 @@ impl Tune {
 
     /// Of `volume` decibels and `pitch` semitones. A file is written by
     /// people and tools: what is out of range is brought in.
-    fn of(volume: f32, pitch: f32) -> Self {
+    pub(crate) fn of(volume: f32, pitch: f32) -> Self {
         let finite = |value: f32| if value.is_finite() { value } else { 0.0 };
         Self {
             gain: 10.0f32.powf(finite(volume).clamp(-120.0, 24.0) / 20.0),
@@ -62,7 +65,7 @@ impl Tune {
         }
     }
 
-    fn with(self, other: Self) -> Self {
+    pub(crate) fn with(self, other: Self) -> Self {
         Self {
             gain: self.gain * other.gain,
             pitch: self.pitch * other.pitch,
@@ -131,10 +134,50 @@ struct Step {
     last: AtomicU32,
 }
 
-struct Held {
+/// A parameter that something goes by.
+pub(crate) struct Held {
     key: String,
     value: Value,
     smooth: f32,
+}
+
+impl Held {
+    pub(crate) fn all(parameters: &[Parameter]) -> Vec<Self> {
+        let held = parameters.iter().map(|parameter| Self {
+            key: key(&parameter.name),
+            value: parameter.value.clone(),
+            smooth: parameter.smooth,
+        });
+        held.collect()
+    }
+
+    /// Bring `values` to what the game wants of them.
+    fn follow(all: &[Self], values: &mut Vec<Value>, playing: &Playing<'_>) {
+        let is_new = values.len() != all.len();
+        if is_new {
+            *values = all.iter().map(|held| held.value.clone()).collect();
+        }
+        for (now, held) in values.iter_mut().zip(all) {
+            let wanted = (playing.parameter)(&held.key);
+            match (now, wanted.as_ref().unwrap_or(&held.value)) {
+                (Value::Number(now), Value::Number(wanted)) => {
+                    let share = if is_new || held.smooth <= 0.0 {
+                        1.0
+                    } else {
+                        1.0 - (-playing.seconds / held.smooth).exp()
+                    };
+                    *now += (wanted - *now) * share;
+                }
+                (Value::Text(now), Value::Text(wanted)) => {
+                    if now != wanted {
+                        now.clone_from(wanted);
+                    }
+                }
+                // The game's is of another kind: it is not this one.
+                _ => {}
+            }
+        }
+    }
 }
 
 /// See the module.
@@ -152,20 +195,13 @@ impl Graph {
     /// What is wrong with it ([`check`]) is silent.
     pub fn new(graph: &SoundGraph) -> Self {
         let mut made = Self {
-            parameters: Vec::new(),
+            parameters: Held::all(&graph.parameters),
             steps: Vec::new(),
             root: None,
             round: 0,
             tune: Tune::of(graph.output.volume, 0.0),
             files: graph.files().into_iter().map(Asset::from).collect(),
         };
-        for parameter in &graph.parameters {
-            made.parameters.push(Held {
-                key: key(&parameter.name),
-                value: parameter.value.clone(),
-                smooth: parameter.smooth,
-            });
-        }
         made.root = made.add(graph, &graph.output.from, &mut HashMap::new());
         made.round = made.steps.len();
         let round = Does::Repeat {
@@ -240,7 +276,7 @@ impl Graph {
                 pitch,
                 looping,
             } => {
-                if file.trim().is_empty() || crate::graph::is_graph(file) {
+                if file.trim().is_empty() || crate::graph::is_made(file) {
                     return None;
                 }
                 Does::Play {
@@ -341,7 +377,7 @@ impl Graph {
 
 /// How loud a branch of a blend is where its number is `at`: the powers of
 /// two that fade over the same stretch add up to one.
-fn within([low, high]: [f32; 2], fade: f32, at: f32) -> f32 {
+pub(crate) fn within([low, high]: [f32; 2], fade: f32, at: f32) -> f32 {
     let beyond = (low - at).max(at - high).max(0.0);
     if beyond <= 0.0 {
         return 1.0;
@@ -418,7 +454,7 @@ struct Series {
 /// into its recording; and `wait` seconds later than that.
 #[derive(Clone, Default)]
 struct Due {
-    after: Option<(Arc<VoiceControl>, f64)>,
+    after: Option<After>,
     wait: f32,
 }
 
@@ -448,6 +484,37 @@ pub struct Playing<'a> {
     pub channel: u32,
     /// All channels of a recording mixed to one.
     pub mono: bool,
+    /// The clock of the music that plays, and when the next beat or bar of it
+    /// is there.
+    pub beat: &'a dyn Fn(Time) -> Option<(Arc<VoiceControl>, f64)>,
+}
+
+/// What makes a sound of recordings.
+#[derive(Clone)]
+enum Made {
+    /// It is one.
+    Not,
+    Graph(Arc<Graph>),
+    Music(Arc<Score>),
+}
+
+impl Made {
+    /// The files it is made of.
+    fn files<'a>(&'a self, own: &'a Asset) -> &'a [Asset] {
+        match self {
+            Self::Not => std::slice::from_ref(own),
+            Self::Graph(graph) => graph.files(),
+            Self::Music(score) => score.files(),
+        }
+    }
+
+    fn held(&self) -> &[Held] {
+        match self {
+            Self::Not => &[],
+            Self::Graph(graph) => &graph.parameters,
+            Self::Music(score) => &score.held,
+        }
+    }
 }
 
 /// See the module.
@@ -455,11 +522,16 @@ pub struct Cue {
     asset: Asset,
     looping: bool,
     fade_in: f32,
-    graph: Option<Arc<Graph>>,
-    /// What the graph's parameters are now.
+    /// When it begins, in the music that plays.
+    on: Time,
+    /// `None` until that is known.
+    made: Option<Made>,
+    /// What its parameters are now.
     values: Vec<Value>,
     /// `None` until it began, which a graph does once it was read.
     act: Option<Act>,
+    /// What plays instead of a piece of music.
+    performance: Option<Performance>,
     /// Made, and waiting for all their files to be read: they start together.
     held: Vec<PlayCommand>,
     /// It fades out: nothing more starts.
@@ -478,14 +550,16 @@ struct Stage<'a, 'p> {
 }
 
 impl Cue {
-    pub fn new(asset: Asset, looping: bool, fade_in: f32) -> Self {
+    pub fn new(asset: Asset, looping: bool, fade_in: f32, on: Time) -> Self {
         Self {
+            made: (!is_made(&asset)).then_some(Made::Not),
             asset,
             looping,
             fade_in,
-            graph: None,
+            on,
             values: Vec::new(),
             act: None,
+            performance: None,
             held: Vec::new(),
             stops: false,
             over: false,
@@ -494,22 +568,69 @@ impl Cue {
 
     /// One of `graph`, whatever file it is of.
     pub fn of(graph: Arc<Graph>) -> Self {
+        Self::made(Made::Graph(graph))
+    }
+
+    /// One of `score`, whatever file it is of.
+    pub fn of_music(score: Arc<Score>) -> Self {
+        Self::made(Made::Music(score))
+    }
+
+    fn made(made: Made) -> Self {
         Self {
-            graph: Some(graph),
-            ..Self::new(Asset::from(""), false, 0.0)
+            made: Some(made),
+            ..Self::new(Asset::from(""), false, 0.0, Time::Now)
         }
     }
 
-    pub fn is_graph(&self) -> bool {
-        self.graph.is_some()
+    /// It is made of recordings, and not one itself.
+    pub fn is_made(&self) -> bool {
+        !matches!(self.made, Some(Made::Not))
+    }
+
+    /// The music that it plays.
+    pub fn performance(&self) -> Option<&Performance> {
+        self.performance.as_ref()
+    }
+
+    /// Go on as `score`, a changed version of the music it plays. False when
+    /// what is heard now is not in that: it goes on as it was.
+    pub fn change_music(&mut self, score: Arc<Score>) -> bool {
+        let is_changed = match (&mut self.performance, &self.made) {
+            (Some(performance), Some(Made::Music(old))) => performance.change(old, &score),
+            (None, _) => true,
+            _ => false,
+        };
+        if is_changed {
+            self.made = Some(Made::Music(score));
+        }
+        is_changed
+    }
+
+    /// Its beats since they were last taken.
+    pub fn take_beats(&mut self) -> Vec<Beat> {
+        self.performance
+            .as_mut()
+            .map_or_else(Vec::new, Performance::take_beats)
+    }
+
+    /// The clock of its music, and when the next beat or bar of that is there.
+    pub fn beat(&self, on: Time) -> Option<(Arc<VoiceControl>, f64)> {
+        match (&self.performance, &self.made) {
+            (Some(performance), Some(Made::Music(score))) if !self.stops => {
+                performance.next(score, on)
+            }
+            _ => None,
+        }
     }
 
     /// Nothing of it is heard yet: files are being read.
     pub fn is_loading(&self, engine: &AudioEngine) -> bool {
-        match &self.act {
-            None => !self.over,
-            Some(_) if self.graph.is_some() => !self.held.is_empty(),
-            Some(_) => engine.is_loading(&self.asset),
+        match (&self.act, &self.performance) {
+            (_, Some(performance)) => performance.whereabouts().is_none(),
+            (None, None) => !self.over,
+            (Some(_), None) if self.is_made() => !self.held.is_empty(),
+            (Some(_), None) => engine.is_loading(&self.asset),
         }
     }
 
@@ -518,12 +639,13 @@ impl Cue {
         if let Some(act) = &self.act {
             act.parts(&mut parts);
         }
+        parts.extend(self.performance.iter().flat_map(Performance::parts));
         parts
     }
 
     /// The nodes of its graph whose recordings are heard now.
     pub fn nodes(&self) -> Vec<&str> {
-        let Some(graph) = &self.graph else {
+        let Some(Made::Graph(graph)) = &self.made else {
             return Vec::new();
         };
         let is_heard = |part: &&Part| part.control.has_begun() && !part.control.is_finished();
@@ -549,29 +671,61 @@ impl Cue {
 
     /// Go on for a tick: false once it is over.
     pub fn tick(&mut self, playing: &mut Playing<'_>) -> bool {
-        self.over |= self.stops && self.act.is_none();
+        self.over |= self.stops && self.act.is_none() && self.performance.is_none();
         if self.over {
             return false;
         }
-        if self.graph.is_none() && is_graph(&self.asset) {
-            match playing.engine.graph(&self.asset) {
+        let made = match self.made.take() {
+            Some(made) => made,
+            None => match playing.engine.made(&self.asset) {
                 Loading::Yet => return true,
                 Loading::Failed => {
                     self.over = true;
                     return false;
                 }
-                Loading::Done(graph) => self.graph = Some(graph),
+                Loading::Done(Read::Graph(graph)) => Made::Graph(graph),
+                Loading::Done(Read::Music(score)) => Made::Music(score),
+            },
+        };
+        let goes_on = self.go_on(&made, playing);
+        self.made = Some(made);
+        self.over = !goes_on;
+        goes_on
+    }
+
+    fn go_on(&mut self, made: &Made, playing: &mut Playing<'_>) -> bool {
+        Held::follow(made.held(), &mut self.values, playing);
+        let is_ready = |engine: &AudioEngine, files: &[Asset]| {
+            let files = files.iter();
+            files.fold(true, |ready, file| engine.is_ready(file) && ready)
+        };
+        let is_new = self.act.is_none();
+        let mut due = Due::default();
+        if is_new && self.on != Time::Now && !matches!(made, Made::Music(_)) {
+            // What is not read by its beat would come after it.
+            if !is_ready(playing.engine, made.files(&self.asset)) {
+                return true;
             }
+            due.after = (playing.beat)(self.on).map(|(leader, at)| After {
+                leader,
+                at,
+                stays: false,
+            });
         }
         let mut commands = std::mem::take(&mut self.held);
-        let is_new = self.act.is_none();
-        let goes_on = match self.graph.clone() {
-            Some(graph) => {
-                self.follow(&graph, playing);
+        let goes_on = match made {
+            Made::Music(score) => {
+                let fade_in = self.fade_in;
+                let performance = self
+                    .performance
+                    .get_or_insert_with(|| Performance::new(score, playing, fade_in));
+                return performance.tick(score, &self.values, playing, self.stops);
+            }
+            Made::Graph(graph) => {
                 // Its files are chosen for what they are.
                 playing.channel = 0;
                 let mut stage = Stage {
-                    graph: &graph,
+                    graph,
                     values: &self.values,
                     playing,
                     commands: &mut commands,
@@ -585,11 +739,11 @@ impl Cue {
                     } else {
                         graph.root
                     };
-                    self.act = stage.begin(root, Due::default(), tune);
+                    self.act = stage.begin(root, due, tune);
                 }
                 self.act.as_mut().is_some_and(|act| stage.go_on(act, tune))
             }
-            None => {
+            Made::Not => {
                 if is_new {
                     let part = Part::new(
                         playing,
@@ -598,7 +752,10 @@ impl Cue {
                         Tune::PLAIN,
                         Tune::PLAIN,
                     );
-                    commands.push(part.command(playing, 0.0, self.fade_in));
+                    commands.push(PlayCommand {
+                        after: due.after,
+                        ..part.command(playing, 0.0, self.fade_in)
+                    });
                     self.act = Some(Act::Part(part));
                 }
                 match &mut self.act {
@@ -607,50 +764,26 @@ impl Cue {
                 }
             }
         };
-        let is_ready = self.graph.is_none()
+        let starts = matches!(made, Made::Not)
             || commands
                 .iter()
                 .fold(true, |ready, c| playing.engine.is_ready(&c.asset) && ready);
-        if is_ready {
+        if starts {
             playing.starting.append(&mut commands);
         }
         self.held = commands;
-        self.over = !goes_on;
         goes_on
-    }
-
-    /// Bring the values to what the game wants of them.
-    fn follow(&mut self, graph: &Graph, playing: &Playing<'_>) {
-        let is_new = self.values.len() != graph.parameters.len();
-        if is_new {
-            let first = graph.parameters.iter().map(|held| held.value.clone());
-            self.values = first.collect();
-        }
-        for (now, held) in self.values.iter_mut().zip(&graph.parameters) {
-            let wanted = (playing.parameter)(&held.key);
-            match (now, wanted.as_ref().unwrap_or(&held.value)) {
-                (Value::Number(now), Value::Number(wanted)) => {
-                    let share = if is_new || held.smooth <= 0.0 {
-                        1.0
-                    } else {
-                        1.0 - (-playing.seconds / held.smooth).exp()
-                    };
-                    *now += (wanted - *now) * share;
-                }
-                (Value::Text(now), Value::Text(wanted)) => {
-                    if now != wanted {
-                        now.clone_from(wanted);
-                    }
-                }
-                // The game's is of another kind: it is not this one.
-                _ => {}
-            }
-        }
     }
 }
 
-fn is_graph(asset: &Asset) -> bool {
-    matches!(asset, Asset::File(file) if crate::graph::is_graph(file))
+fn is_made(asset: &Asset) -> bool {
+    matches!(asset, Asset::File(file) if crate::graph::is_made(file))
+}
+
+/// What a file has in it that makes sounds of recordings.
+pub enum Read {
+    Graph(Arc<Graph>),
+    Music(Arc<Score>),
 }
 
 /// What is known of a file.
@@ -713,6 +846,15 @@ fn control(playing: &Playing<'_>, pitch: f32, channel: u32) -> Arc<VoiceControl>
 }
 
 impl Part {
+    /// A recording in a piece of music, which goes along with that's clock.
+    pub(crate) fn of_music(playing: &Playing<'_>, asset: Asset, tune: Tune) -> Self {
+        Self {
+            control: control(playing, playing.pitch, 0),
+            channel: 0,
+            ..Self::new(playing, asset, false, Tune::PLAIN, tune)
+        }
+    }
+
     fn new(playing: &Playing<'_>, asset: Asset, looping: bool, own: Tune, tune: Tune) -> Self {
         let tune = tune.with(own);
         let pitch = tune.pitch * playing.pitch;
@@ -737,6 +879,7 @@ impl Part {
                 mono: playing.mono,
                 fade_in,
                 from,
+                ..Start::default()
             },
             after: None,
         }
@@ -1052,7 +1195,11 @@ impl Stage<'_, '_> {
                 if let End::With(control, at, left) = series.acts[0].end(self)
                     && left < AHEAD
                 {
-                    let after = Some((control, at));
+                    let after = Some(After {
+                        leader: control,
+                        at,
+                        stays: false,
+                    });
                     self.next(series, Due { after, wait: 0.0 }, tune);
                 }
             }
@@ -1076,7 +1223,7 @@ pub fn parameter(name: &str, own: &Parameters, all: &Parameters) -> Option<Value
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
 
     use quasar_audio::{BLOCK, RATE};
@@ -1087,16 +1234,18 @@ mod tests {
     use crate::engine::tests::{file, until};
 
     /// Frames of a tick.
-    const TICK: usize = 3 * BLOCK;
+    pub(crate) const TICK: usize = 3 * BLOCK;
 
     /// Someone who plays cues and hears them.
-    struct Player {
-        engine: AudioEngine,
-        parameters: Parameters,
+    pub(crate) struct Player {
+        pub(crate) engine: AudioEngine,
+        pub(crate) parameters: Parameters,
+        /// Where the music's next beat is.
+        pub(crate) beat: Option<(Arc<VoiceControl>, f64)>,
         dice: u64,
         starting: Vec<PlayCommand>,
-        heard: Vec<f32>,
-        _dir: tempfile::TempDir,
+        pub(crate) heard: Vec<f32>,
+        pub(crate) dir: tempfile::TempDir,
     }
 
     /// Recordings of a steady level, by their names.
@@ -1114,14 +1263,15 @@ mod tests {
     }
 
     impl Player {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 engine: AudioEngine::start(Listening::Caller),
                 parameters: Parameters::new(),
+                beat: None,
                 dice: 7,
                 starting: Vec::new(),
                 heard: Vec::new(),
-                _dir: tempfile::tempdir().unwrap(),
+                dir: tempfile::tempdir().unwrap(),
             }
         }
 
@@ -1129,7 +1279,7 @@ mod tests {
         /// many seconds.
         fn graph(&self, seconds: f32, mut graph: Json) -> Arc<Graph> {
             for name in ["a", "b", "c"] {
-                let file = steady(self._dir.path(), name, seconds);
+                let file = steady(self.dir.path(), name, seconds);
                 graph["nodes"][name] = json!({"kind": "file", "file": file});
             }
             let graph = SoundGraph::parse(&graph.to_string()).unwrap();
@@ -1140,7 +1290,15 @@ mod tests {
             Arc::new(graph)
         }
 
-        fn tick(&mut self, cue: &mut Cue) -> bool {
+        pub(crate) fn tick(&mut self, cue: &mut Cue) -> bool {
+            let goes_on = self.tell(cue);
+            self.listen(TICK);
+            goes_on
+        }
+
+        /// What a tick asks of the mixer.
+        pub(crate) fn tell(&mut self, cue: &mut Cue) -> bool {
+            let beat = self.beat.clone();
             let parameters = self.parameters.clone();
             let goes_on = cue.tick(&mut Playing {
                 engine: &self.engine,
@@ -1153,16 +1311,21 @@ mod tests {
                 bus: 0,
                 channel: 0,
                 mono: true,
+                beat: &|_| beat.clone(),
             });
             for part in cue.parts() {
                 part.control.place(Placed::centred(part.gain));
             }
             self.engine
                 .play_together(std::mem::take(&mut self.starting));
-            let mut heard = [[0.0; 2]; TICK];
-            self.engine.render(&mut heard);
-            self.heard.extend(heard.map(|[left, _]| left));
             goes_on
+        }
+
+        /// Hear so many frames.
+        pub(crate) fn listen(&mut self, frames: usize) {
+            let mut heard = vec![[0.0; 2]; frames];
+            self.engine.render(&mut heard);
+            self.heard.extend(heard.iter().map(|[left, _]| left));
         }
 
         /// All of a cue of `graph`.

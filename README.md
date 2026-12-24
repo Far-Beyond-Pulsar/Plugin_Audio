@@ -5,6 +5,7 @@
 | `AudioSourceComponent` | a sound at its object: distance falloff and stereo pan from the view | blue speaker |
 | `AmbientSoundComponent` | a looping bed, everywhere or within a radius that fades out | green speaker in rings |
 | `SoundEffectComponent` | a sound with no position, played by `play` | gold speaker with a spark |
+| `MusicComponent` | music, the same in both ears: a piece that follows the game (`.music`), or a file that repeats | none |
 | `ImpactSoundComponent` | what its object sounds like when it hits something | none |
 | `FootstepComponent` | the steps of a character | none |
 
@@ -90,12 +91,49 @@ that is told as the sound starts also holds for what it picks first.
 - **Packaging** takes the files a graph names with it.
 - A graph plays recordings, not another graph. All of one sound comes from one place and into one bus.
 
+## Music
+
+A `.music` file (JSON, `component/src/music.rs`) is a piece that follows the game: sections such as calm, fight and
+victory, the layers of each, and how it goes from one to another. The file manager creates one, and it opens in an
+editor of its own. The `MusicComponent` plays it, and so does anything else that plays a sound.
+
+- **Sections** have a tempo, beats in a bar and a length in bars, their own or the piece's. `when` says at which value of
+  a parameter the game calls for one; a section without it is only led to. One plays until another is called for, or so
+  many `times` and `then` what follows. `pickup` is what its recordings have before the first bar, `tail` how long they
+  may ring on after the last.
+- **Layers** all begin with their section and stay in step to the sample. One with a `when` is heard at those values
+  only, and `beyond` lets it fade over a stretch of numbers around them. With several files one plays each time.
+- **Changes** wait for the next beat, bar, so many of them, or the end of the section, with fades, a section that plays
+  once in between, or on at the same bar. The first of the `rules` that fits says how, and the piece's own `change`
+  where none does. Layers wait for theirs (`layers`).
+- **Parameters** are those of [sound graphs](#sound-graphs), told in the same ways. The text parameter `Section` sends
+  any piece to a section by its name; `go_to_section` of the component does that.
+
+| Event of `MusicComponent` | When |
+|---|---|
+| `beat` (beat, bar) | each beat, both from 1 on |
+| `bar` (bar, section) | the first beat of each bar |
+| `section` (section) | another section begins |
+
+`play_sound_in_time` starts a sound exactly on the next beat, bar or end of the section, and events are told on the first
+tick after their beat: what is seen may be a frame late, what is heard is not.
+
+- **`component/src/score.rs`** plays it. A silent voice of Quasar's is the clock. What comes next is planned a second
+  ahead, for its sample on that clock, and planned anew when the game changes its mind before then. While the files of a
+  section are still read, the one before goes on.
+- **The editor** (`editor/src/music/`) plays a piece without a game (Space). The parameters on the left try out what the
+  game would do, and the button on a section goes there. What is edited while it plays is heard at once. A recording
+  that is dropped on a section is a new layer, on a layer another take of it, and beside them a new section.
+- **What is wrong** is marked and said: no file, two sections with one name, a section or parameter that does not exist.
+- Layers of up to 10 s are decoded whole, and longer ones stream from disk as other sounds do.
+
 ## Playing a sound without a component
 
 | Node (`audio::`) | What |
 |---|---|
 | `play_sound` | a sound with no position; gives its handle |
 | `play_sound_at` | a sound at a position, silent from `radius` on; gives its handle |
+| `play_sound_in_time` | a sound with no position, on the next beat, bar or section end of the music; at once when none plays |
 | `stop_sound` | stops it, fading out over `fade` seconds |
 | `set_sound_volume`, `set_sound_pitch` | change it, also before it is first heard |
 | `is_sound_playing` | whether it has yet to end |
@@ -276,7 +314,7 @@ here.
   what asks for a sound asks nobody. Characters there hear as they do everywhere.
 - **Pause**: sounds are held as the game is paused, and half a second after its ticks stop for another reason.
 - **`editor/` (`audio_editor`, feature `editor`)**: the tab a sound file opens in (its wave, loudness, play, seek,
-  loop, volume), the sound graph editor (`editor/src/graph`), and the mixer (`editor/src/mixer`): one panel, shown by
+  loop, volume), the sound graph and music editors (`editor/src/graph`, `editor/src/music`), and the mixer (`editor/src/mixer`): one panel, shown by
   the Audio Mixer window and by a `.mixer` file's tab. All who show one file share its document
   (`editor/src/document.rs`), which keeps what can be undone and what a shared session edits.
 

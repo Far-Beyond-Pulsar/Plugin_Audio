@@ -47,10 +47,10 @@ impl ChannelPicker {
             return;
         }
         self.asset.clone_from(&asset);
-        // A sound graph is heard as a whole.
-        let is_graph = audio_component::graph::is_graph(&asset);
-        self.channels = is_graph.then_some(0);
-        self._reading = (!asset.is_empty() && !is_graph).then(|| {
+        // A sound graph and music are heard as a whole.
+        let is_made = audio_component::graph::is_made(&asset);
+        self.channels = is_made.then_some(0);
+        self._reading = (!asset.is_empty() && !is_made).then(|| {
             cx.in_task(
                 TaskDescription::new(
                     format!("Read the channels of {asset}"),

@@ -3,12 +3,13 @@
 //! groups and choices of them.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use audio_component::SoundAssetPath;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
+use plugin_editor_api::AssetPayload;
 use rust_i18n::t;
 use ui::button::Button;
 use ui::input::{Input, InputEvent, InputState, NumberInput, NumberInputEvent, StepAction};
@@ -355,6 +356,23 @@ impl Fields {
     }
 }
 
+/// The recording that was dragged here, as the project calls it.
+pub fn dragged_sound(dragged: &AssetPayload) -> Option<String> {
+    let mut endings = SoundAssetPath::recordings();
+    let is_sound = endings.any(|ending| dragged.extension == ending);
+    is_sound.then(|| in_project(&dragged.engine_path))
+}
+
+/// `path` as the project calls it.
+fn in_project(path: &str) -> String {
+    let root = engine_state::get_project_path();
+    let own = root.and_then(|root| {
+        let own = Path::new(path).strip_prefix(root).ok()?;
+        Some(own.to_string_lossy().into_owned())
+    });
+    own.unwrap_or_else(|| path.to_owned()).replace('\\', "/")
+}
+
 /// `-12.0`, and a line for silence.
 pub fn decibels(value: f32) -> String {
     if value <= -80.0 {
@@ -386,6 +404,34 @@ pub fn group(heading: impl Into<SharedString>) -> Div {
     v_flex()
         .gap_1()
         .child(div().pb_1().text_sm().font_semibold().child(heading.into()))
+}
+
+/// One of `options`, picked from a menu by its place.
+pub fn pick(
+    id: impl Into<SharedString>,
+    current: Option<usize>,
+    options: Vec<String>,
+    enabled: bool,
+    pick: impl Fn(usize, &mut App) + 'static,
+) -> AnyElement {
+    let (id, pick) = (id.into(), Rc::new(pick));
+    let shown = current.and_then(|at| options.get(at)).cloned();
+    let selector = id.clone();
+    Button::new(id)
+        .debug_selector(move || selector.to_string())
+        .label(shown.unwrap_or_else(|| t!("Audio.Graph.Choose").to_string()))
+        .dropdown_caret(true)
+        .outline()
+        .small()
+        .disabled(!enabled)
+        .dropdown_menu_with_anchor(Corner::TopLeft, move |menu, _, _| {
+            options.iter().enumerate().fold(menu, |menu, (at, name)| {
+                let pick = Rc::clone(&pick);
+                let item = PopupMenuItem::new(name.clone()).checked(Some(at) == current);
+                menu.item(item.on_click(move |_, _, cx| pick(at, cx)))
+            })
+        })
+        .into_any_element()
 }
 
 /// One of `names`, picked from a menu.

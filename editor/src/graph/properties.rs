@@ -6,29 +6,29 @@ use gpui::*;
 use rust_i18n::t;
 use ui::button::{Button, ButtonVariants as _};
 use ui::menu::PopupMenuItem;
-use ui::switch::Switch;
-use ui::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex};
+use ui::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
 
 use super::edit;
-use super::panel::{Selected, side_panel};
-use super::parameters::tried_range;
+use super::panel::{GraphPanel, Selected};
 use super::words;
+use crate::column::{column, watch};
 use crate::document::Document;
 use crate::fields::{self, Range, choice, group, range};
+use crate::form::{Form, about, row};
 
 const WEIGHT: Range = range(0.0, 10.0, 0.5, 1, "");
 const SHIFT: Range = range(0.0, 12.0, 0.1, 1, "st");
 const QUIETER: Range = range(0.0, 24.0, 0.5, 1, "dB");
 const WAIT: Range = range(0.0, 60.0, 0.05, 2, "s");
 const TIMES: Range = range(0.0, 50.0, 1.0, 0, "");
-const SMOOTH: Range = range(0.0, 5.0, 0.05, 2, "s");
 
-side_panel!(
-    PropertiesPanel,
-    "sound-properties",
-    "Audio.Graph.Properties",
-    fields
-);
+pub struct PropertiesPanel {
+    of: WeakEntity<GraphPanel>,
+    form: Form<SoundGraph>,
+    focus: FocusHandle,
+}
+
+column!([] PropertiesPanel, "sound-properties", "Audio.Graph.Properties");
 
 /// What a number of a node is and how it is set.
 struct Setting<'a> {
@@ -51,47 +51,17 @@ fn span_of(kind: &mut Kind, at: usize) -> Option<&mut [f32; 2]> {
 }
 
 impl PropertiesPanel {
-    fn document(&self, cx: &App) -> Option<Entity<Document<SoundGraph>>> {
-        let panel = self.of.upgrade()?;
-        Some(panel.read(cx).document().clone())
-    }
-
-    fn row(label: impl Into<SharedString>, control: impl IntoElement, cx: &App) -> Div {
-        h_flex()
-            .w_full()
-            .gap_2()
-            .min_h(px(26.0))
-            .child(
-                div()
-                    .w(px(84.0))
-                    .flex_none()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(label.into()),
-            )
-            .child(div().flex_1().min_w_0().child(control))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn number(
-        &mut self,
-        what: String,
-        label: &str,
-        range: Range,
-        value: f32,
-        set: impl Fn(&mut SoundGraph, f32) + 'static,
-        window: &mut Window,
+    pub fn new(
+        of: WeakEntity<GraphPanel>,
+        document: Entity<Document<SoundGraph>>,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(document) = self.document(cx) else {
-            return div().into_any_element();
-        };
-        let enabled = document.read(cx).can_edit();
-        let set = Document::on_number(&document, what.clone(), set);
-        let number = self
-            .fields
-            .number(what, range, value, enabled, set, window, cx);
-        Self::row(t!(label).to_string(), number, cx).into_any_element()
+    ) -> Self {
+        watch(&of, cx);
+        Self {
+            of,
+            form: Form::new(document),
+            focus: cx.focus_handle(),
+        }
     }
 
     fn setting(
@@ -109,7 +79,7 @@ impl PropertiesPanel {
             set,
         } = setting;
         let node = id.to_owned();
-        self.number(
+        self.form.number(
             format!("node.{id}.{what}"),
             label,
             range,
@@ -124,48 +94,6 @@ impl PropertiesPanel {
         )
     }
 
-    fn text(
-        &mut self,
-        what: String,
-        value: &str,
-        set: impl Fn(&mut SoundGraph, &str) + 'static,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(document) = self.document(cx) else {
-            return div().into_any_element();
-        };
-        let enabled = document.read(cx).can_edit();
-        let set = Document::on_text(&document, what.clone(), set);
-        self.fields.name(what, value, enabled, set, window, cx)
-    }
-
-    /// A switch or a button that changes the node called `id`.
-    fn change(
-        &self,
-        id: &str,
-        what: &str,
-        cx: &App,
-        change: impl Fn(&mut Kind) + 'static,
-    ) -> impl Fn(&mut App) + 'static {
-        let (document, id, what) = (
-            self.document(cx),
-            id.to_owned(),
-            format!("node.{id}.{what}"),
-        );
-        move |cx| {
-            if let Some(document) = &document {
-                document.update(cx, |document, cx| {
-                    document.edit(what.clone(), cx, |graph| {
-                        if let Some(node) = graph.nodes.get_mut(&id) {
-                            change(&mut node.kind);
-                        }
-                    });
-                });
-            }
-        }
-    }
-
     fn toggle(
         &self,
         id: &str,
@@ -175,13 +103,14 @@ impl PropertiesPanel {
         cx: &App,
         set: fn(&mut Kind, bool),
     ) -> AnyElement {
-        let change = self.change(id, what, cx, move |kind| set(kind, !on));
-        Switch::new(SharedString::from(format!("{id}.{what}")))
-            .checked(on)
-            .small()
-            .label(t!(label).to_string())
-            .on_click(move |_, _, cx| change(cx))
-            .into_any_element()
+        let node = id.to_owned();
+        let set = move |graph: &mut SoundGraph, on| {
+            if let Some(node) = graph.nodes.get_mut(&node) {
+                set(&mut node.kind, on);
+            }
+        };
+        self.form
+            .toggle(format!("node.{id}.{what}"), label, on, set, cx)
     }
 
     fn button(
@@ -193,17 +122,14 @@ impl PropertiesPanel {
         cx: &App,
         change: impl Fn(&mut Kind) + 'static,
     ) -> Button {
-        let enabled = self
-            .document(cx)
-            .is_some_and(|document| document.read(cx).can_edit());
-        let act = self.change(id, what, cx, change);
-        Button::new(SharedString::from(format!("{id}.{what}")))
-            .icon(icon)
-            .ghost()
-            .xsmall()
-            .disabled(!enabled)
-            .tooltip(t!(tip).to_string())
-            .on_click(move |_, _, cx| act(cx))
+        let node = id.to_owned();
+        let change = move |graph: &mut SoundGraph| {
+            if let Some(node) = graph.nodes.get_mut(&node) {
+                change(&mut node.kind);
+            }
+        };
+        let what = format!("node.{id}.{what}");
+        self.form.button(what, icon, tip, change, cx)
     }
 
     /// Volume and pitch of a sound.
@@ -281,7 +207,7 @@ impl PropertiesPanel {
         let missing = engine.iter().filter(fits);
         let missing = missing.filter(|p| graph.parameter(&p.name).is_none());
         let offered: Vec<Parameter> = own.chain(missing.cloned()).collect();
-        let (document, id) = (self.document(cx), id.to_owned());
+        let (document, id) = (self.form.document.clone(), id.to_owned());
         let shown = if now.trim().is_empty() {
             t!("Audio.Graph.Choose").to_string()
         } else {
@@ -301,9 +227,6 @@ impl PropertiesPanel {
                     let item = PopupMenuItem::new(parameter.name.clone())
                         .checked(key(&parameter.name) == current);
                     menu.item(item.on_click(move |_, _, cx| {
-                        let Some(document) = &document else {
-                            return;
-                        };
                         document.update(cx, |document, cx| {
                             document.edit(format!("node.{id}.by"), cx, |graph| {
                                 if graph.parameter(&parameter.name).is_none() {
@@ -317,7 +240,7 @@ impl PropertiesPanel {
                     }))
                 })
             });
-        Self::row(t!("Audio.Graph.Follows").to_string(), picker, cx).into_any_element()
+        row(t!("Audio.Graph.Follows").to_string(), picker, cx)
     }
 
     /// One of the branches or points of a node, with a button that takes it
@@ -500,15 +423,15 @@ impl PropertiesPanel {
                 text.clone_into(&mut branch.is);
             }
         };
-        let control = match (choices, self.document(cx)) {
-            (Some(choices), Some(document)) if !choices.is_empty() => {
-                let enabled = document.read(cx).can_edit();
-                let set = Document::on_text(&document, what.clone(), set);
+        let control = match choices {
+            Some(choices) if !choices.is_empty() => {
+                let enabled = self.form.can_edit(cx);
+                let set = Document::on_text(&self.form.document, what.clone(), set);
                 choice(what, is, choices.clone(), enabled, set)
             }
-            _ => self.text(what, is, set, window, cx),
+            _ => self.form.text(what, is, set, window, cx),
         };
-        Self::row(t!("Audio.Graph.When").to_string(), control, cx).into_any_element()
+        row(t!("Audio.Graph.When").to_string(), control, cx)
     }
 
     /// The points of a curve: what the volume and the pitch are where.
@@ -605,20 +528,15 @@ impl PropertiesPanel {
                 pitch,
                 looping,
             } => {
-                let mut settings = Vec::new();
-                if let Some(document) = self.document(cx) {
-                    let (what, node) = (format!("node.{id}.file"), id.to_owned());
-                    let enabled = document.read(cx).can_edit();
-                    let set = Document::on_text(&document, what.clone(), move |graph, path| {
-                        let node = graph.nodes.get_mut(&node);
-                        if let Some(Kind::File { file, .. }) = node.map(|node| &mut node.kind) {
-                            path.clone_into(file);
-                        }
-                    });
-                    let picker = self.fields.recording(what, file, enabled, set, window, cx);
-                    let label = t!("Audio.Graph.File").to_string();
-                    settings.push(Self::row(label, picker, cx).into_any_element());
-                }
+                let (what, node) = (format!("node.{id}.file"), id.to_owned());
+                let set = move |graph: &mut SoundGraph, path: &str| {
+                    let node = graph.nodes.get_mut(&node);
+                    if let Some(Kind::File { file, .. }) = node.map(|node| &mut node.kind) {
+                        path.clone_into(file);
+                    }
+                };
+                let picker = self.form.recording(what, file, set, window, cx);
+                let mut settings = vec![row(t!("Audio.Graph.File").to_string(), picker, cx)];
                 settings.extend(self.tune(id, [*volume, *pitch], window, cx));
                 settings.push(self.toggle(
                     id,
@@ -715,13 +633,7 @@ impl PropertiesPanel {
                     }),
                 };
                 let mut settings = vec![self.setting(id, times, window, cx)];
-                settings.push(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(t!("Audio.Graph.GapAbout").to_string())
-                        .into_any_element(),
-                );
+                settings.push(about(t!("Audio.Graph.GapAbout").to_string(), cx));
                 settings.extend(self.span(id, "gap", WAIT, *gap, 0, window, cx));
                 settings
             }
@@ -734,7 +646,7 @@ impl PropertiesPanel {
             .xsmall()
             .tooltip(t!("Audio.Graph.PlayNode").to_string())
             .on_click(move |_, _, cx| {
-                let _ = of.update(cx, |panel, cx| panel.play(Some(node.clone()), cx));
+                let _ = of.update(cx, |panel, cx| panel.play_from(Some(node.clone()), cx));
             });
         group(words::title(kind))
             .child(
@@ -754,138 +666,8 @@ impl PropertiesPanel {
             .children(settings)
     }
 
-    fn parameter(
-        &mut self,
-        at: usize,
-        graph: &SoundGraph,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let Some(parameter) = graph.parameters.get(at) else {
-            return div();
-        };
-        let what = |field: &str| format!("parameter.{at}.{field}");
-        let rename = move |graph: &mut SoundGraph, name: &str| {
-            // Another's name would join the two.
-            if graph.parameter(name).is_none_or(|there| there == at) {
-                graph.rename_parameter(at, name);
-            }
-        };
-        let name = self.text(what("name"), &parameter.name, rename, window, cx);
-        let mut settings =
-            vec![Self::row(t!("Audio.Graph.Name").to_string(), name, cx).into_any_element()];
-        match &parameter.value {
-            Value::Number(value) => {
-                let shown = tried_range(parameter);
-                let field = format!("value.{}.{}", shown.min, shown.max);
-                settings.push(self.number(
-                    what(&field),
-                    "Audio.Graph.Usually",
-                    shown,
-                    *value,
-                    move |graph, value| {
-                        if let Some(parameter) = graph.parameters.get_mut(at) {
-                            parameter.value = Value::Number(value);
-                        }
-                    },
-                    window,
-                    cx,
-                ));
-                let ends = [(0, "Audio.Graph.From"), (1, "Audio.Graph.To")];
-                let held = parameter.range.unwrap_or([0.0, 1.0]);
-                for (end, label) in ends {
-                    settings.push(self.number(
-                        what(&format!("range.{end}")),
-                        label,
-                        fields::FREE,
-                        held[end],
-                        move |graph, value| {
-                            if let Some(parameter) = graph.parameters.get_mut(at) {
-                                parameter.range.get_or_insert([0.0, 1.0])[end] = value;
-                            }
-                        },
-                        window,
-                        cx,
-                    ));
-                }
-                settings.push(self.number(
-                    what("smooth"),
-                    "Audio.Graph.Smooth",
-                    SMOOTH,
-                    parameter.smooth,
-                    move |graph, value| {
-                        if let Some(parameter) = graph.parameters.get_mut(at) {
-                            parameter.smooth = value;
-                        }
-                    },
-                    window,
-                    cx,
-                ));
-            }
-            Value::Text(value) => {
-                let set = move |graph: &mut SoundGraph, text: &str| {
-                    if let Some(parameter) = graph.parameters.get_mut(at) {
-                        parameter.value = Value::Text(text.to_owned());
-                    }
-                };
-                let usually = self.text(what("value"), value, set, window, cx);
-                let label = t!("Audio.Graph.Usually").to_string();
-                settings.push(Self::row(label, usually, cx).into_any_element());
-                let set = move |graph: &mut SoundGraph, text: &str| {
-                    if let Some(parameter) = graph.parameters.get_mut(at) {
-                        let choices = text.split(',').map(str::trim);
-                        let choices = choices.filter(|choice| !choice.is_empty());
-                        parameter.choices = choices.map(str::to_owned).collect();
-                    }
-                };
-                let now = parameter.choices.join(", ");
-                let choices = self.text(what("choices"), &now, set, window, cx);
-                let label = t!("Audio.Graph.Choices").to_string();
-                settings.push(Self::row(label, choices, cx).into_any_element());
-            }
-        }
-        let known = key(&parameter.name);
-        let is_engine = edit::of_the_engine().iter().any(|p| p.name == known);
-        let about = if is_engine {
-            t!("Audio.Graph.FromEngine")
-        } else {
-            t!("Audio.Graph.FromGame")
-        };
-        let document = self.document(cx);
-        let enabled = document.as_ref().is_some_and(|d| d.read(cx).can_edit());
-        group(parameter.name.clone())
-            .child(
-                div()
-                    .pb_2()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(about.to_string()),
-            )
-            .children(settings)
-            .child(
-                h_flex().pt_2().child(
-                    Button::new("remove-parameter")
-                        .debug_selector(|| "remove-parameter".to_owned())
-                        .icon(IconName::Trash)
-                        .label(t!("Audio.Graph.Remove").to_string())
-                        .ghost()
-                        .small()
-                        .disabled(!enabled)
-                        .when_some(document, |button, document| {
-                            button.on_click(move |_, _, cx| {
-                                document.update(cx, |document, cx| {
-                                    document.edit("parameter.remove", cx, |graph| {
-                                        graph.parameters.remove(at);
-                                    });
-                                });
-                            })
-                        }),
-                ),
-            )
-    }
-
     fn output(&mut self, graph: &SoundGraph, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let volume = self.number(
+        let volume = self.form.number(
             "output.volume".into(),
             "Audio.Graph.Volume",
             fields::VOLUME,
@@ -895,13 +677,7 @@ impl PropertiesPanel {
             cx,
         );
         group(words::output())
-            .child(
-                div()
-                    .pb_2()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t!("Audio.Graph.OutputAbout").to_string()),
-            )
+            .child(about(t!("Audio.Graph.OutputAbout").to_string(), cx))
             .child(volume)
     }
 }
@@ -930,7 +706,7 @@ impl Render for PropertiesPanel {
         let shown = match &selected {
             Selected::Output => self.output(&graph, window, cx),
             Selected::Node(id) => self.node(id, &graph, window, cx),
-            Selected::Parameter(at) => self.parameter(*at, &graph, window, cx),
+            Selected::Parameter(at) => self.form.parameter(*at, window, cx),
         };
         let color = cx.theme().warning;
         v_flex()
