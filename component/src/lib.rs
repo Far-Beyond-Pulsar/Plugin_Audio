@@ -12,7 +12,8 @@
 //! - What plays and why it is not heard ([`live`]), for the editor.
 //! - The project's audio settings ([`settings`]).
 //! - The editor's speaker icons ([`icons`]), one image per kind of source.
-//! - The hearing model ([`spatial`]).
+//! - The hearing model ([`spatial`]), and what walls and the place around
+//!   the listener do to a sound (`space`, found by the `audio_space` crate).
 //!
 //! Playback itself is the `audio_mixer` crate's. The plugin's root crate
 //! (`audio_plugin`) submits the classes, the functions and the system.
@@ -29,6 +30,8 @@ pub mod mixer;
 mod mixing;
 pub mod natives;
 pub mod settings;
+#[cfg(feature = "playback")]
+mod space;
 #[cfg(feature = "playback")]
 pub mod spatial;
 #[cfg(feature = "playback")]

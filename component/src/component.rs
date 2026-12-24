@@ -64,6 +64,9 @@ pub struct AudioSourceComponent {
     /// Silent from this distance on (metres).
     #[property(min = 0.02, max = 100000.0, step = 0.5, category = "Falloff")]
     pub max_distance: f32,
+    /// Heard as if no wall were in between.
+    #[property(category = "Falloff")]
+    pub ignores_walls: bool,
 }
 
 impl Default for AudioSourceComponent {
@@ -79,6 +82,7 @@ impl Default for AudioSourceComponent {
             priority: 1.0,
             min_distance: 2.0,
             max_distance: 30.0,
+            ignores_walls: false,
         }
     }
 }
@@ -248,6 +252,8 @@ pub enum Place {
         position: [f64; 3],
         min_distance: f32,
         max_distance: f32,
+        /// It is heard as if nothing were in between.
+        ignores_walls: bool,
     },
     /// A zone around a world position; `radius` 0 is everywhere.
     Zone {
@@ -437,6 +443,7 @@ impl AudioSourceComponent {
                 position: position_of(world, instance),
                 min_distance: self.min_distance,
                 max_distance: self.max_distance,
+                ignores_walls: self.ignores_walls,
             },
         }
     }

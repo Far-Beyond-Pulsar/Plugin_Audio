@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::desk::Wave;
+use crate::room::{Air, AirControl, Muffle, Room};
 use crate::stream::StreamReader;
 use crate::{BLOCK, Clip, RATE};
 
@@ -47,6 +48,7 @@ pub(crate) fn store(bits: &AtomicU32, value: f32) {
 pub struct VoiceControl {
     left: AtomicU32,
     right: AtomicU32,
+    air: AirControl,
     pitch: AtomicU32,
     priority: AtomicU32,
     /// The bus it plays into, by its id.
@@ -65,6 +67,7 @@ impl VoiceControl {
         Arc::new(Self {
             left: AtomicU32::new(gain.left.to_bits()),
             right: AtomicU32::new(gain.right.to_bits()),
+            air: AirControl::default(),
             pitch: AtomicU32::new(pitch.to_bits()),
             priority: AtomicU32::new(priority.to_bits()),
             bus: AtomicU32::new(0),
@@ -86,6 +89,16 @@ impl VoiceControl {
             left: load(&self.left),
             right: load(&self.right),
         }
+    }
+
+    /// What is between the sound and the listener. Only a sound mixed to one
+    /// channel ([`Start::mono`]) or that has one is heard through it.
+    pub fn set_air(&self, air: Air) {
+        self.air.set(air);
+    }
+
+    pub fn air(&self) -> Air {
+        self.air.get()
     }
 
     pub fn set_pitch(&self, pitch: f32) {
@@ -120,7 +133,8 @@ impl VoiceControl {
 
     /// What the sound is ranked by when more are audible than are mixed.
     pub(crate) fn score(&self) -> f32 {
-        let score = self.gain().peak() * load(&self.priority);
+        let loud = self.gain().peak().max(self.air().room);
+        let score = loud * load(&self.priority);
         if score.is_finite() { score } else { 0.0 }
     }
 
@@ -226,6 +240,7 @@ pub struct Voice {
     /// Frames of the sound played; a loop counts on.
     position: f64,
     now: Moment,
+    muffle: Muffle,
     /// The bus it is in: one it is to change is left silent first.
     pub(crate) bus: u32,
     /// Chosen to be heard.
@@ -241,6 +256,7 @@ pub struct Voice {
 struct Moment {
     step: f64,
     gain: StereoGain,
+    air: Air,
     /// The fade in, and the fade out at a stop.
     fade: f32,
     /// Fades as the voice is heard or no more.
@@ -275,10 +291,12 @@ impl Voice {
             now: Moment {
                 step: 1.0,
                 gain: StereoGain::default(),
+                air: Air::CLEAR,
                 // A plain start begins at its level: its attack is the sound's.
                 fade: if start.fade_in > RAMP { 0.0 } else { 1.0 },
                 level: 0.0,
             },
+            muffle: Muffle::default(),
             bus: control.bus(),
             control,
             sound,
@@ -316,9 +334,15 @@ impl Voice {
         }
     }
 
-    /// Play one block, added to `mix` when the voice is heard.
-    pub(crate) fn play(&mut self, mix: &mut Wave, scratch: &mut Scratch) -> Step {
-        let step = self.advance(mix, scratch);
+    /// Play one block, added to `mix` when the voice is heard, and to `room`
+    /// as far as it fills it, at `bus` times its level.
+    pub(crate) fn play(
+        &mut self,
+        mix: &mut Wave,
+        (room, bus): (&mut Room, f32),
+        scratch: &mut Scratch,
+    ) -> Step {
+        let step = self.advance(mix, (room, bus), scratch);
         self.control
             .mixed
             .store(step == Step::Mixed, Ordering::Relaxed);
@@ -331,17 +355,30 @@ impl Voice {
         step
     }
 
-    fn advance(&mut self, mix: &mut Wave, scratch: &mut Scratch) -> Step {
+    fn advance(
+        &mut self,
+        mix: &mut Wave,
+        (room, bus): (&mut Room, f32),
+        scratch: &mut Scratch,
+    ) -> Step {
         let stopping = self.control.is_stopping();
         if !self.begun {
             // The first block has nothing to come from.
             self.now.step = f64::from(self.control.pitch());
             self.now.gain = self.control.gain();
+            self.now.air = self.control.air();
             self.now.level = if self.heard { 1.0 } else { 0.0 };
         }
         let from = self.now;
+        let air = self.control.air();
+        let glide = |now: f32, to: f32| approach(now, to, per_block(0.0));
         let to = Moment {
             step: f64::from(self.control.pitch()),
+            air: Air {
+                middle: glide(from.air.middle, air.middle),
+                high: glide(from.air.high, air.high),
+                room: glide(from.air.room, air.room),
+            },
             gain: StereoGain {
                 left: approach(from.gain.left, self.control.gain().left, per_block(0.0)),
                 right: approach(from.gain.right, self.control.gain().right, per_block(0.0)),
@@ -413,45 +450,52 @@ impl Voice {
                 *l = 0.5 * (*l + r);
             }
         }
-        let right: &[f32] = if channels == 2 && !self.start.mono {
-            right
+        let is_mono = channels != 2 || self.start.mono;
+        let offset = self.position - first as f64;
+        let bent = bend != 0.0 || to.step != 1.0 || offset != 1.0;
+        let [bent_left, bent_right] = &mut scratch.bent;
+        // The block as it is played. At its own speed a sound is not
+        // resampled.
+        let (left, right): (&mut [f32; BLOCK], &mut [f32; BLOCK]) = if bent {
+            let path = Path::new(offset, from.step, bend, count);
+            path.along(left, bent_left);
+            if !is_mono {
+                path.along(right, bent_right);
+            }
+            (bent_left, bent_right)
         } else {
-            left
+            (own_speed(left), own_speed(right))
         };
-        let gains = |ear: fn(StereoGain) -> f32| {
-            let start = ear(from.gain) * from.loudness();
-            let slope = (ear(to.gain) * to.loudness() - start) / BLOCK as f32;
+        let ramp = |start: f32, end: f32| {
+            let slope = (end - start) / BLOCK as f32;
             move |frame: usize| start + slope * frame as f32
         };
-        let gains = (gains(|g| g.left), gains(|g| g.right));
-        let offset = self.position - first as f64;
+        let ear = |ear: fn(StereoGain) -> f32| {
+            ramp(
+                ear(from.gain) * from.loudness(),
+                ear(to.gain) * to.loudness(),
+            )
+        };
+        if is_mono {
+            self.muffle.play(left, from.air, to.air);
+            let sent = [&from, &to].map(|m| m.air.room * m.loudness() * bus);
+            if sent != [0.0; 2] {
+                let gain = ramp(sent[0], sent[1]);
+                for (i, (out, sample)) in room.sent.iter_mut().zip(&*left).enumerate() {
+                    *out += sample * gain(i);
+                }
+                room.fed = true;
+            }
+        }
         let [mix_left, mix_right] = mix;
-        if bend == 0.0 && to.step == 1.0 && offset == 1.0 {
-            // At its own speed a sound is copied, not resampled.
-            for (i, (out, sample)) in mix_left.iter_mut().zip(&left[1..]).enumerate() {
-                *out += sample * gains.0(i);
-            }
-            for (i, (out, sample)) in mix_right.iter_mut().zip(&right[1..]).enumerate() {
-                *out += sample * gains.1(i);
-            }
-        } else {
-            let path = Path::new(offset, from.step, bend, count);
-            let (left, right) = if std::ptr::eq(left, right) {
-                path.along(left, &mut scratch.bent[0]);
-                let both = &scratch.bent[0];
-                (both, both)
-            } else {
-                let [bent_left, bent_right] = &mut scratch.bent;
-                path.along(left, bent_left);
-                path.along(right, bent_right);
-                (&*bent_left, &*bent_right)
-            };
-            for (i, (out, sample)) in mix_left.iter_mut().zip(left).enumerate() {
-                *out += sample * gains.0(i);
-            }
-            for (i, (out, sample)) in mix_right.iter_mut().zip(right).enumerate() {
-                *out += sample * gains.1(i);
-            }
+        let gain = ear(|g| g.left);
+        for (i, (out, sample)) in mix_left.iter_mut().zip(&*left).enumerate() {
+            *out += sample * gain(i);
+        }
+        let gain = ear(|g| g.right);
+        let right = if is_mono { left } else { right };
+        for (i, (out, sample)) in mix_right.iter_mut().zip(&*right).enumerate() {
+            *out += sample * gain(i);
         }
         self.dry = false;
         self.begun = true;
@@ -463,6 +507,14 @@ impl Voice {
             Step::Mixed
         }
     }
+}
+
+/// The block's samples among those that were read for it: all but the one
+/// before it and those after.
+fn own_speed(samples: &mut [f32]) -> &mut [f32; BLOCK] {
+    samples[1..]
+        .first_chunk_mut()
+        .expect("a block and more is read")
 }
 
 /// Where in a sound's samples each frame of a block falls when it is not

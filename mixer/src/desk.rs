@@ -453,6 +453,16 @@ impl Desk {
         self.strips[place].heard_at
     }
 
+    /// The amplitude sounds of the bus at `place` reach the first bus at.
+    pub(crate) fn level_at(&self, place: usize) -> f32 {
+        let first = self.strips[0].heard_at;
+        if place == 0 || first <= 0.0 {
+            1.0
+        } else {
+            self.strips[place].heard_at / first
+        }
+    }
+
     /// Where a sound of the bus at `place` adds itself. `add` says whether it
     /// did.
     pub(crate) fn feed<R>(&mut self, place: usize, add: impl FnOnce(&mut Wave) -> (R, bool)) -> R {
