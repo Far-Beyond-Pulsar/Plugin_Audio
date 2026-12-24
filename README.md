@@ -50,6 +50,40 @@ platforms ask for about -24 LUFS on a television), and under **Playing now** eve
 too far, muted, held by a mix, still loading, or crowded out by louder ones. A game with Rust code of its own plays in a
 library with its own copy of the plugin, so the window neither shows nor changes what it plays.
 
+## Walls and places
+
+A positional sound is heard as it would reach the view: straight, or around corners and through doorways, from the last
+opening it comes by. Each corner makes it quieter and duller, and a little comes through the wall itself. The place the
+view is in echoes: how large it is, and how much of it is wall, doorway or sky, says how loud and for how long, so a hall
+rings and a field does not.
+
+What is solid comes from `pulsar_solids`: terrain, voxels and the colliders that stand still. Nothing is baked, so a wall
+that is dug away or built is heard within a fraction of a second.
+
+A door shuts its opening bit by bit as it swings or slides, and the sound goes by another one if that is near. Any thin
+thing on a body that moves is a door: a gate, a shutter, a wall that slides away. One that is a collider with no body is
+a wall that is built somewhere else each time, which is heard just as well and costs more.
+
+- Project settings, page **Spatial**: `Walls Block Sound` and `Reverb` (0 is none, 1 is natural).
+- `Ignores Walls` on an Audio Source: it is heard as if nothing were in between.
+- **Playing now** says how much quieter the walls make each sound, and when nothing of one gets through.
+
+What a sound does not notice: posts, trunks and furniture up to 1.25 m wide, walls thinner than 12.5 cm where they fall
+between two columns of the grid, and a door in the middle of a long corridor with no frame around it. Not yet: walls of
+different materials, portals.
+
+- **`space/` (`audio_space`)** is the method, with no engine and no thread. The open space is cut into boxes, joined at
+  their openings, and one search goes out from the listener through every opening it sees and around every corner. What a
+  sound's way is, is then read off. See its `lib.rs` for the published work it follows. `tests/ways.rs` compares it with
+  the exact shortest ways through random rooms: of 1,945 sounds none is missed, and 95% come from within half a degree of
+  where they should. `src/shut.rs` compares what moves with the openings around it, so nothing is cut again for it.
+- **`component/src/space.rs`** reads the level around the listener (64 m) and searches it on a thread of its own
+  (`Pulsar-Audio-Space`), which rests three times as long as it works. The game takes the last answer and never waits.
+- **`mixer/src/room.rs`**: what makes a sound duller, and the one reverberation all sounds share.
+
+`cargo run --release -p audio_space --example cost` on that machine: 2 ms to cut a tile of 16 m, 6 ms to join 100 of
+them, 13 ms for a search through 400 rooms, 0.02 to 0.07 ms for each sound, and 3 ms to compare 4,000 things that move with the openings.
+
 ## How it plays
 
 - **`mixer/` (`audio_mixer`)**: the sounds that play and the thread that mixes them, on Quasar's processing. It allocates,
@@ -74,4 +108,7 @@ library with its own copy of the plugin, so the window neither shows nor changes
 Xeon at their own pitch, 7.5% when each has another. A third argument adds buses with every effect on: 6 of them cost
 about 1.5% more, 64 about 17%.
 
-Not yet: reverb, occlusion, sound cues.
+With `walls` as a fourth argument every sound is muffled and echoes: about 0.03% more for each, and 2.5% for the echo
+itself.
+
+Not yet: sound cues, sound for headphones and speakers around the listener.

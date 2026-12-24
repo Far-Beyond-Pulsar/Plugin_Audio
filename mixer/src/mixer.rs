@@ -19,6 +19,7 @@ use quasar_core::spsc::{SpscConsumer, SpscProducer, spsc_channel};
 use quasar_dsp::{AudioBuffer, OutputMeter, OutputSafety, OutputSafetyConfig};
 
 use crate::desk::{Desk, Wave};
+use crate::room::{Room, RoomControl};
 use crate::voice::{Scratch, Step, Voice};
 use crate::{BLOCK, RATE};
 
@@ -68,6 +69,7 @@ struct Shared {
     mixed: AtomicUsize,
     /// Share of a block's time its mixing took, as `f32` bits.
     load: AtomicU32,
+    room: RoomControl,
 }
 
 /// What the mixer is doing.
@@ -154,6 +156,13 @@ impl MixerHandle {
         self.shared.held.load(Ordering::Relaxed)
     }
 
+    /// How long sound stays in the room the listener is in: seconds until it
+    /// is 60 dB down, for low, middle and high pitches. How much of each
+    /// sound fills it is the sound's ([`Air::room`](crate::Air::room)).
+    pub fn set_room(&self, decay: [f32; 3]) {
+        self.shared.room.set_decay(decay);
+    }
+
     /// Mix at most this many sounds at once.
     pub fn set_most_heard(&self, count: usize) {
         self.shared.most_heard.store(count, Ordering::Relaxed);
@@ -183,6 +192,7 @@ pub struct Mixer {
     /// Audible sounds as (rank, index), to choose from.
     ranks: Vec<(f32, u32)>,
     mix: Wave,
+    room: Box<Room>,
     scratch: Box<Scratch>,
     limiter: OutputSafety,
     out: AudioBuffer,
@@ -202,6 +212,7 @@ impl Mixer {
             playing: AtomicUsize::new(0),
             mixed: AtomicUsize::new(0),
             load: AtomicU32::new(0),
+            room: RoomControl::default(),
         });
         let limiter = OutputSafety::new(
             RATE as f32,
@@ -233,6 +244,7 @@ impl Mixer {
             voices: Vec::with_capacity(most_playing),
             ranks: Vec::with_capacity(most_playing),
             mix: [[0.0; BLOCK]; 2],
+            room: Box::new(Room::new()),
             scratch: Box::default(),
             limiter,
             out: AudioBuffer::new(2, BLOCK as u16),
@@ -308,8 +320,9 @@ impl Mixer {
                 at += 1;
                 continue;
             }
+            let level = self.desk.level_at(place);
             let step = self.desk.feed(place, |wave| {
-                let step = voice.play(wave, &mut self.scratch);
+                let step = voice.play(wave, (&mut self.room, level), &mut self.scratch);
                 (step, step != Step::Unheard)
             });
             match step {
@@ -329,6 +342,10 @@ impl Mixer {
             }
             at += 1;
         }
+        self.desk.feed(0, |wave| {
+            let rings = self.room.play(&self.shared.room, wave);
+            ((), rings)
+        });
         self.mix = [[0.0; BLOCK]; 2];
         self.desk.mix(&mut self.mix);
         self.shared.mixed.store(mixed, Ordering::Relaxed);

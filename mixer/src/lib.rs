@@ -11,6 +11,8 @@
 //! - [`desk`]: the buses voices play into, saved mixes and ducking.
 //! - [`loudness`]: how loud it sounds, by the broadcast standard.
 //! - [`mixer`]: every voice, heard or not, into one stereo signal.
+//! - [`room`]: what is between a sound and the listener, and the room both
+//!   are in.
 //! - [`output`]: that signal at the device's rate, channels and buffer size.
 //!
 //! Sound processing itself is Quasar's.
@@ -21,6 +23,7 @@ pub mod desk;
 pub mod loudness;
 pub mod mixer;
 pub mod output;
+pub mod room;
 pub mod stream;
 pub mod voice;
 
@@ -31,6 +34,7 @@ pub use loudness::{Loudness, Reading};
 pub use mixer::{Mixer, MixerHandle, MixerStats};
 pub use output::Output;
 pub use quasar_core::spsc::SpscConsumer;
+pub use room::Air;
 pub use stream::{StreamFeeder, StreamStep, stream};
 pub use voice::{Sound, Start, StereoGain, Voice, VoiceControl};
 

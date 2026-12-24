@@ -111,6 +111,7 @@ fn play_sound_at() -> NativeFn {
                 position: position.0.as_dvec3().to_array(),
                 min_distance: usual.min_distance.min(radius),
                 max_distance: radius,
+                ignores_walls: false,
             };
             play(host, sound, looping, EFFECTS, place)
         },

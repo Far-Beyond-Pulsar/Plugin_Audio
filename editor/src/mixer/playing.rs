@@ -31,8 +31,13 @@ fn listed(shown: &Snapshot, only_silent: bool) -> Vec<usize> {
 }
 
 /// Why a sound is heard or not, in words.
-fn why(state: &State, most_heard: usize) -> String {
-    match state {
+fn why(sound: &PlayingSound, most_heard: usize) -> String {
+    match &sound.state {
+        State::Heard if sound.behind >= 1.0 => {
+            let behind = format!("{:.0}", sound.behind);
+            t!("Audio.Playing.HeardBehind", decibels = behind).to_string()
+        }
+        State::BehindWalls => t!("Audio.Playing.BehindWalls").to_string(),
         State::Heard => t!("Audio.Playing.Heard").to_string(),
         State::Loading => t!("Audio.Playing.Loading").to_string(),
         State::NoVolume => t!("Audio.Playing.NoVolume").to_string(),
@@ -147,7 +152,7 @@ fn sound_row(sound: &PlayingSound, most_heard: usize, cx: &App) -> Div {
         decibels(sound.level).into_any_element(),
         div()
             .text_color(color)
-            .child(why(&sound.state, most_heard))
+            .child(why(sound, most_heard))
             .into_any_element(),
     ])
 }
@@ -167,6 +172,7 @@ mod tests {
             looping: false,
             seconds: 0.0,
             level,
+            behind: 0.0,
             state,
         };
         let shown = Snapshot {
@@ -179,7 +185,7 @@ mod tests {
         };
         assert_eq!(listed(&shown, false), [2, 1, 0]);
         assert_eq!(listed(&shown, true), [2]);
-        let far = why(&shown.sounds[2].state, 64);
+        let far = why(&shown.sounds[2], 64);
         assert!(far.contains("80") && far.contains("50"), "{far}");
     }
 }

@@ -48,6 +48,10 @@ pub struct AudioConfig {
     /// Positional sources are placed left and right; off, they only fade
     /// with distance (mono output, or one-sided hearing).
     pub stereo_panning: bool,
+    /// Sounds go around walls and are duller through them.
+    pub walls: bool,
+    /// How much of the place they are in is heard: 1 is as it would be.
+    pub reverb: f32,
     /// Decoded sounds kept for reuse, in bytes; sounds no voice plays are
     /// dropped first.
     pub clip_cache_bytes: usize,
@@ -60,6 +64,8 @@ impl Default for AudioConfig {
             max_voices: 64,
             falloff: Falloff::Inverse,
             stereo_panning: true,
+            walls: true,
+            reverb: 1.0,
             clip_cache_bytes: 256 << 20,
         }
     }
@@ -93,6 +99,12 @@ impl AudioConfig {
             stereo_panning: get("stereo_panning")
                 .and_then(|v| v.as_bool().ok())
                 .unwrap_or(defaults.stereo_panning),
+            walls: get("walls")
+                .and_then(|v| v.as_bool().ok())
+                .unwrap_or(defaults.walls),
+            reverb: get("reverb")
+                .and_then(|v| v.as_float().ok())
+                .map_or(defaults.reverb, |v| v.clamp(0.0, 2.0) as f32),
             clip_cache_bytes: int("clip_cache_mb", defaults.clip_cache_bytes >> 20)
                 .saturating_mul(1 << 20),
         }
@@ -164,6 +176,34 @@ pub fn register(cfg: &'static ConfigManager) {
             .field_type(FieldType::Checkbox),
         )
         .setting(
+            "walls",
+            SchemaEntry::new(
+                "Positional sources are heard through doorways and around corners, duller and \
+                 from where the sound comes in, and only weakly through walls. Off, walls let \
+                 everything through. A source can be left out on its own",
+                defaults.walls,
+            )
+            .label("Walls Block Sound")
+            .page("Spatial")
+            .field_type(FieldType::Checkbox),
+        )
+        .setting(
+            "reverb",
+            SchemaEntry::new(
+                "How much positional sources echo in the place the view is in. Its size, its \
+                 walls and its openings say for how long. 1 is natural, 0 is none",
+                f64::from(defaults.reverb),
+            )
+            .label("Reverb")
+            .page("Spatial")
+            .field_type(FieldType::Slider {
+                min: 0.0,
+                max: 2.0,
+                step: 0.05,
+            })
+            .validator(Validator::float_range(0.0, 2.0)),
+        )
+        .setting(
             "max_voices",
             SchemaEntry::new(
                 "Most sounds heard at once: the loudest, counting their priority. The others \
@@ -213,6 +253,8 @@ mod tests {
             (MIXER, ConfigValue::String("audio/game.mixer".into())),
             ("falloff", ConfigValue::String("linear".into())),
             ("stereo_panning", ConfigValue::Bool(false)),
+            ("walls", ConfigValue::Bool(false)),
+            ("reverb", ConfigValue::Float(0.5)),
             ("max_voices", ConfigValue::Int(16)),
             ("clip_cache_mb", ConfigValue::Int(64)),
         ] {

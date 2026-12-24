@@ -15,6 +15,8 @@ default = ["gpu", "playback"]
 # server has no ears and builds without it: what asks for a sound asks nobody.
 playback = [
     "dep:audio_mixer",
+    "dep:audio_space",
+    "dep:pulsar_solids",
     "dep:cpal",
     "dep:editor_task_queue",
     "dep:profiling",
@@ -57,6 +59,9 @@ pulsar_script_vm = { workspace = true }
 glam = { workspace = true }
 # Playback: decoding, streaming and mixing.
 audio_mixer = { workspace = true, optional = true }
+# How sound gets around what is solid, and what is.
+audio_space = { workspace = true, optional = true }
+pulsar_solids = { workspace = true, optional = true }
 # The output device.
 cpal = { version = "0.16", optional = true }
 # The editor's speaker icons: their rows and the join that places them.
@@ -73,6 +78,8 @@ serde_json = { workspace = true }
 toml = { workspace = true }
 
 [dev-dependencies]
+# A level's walls, given as a plugin gives them.
+inventory = { workspace = true }
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
 

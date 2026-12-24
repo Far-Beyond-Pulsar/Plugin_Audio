@@ -11,8 +11,9 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Instant;
 
-use audio_mixer::{MixerStats, Start, StereoGain, VoiceControl};
+use audio_mixer::{Air, MixerStats, Start, StereoGain, VoiceControl};
 use pulsar_component_lifecycle::{ActorCx, WorldActor};
 use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Entity, World};
@@ -24,23 +25,34 @@ use crate::engine::{AudioEngine, Listening, PlayCommand};
 use crate::live::{self, LiveSession, PlayingSound, Snapshot};
 use crate::mixing::Mixing;
 use crate::settings::AudioConfig;
+use crate::space::{self, Space, Way};
 use crate::spatial::{distance, positional_gain, zone_level};
 
 struct Playing {
+    /// Unlike any other's of the session.
+    id: u64,
     player: Player,
     control: Arc<VoiceControl>,
     sound: Sound,
+    way: Way,
 }
 
 /// One session's audio.
 struct AudioSession {
     engine: AudioEngine,
+    listening: Listening,
     /// The project's mix, re-read when `settings` reports a change.
     config: AudioConfig,
     settings: Watch,
     mixing: Mixing,
     live: Arc<LiveSession>,
     playing: Vec<Playing>,
+    last_id: u64,
+    /// While the project's sounds go around walls or echo.
+    space: Option<Space>,
+    /// How loud the place the listener is in echoes ([`audio_space::Place::fill`]).
+    fill: f32,
+    last_tick: Instant,
     /// Sources whose play-on-start has been taken.
     started: HashSet<Entity>,
     /// Sources that began or were written since the last tick.
@@ -49,31 +61,72 @@ struct AudioSession {
     ended: Vec<Entity>,
 }
 
-/// What `sound` is heard as from `listener`, before its bus.
-fn gain(config: &AudioConfig, listener: Option<&ViewPose>, sound: &Sound) -> StereoGain {
-    let volume = sound.volume;
-    match sound.place {
-        Place::Screen => StereoGain::centred(volume),
-        Place::Point {
-            position,
-            min_distance,
-            max_distance,
-        } => positional_gain(
-            listener,
-            position,
-            volume,
-            min_distance,
-            max_distance,
-            config,
-        ),
-        Place::Zone {
-            position,
-            radius,
-            fade,
-        } => {
-            let distance = listener.map_or(0.0, |l| distance(l, position));
-            StereoGain::centred(volume * zone_level(distance, radius, fade))
-        }
+/// How loud a place echoes against its sounds, at the setting of 1: what is
+/// recorded has some of its own.
+const ECHO: f32 = 0.7;
+/// Seconds in which one place's echo turns into the next one's.
+const NEXT_PLACE: f32 = 0.3;
+
+/// Where sounds are heard from in a tick.
+struct Ears<'a> {
+    config: &'a AudioConfig,
+    listener: Option<&'a ViewPose>,
+    space: Option<&'a mut Space>,
+    fill: f32,
+    /// Since the last tick.
+    seconds: f32,
+}
+
+impl Ears<'_> {
+    /// Set how `playing` is heard, before its bus.
+    fn hear(&mut self, playing: &mut Playing) {
+        let volume = playing.sound.volume;
+        let (gain, air) = match playing.sound.place {
+            Place::Screen => (StereoGain::centred(volume), Air::CLEAR),
+            Place::Zone {
+                position,
+                radius,
+                fade,
+            } => {
+                let distance = self.listener.map_or(0.0, |l| distance(l, position));
+                let level = volume * zone_level(distance, radius, fade);
+                (StereoGain::centred(level), Air::CLEAR)
+            }
+            Place::Point {
+                position,
+                min_distance,
+                max_distance,
+                ignores_walls,
+            } => {
+                let gain = |position, volume| {
+                    let (min, max) = (min_distance, max_distance);
+                    positional_gain(self.listener, position, volume, min, max, self.config)
+                };
+                match (&mut self.space, self.listener) {
+                    (Some(space), Some(listener))
+                        if distance(listener, position) < max_distance =>
+                    {
+                        let heard = if self.config.walls && !ignores_walls {
+                            space.heard(playing.id, position)
+                        } else {
+                            audio_space::Heard::clear(position)
+                        };
+                        let way = &mut playing.way;
+                        let (from, loss) = way.follow(heard, listener.position, self.seconds);
+                        // The echo is as loud all through a place, up to
+                        // where the sound itself ends.
+                        let far = distance(listener, from) / max_distance.max(0.01);
+                        let echo = (self.fill * min_distance).min(1.0) * (1.0 - far * far).max(0.0);
+                        let room = volume * echo * ECHO * self.config.reverb;
+                        let (level, air) = space::air(loss, room);
+                        (gain(from, volume * level), air)
+                    }
+                    _ => (gain(position, volume), Air::CLEAR),
+                }
+            }
+        };
+        playing.control.set_gain(gain);
+        playing.control.set_air(air);
     }
 }
 
@@ -100,6 +153,7 @@ impl AudioSession {
         Self {
             live: LiveSession::new(engine.mixer().clone()),
             engine,
+            listening,
             mixing: Mixing::new(),
             config: AudioConfig::default(),
             settings: Watch::new(
@@ -107,6 +161,10 @@ impl AudioSession {
                 crate::settings::OWNER,
             ),
             playing: Vec::new(),
+            last_id: 0,
+            space: None,
+            fill: 0.0,
+            last_tick: Instant::now(),
             started: HashSet::new(),
             changed: Vec::new(),
             ended: Vec::new(),
@@ -132,12 +190,16 @@ impl AudioSession {
             self.mixing.want(wanted);
         }
         self.engine.tick();
+        let seconds = self.last_tick.elapsed().as_secs_f32();
+        self.last_tick = Instant::now();
+        self.enter_place(seconds);
         self.take_ended();
         self.take_changed(world, listener);
         for request in requests {
             self.take_request(request, listener);
         }
-        let ended = self.follow(world, listener);
+        let ended = self.follow(world, listener, seconds);
+        self.tell_space(world, listener);
         crate::component::ended(world, &ended);
         if self.live.is_watched() {
             self.live.tell(self.snapshot(world, listener));
@@ -167,6 +229,7 @@ impl AudioSession {
                 looping: sound.looping,
                 seconds: control.seconds(),
                 level,
+                behind: playing.way.behind(),
                 state,
             }
         });
@@ -184,16 +247,68 @@ impl AudioSession {
         }
     }
 
+    /// Take what was found of the space around the listener.
+    fn enter_place(&mut self, seconds: f32) {
+        let is_wanted = self.config.walls || self.config.reverb > 0.0;
+        if !is_wanted || self.listening == Listening::Nobody {
+            self.space = None;
+            self.fill = 0.0;
+            return;
+        }
+        let space = self.space.get_or_insert_with(Space::start);
+        space.take();
+        let place = space.place();
+        self.fill += (place.fill() - self.fill) * (1.0 - (-seconds / NEXT_PLACE).exp());
+        self.engine.mixer().set_room(place.decay());
+    }
+
+    /// Say where the listener and the sounds are now.
+    fn tell_space(&mut self, world: &World, listener: Option<&ViewPose>) {
+        let (Some(space), Some(listener)) = (&mut self.space, listener) else {
+            return;
+        };
+        let walls = self.config.walls;
+        let sounds = self
+            .playing
+            .iter()
+            .filter_map(|playing| match playing.sound.place {
+                Place::Point {
+                    position,
+                    max_distance,
+                    ignores_walls: false,
+                    ..
+                } if walls && distance(listener, position) < max_distance => {
+                    Some((playing.id, position))
+                }
+                _ => None,
+            });
+        space.tell(world, listener.position, sounds.collect());
+    }
+
     fn start(&mut self, player: Player, sound: Sound, listener: Option<&ViewPose>) {
-        let control = VoiceControl::new(
-            gain(&self.config, listener, &sound),
-            sound.pitch,
-            sound.priority,
-        );
+        let control = VoiceControl::new(StereoGain::default(), sound.pitch, sound.priority);
         control.set_bus(self.mixing.id(&sound.bus));
+        self.last_id += 1;
+        let mut playing = Playing {
+            id: self.last_id,
+            player,
+            control,
+            sound,
+            way: Way::default(),
+        };
+        let mut ears = Ears {
+            config: &self.config,
+            listener,
+            space: self.space.as_mut(),
+            fill: self.fill,
+            seconds: 0.0,
+        };
+        // As it is heard from its first sample on.
+        ears.hear(&mut playing);
+        let sound = &playing.sound;
         self.engine.play(PlayCommand {
             asset: sound.asset.clone(),
-            control: Arc::clone(&control),
+            control: Arc::clone(&playing.control),
             start: Start {
                 looping: sound.looping,
                 mono: matches!(sound.place, Place::Point { .. }),
@@ -201,11 +316,7 @@ impl AudioSession {
                 from: 0.0,
             },
         });
-        self.playing.push(Playing {
-            player,
-            control,
-            sound,
-        });
+        self.playing.push(playing);
     }
 
     fn stop(&mut self, player: Player, fade: f32) {
@@ -321,8 +432,15 @@ impl AudioSession {
 
     /// Every playing sound from where its object and the view are now.
     /// Returns the handles whose sounds have ended.
-    fn follow(&mut self, world: &World, listener: Option<&ViewPose>) -> Vec<i64> {
+    fn follow(&mut self, world: &World, listener: Option<&ViewPose>, seconds: f32) -> Vec<i64> {
         let mut ended = Vec::new();
+        let mut ears = Ears {
+            config: &self.config,
+            listener,
+            space: self.space.as_mut(),
+            fill: self.fill,
+            seconds,
+        };
         self.playing.retain_mut(|playing| {
             if playing.control.is_finished() {
                 if let Player::Handle(handle) = playing.player {
@@ -337,9 +455,7 @@ impl AudioSession {
             {
                 *position = position_of(world, instance);
             }
-            playing
-                .control
-                .set_gain(gain(&self.config, listener, &playing.sound));
+            ears.hear(playing);
             true
         });
         ended
@@ -463,7 +579,13 @@ pub fn update(ctx: &mut SystemContext<'_>) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use audio_mixer::BLOCK;
+    use pulsar_solids::{
+        ChangeLog, ColumnArea, Mover, PlacedSource, Region, SolidColumns, SolidSource,
+        SolidsRegistration,
+    };
 
     use super::*;
     use crate::engine::tests::{tone, until};
@@ -534,6 +656,7 @@ mod tests {
             position: [f64::from(n) * 10.0, 0.0, 0.0],
             min_distance: 2.0,
             max_distance: 60.0,
+            ignores_walls: false,
         };
         let loops: Vec<i64> = (0..200)
             .map(|n| game.play(&asset, 1.0, true, place(n)))
@@ -564,6 +687,7 @@ mod tests {
             position: [5.0, 0.0, 0.0],
             min_distance: 2.0,
             max_distance: 30.0,
+            ignores_walls: false,
         };
         let handle = game.play(&asset, 1.0, false, right);
         let mut loudest = [0.0f32; 2];
@@ -686,6 +810,174 @@ mod tests {
         assert!(level(&mut game) > 0.01);
     }
 
+    /// Walls that stand in the scene, as a terrain or a collider gives them.
+    struct Walls(Arc<WallSource>);
+
+    #[derive(Default)]
+    struct WallSource {
+        /// Lowest and highest corner of each block, over ground at 0.
+        blocks: Mutex<(Vec<[[f64; 3]; 2]>, ChangeLog)>,
+        doors: Mutex<Vec<Mover>>,
+    }
+
+    impl WallSource {
+        fn set(&self, blocks: Vec<[[f64; 3]; 2]>) {
+            let mut state = self.blocks.lock().unwrap();
+            state.0 = blocks;
+            state.1.push(Region::EVERYWHERE);
+        }
+    }
+
+    impl SolidSource for WallSource {
+        fn columns(&self, area: &ColumnArea, out: &mut SolidColumns) -> bool {
+            let blocks = self.blocks.lock().unwrap().0.clone();
+            for (column, [x, z]) in area.centres() {
+                out.add(column, f64::NEG_INFINITY, 0.0);
+                for [min, max] in &blocks {
+                    if (min[0]..max[0]).contains(&x) && (min[2]..max[2]).contains(&z) {
+                        out.add(column, min[1], max[1]);
+                    }
+                }
+            }
+            true
+        }
+
+        fn changes(&self, cursor: u64, out: &mut Vec<Region>) -> u64 {
+            self.blocks.lock().unwrap().1.since(cursor, out)
+        }
+
+        fn movers(&self, region: &Region, out: &mut Vec<Mover>) {
+            let doors = self.doors.lock().unwrap();
+            out.extend(doors.iter().filter(|door| door.bounds().meets(region)));
+        }
+    }
+
+    inventory::submit! {
+        SolidsRegistration {
+            origin: env!("CARGO_PKG_NAME"),
+            name: "test.walls",
+            sources: |world, out| {
+                out.extend(world.query::<&Walls>().map(|(entity, walls)| PlacedSource {
+                    id: entity.bits(),
+                    source: walls.0.clone(),
+                }));
+            },
+        }
+    }
+
+    /// The level, whole: what goes on in the background is waited for.
+    fn settled(game: &mut Game, what: &str, done: impl Fn(f32, f32) -> bool) -> (f32, f32) {
+        let mut ears = (0.0, 0.0);
+        until(what, || {
+            let heard = game.tick();
+            ears = heard.iter().fold((0.0f32, 0.0f32), |most, [l, r]| {
+                (most.0.max(l.abs()), most.1.max(r.abs()))
+            });
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            done(ears.0, ears.1)
+        });
+        ears
+    }
+
+    #[test]
+    fn a_sound_behind_a_wall_comes_through_the_doorway() {
+        let dir = tempfile::tempdir().unwrap();
+        let asset = tone(dir.path(), "hum.wav", 0.5);
+        let mut game = Game::new();
+        game.session.config.reverb = 0.0;
+        game.session.settings.take();
+        // The view is at the origin and looks along -z: +x is on the right.
+        // The sound is straight ahead, and a wall comes between them with a
+        // doorway far to the right.
+        let walls = Arc::new(WallSource::default());
+        let entity = game.world.spawn();
+        game.world.insert(entity, Walls(Arc::clone(&walls)));
+        game.listener.position = [0.0, 1.6, 0.0];
+        let ahead = Place::Point {
+            position: [0.0, 1.6, -4.0],
+            min_distance: 2.0,
+            max_distance: 60.0,
+            ignores_walls: false,
+        };
+        game.play(&asset, 1.0, true, ahead);
+        let open = settled(&mut game, "it is heard", |l, r| {
+            l > 0.1 && (l - r).abs() < 0.01
+        });
+
+        let wall = |from: f64, to: f64| [[from, 0.0, -2.25], [to, 6.0, -2.0]];
+        let ceiling = [[-40.0, 6.0, -40.0], [40.0, 7.0, 40.0]];
+        walls.set(vec![wall(-40.0, 5.0), wall(6.5, 40.0), ceiling]);
+        settled(&mut game, "it comes by the doorway", |l, r| r > 2.0 * l);
+        // It glides there.
+        (0..80).for_each(|_| _ = settled(&mut game, "it goes on", |_, _| true));
+        let (left, right) = settled(&mut game, "it goes on", |_, _| true);
+        assert!(right < 0.6 * open.1, "{left} {right}, {open:?} before");
+
+        // A door shuts the doorway.
+        *walls.doors.lock().unwrap() = vec![Mover {
+            centre: [5.75, 3.0, -2.1].into(),
+            half: [
+                glam::Vec3::X * 0.7,
+                glam::Vec3::Y * 3.0,
+                glam::Vec3::Z * 0.03,
+            ],
+        }];
+        settled(&mut game, "the door is shut", |_, r| r < 0.2 * right);
+        walls.doors.lock().unwrap().clear();
+        settled(&mut game, "it is open again", |_, r| r > 0.9 * right);
+
+        // Digging the wall away lets it through again at once.
+        walls.set(vec![ceiling]);
+        settled(&mut game, "the wall is gone", |l, r| {
+            (l - open.0).abs() < 0.01 && (r - open.1).abs() < 0.01
+        });
+    }
+
+    #[test]
+    fn a_room_echoes_and_a_field_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let asset = tone(dir.path(), "tick.wav", 0.05);
+        let ringing = |blocks: Vec<[[f64; 3]; 2]>| {
+            let mut game = Game::new();
+            let walls = Arc::new(WallSource::default());
+            walls.set(blocks);
+            let entity = game.world.spawn();
+            game.world.insert(entity, Walls(walls));
+            game.listener.position = [0.0, 1.6, 0.0];
+            let near = Place::Point {
+                position: [1.0, 1.6, 0.0],
+                min_distance: 2.0,
+                max_distance: 60.0,
+                ignores_walls: false,
+            };
+            // Long enough for the place to be known.
+            until("the place is known", || {
+                game.tick();
+                std::thread::sleep(std::time::Duration::from_millis(4));
+                let space = game.session.space.as_ref().unwrap();
+                space.place() != audio_space::Place::default()
+            });
+            (0..200).for_each(|_| {
+                game.tick();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            });
+            let tick = game.play(&asset, 1.0, false, near);
+            until("it ends", || {
+                game.tick();
+                !is_playing(&game.world, tick)
+            });
+            // A quarter of a second later.
+            (0..10).for_each(|_| _ = game.tick());
+            loudest(&game.tick())
+        };
+        let side = |x: f64| [[x, 0.0, -20.0], [x + 0.5, 8.0, 20.0]];
+        let end = |z: f64| [[-20.0, 0.0, z], [20.5, 8.0, z + 0.5]];
+        let roof = [[-20.0, 8.0, -20.0], [20.5, 9.0, 20.5]];
+        let hall = ringing(vec![side(-20.0), side(20.0), end(-20.0), end(20.0), roof]);
+        let field = ringing(vec![]);
+        assert!(hall > 1e-3 && field < 1e-5, "{hall}, {field}");
+    }
+
     /// Why each sound of a scene is not heard, in words the editor shows.
     #[test]
     fn a_silent_sound_says_why() {
@@ -702,6 +994,7 @@ mod tests {
             position: [40.0, 0.0, 0.0],
             min_distance: 2.0,
             max_distance: 30.0,
+            ignores_walls: false,
         };
         let loud = game.play(&asset, 1.0, true, Place::Screen);
         game.play(&asset, 0.5, true, Place::Screen);

@@ -68,6 +68,8 @@ pub struct PlayingSound {
     pub seconds: f64,
     /// How loud it is where the listener is, bus and all, in decibels.
     pub level: f32,
+    /// Decibels that what is in between takes from it.
+    pub behind: f32,
     pub state: State,
 }
 
@@ -81,6 +83,8 @@ pub enum State {
     NoVolume,
     /// Metres from the listener, and metres it is heard up to.
     OutOfRange(f32, f32),
+    /// It is near enough, but nothing of it gets through or around the walls.
+    BehindWalls,
     /// A saved mix holds the bus.
     BusPaused(String),
     /// This bus lets nothing through: it is muted, or its fader is down.
@@ -166,7 +170,11 @@ pub(crate) fn state(seen: &Seen<'_>, mixing: &Mixing) -> (f32, State) {
     } else if seen.sound.volume <= 0.0 {
         State::NoVolume
     } else if let Some((distance, reach)) = out_of_range(seen) {
-        State::OutOfRange(distance, reach)
+        if distance < reach {
+            State::BehindWalls
+        } else {
+            State::OutOfRange(distance, reach)
+        }
     } else if let Some(at) = path.iter().rev().find(silent) {
         State::BusSilent(name(*at))
     } else {

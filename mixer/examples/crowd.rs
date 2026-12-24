@@ -1,16 +1,17 @@
 //! What a crowded scene costs the device's thread: many looping sounds, the
 //! loudest of them mixed.
 //!
-//! `cargo run --release -p audio_mixer --example crowd [playing] [mixed] [buses]`
+//! `cargo run --release -p audio_mixer --example crowd [playing] [mixed] [buses] [walls]`
 //!
-//! Every bus filters, equalises and compresses what it holds.
+//! Every bus filters, equalises and compresses what it holds. With `walls` 1
+//! every sound comes through one, into a room.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use audio_mixer::{
-    BLOCK, Bus, BusControl, Clip, Compressor, Desk, Mixer, RATE, Range, Sound, Start, StereoGain,
-    Tone, Voice, VoiceControl,
+    Air, BLOCK, Bus, BusControl, Clip, Compressor, Desk, Mixer, RATE, Range, Sound, Start,
+    StereoGain, Tone, Voice, VoiceControl,
 };
 
 /// `count` buses in a chain of groups of four, each with all it can have.
@@ -44,6 +45,7 @@ fn main() {
     let playing: usize = args.next().unwrap_or(1000);
     let mixed: usize = args.next().unwrap_or(256);
     let buses: usize = args.next().unwrap_or(0);
+    let walls = args.next().unwrap_or(0) > 0;
 
     // A few seconds each of 32 different sounds, as a level shares them.
     let clips: Vec<Arc<Clip>> = (0..32)
@@ -71,6 +73,13 @@ fn main() {
                 1.0
             };
             let control = VoiceControl::new(gain, pitch, 1.0);
+            if walls {
+                control.set_air(Air {
+                    middle: 0.5,
+                    high: 0.4,
+                    room: 0.01,
+                });
+            }
             control.set_bus((n % buses.max(1)) as u32);
             controls.push(Arc::clone(&control));
             let start = Start {
