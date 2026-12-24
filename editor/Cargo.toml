@@ -6,7 +6,7 @@ publish = false
 description = "Audio (pulsar.audio): the tab a sound file opens in, and the mixer"
 
 [dependencies]
-audio_mixer = { workspace = true }
+quasar-audio = { workspace = true }
 # The engine a sound is heard through is the game's own.
 audio_component = { workspace = true, features = ["editor"] }
 editor_task_queue = { workspace = true }

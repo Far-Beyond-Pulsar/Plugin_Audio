@@ -13,15 +13,15 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-use audio_mixer::mixer::INAUDIBLE;
-use audio_mixer::{
-    Air, LATEST, MOST_THROWN, MixerStats, Placed, Stage, Start, Thrown, VoiceControl,
-};
 use pulsar_component_lifecycle::{ActorCx, WorldActor};
 use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Entity, World};
 use pulsar_settings::project::Watch;
 use pulsar_world_registry::{SessionKind, SessionScope, SystemContext, ViewPose};
+use quasar_audio::mixer::INAUDIBLE;
+use quasar_audio::{
+    Air, LATEST, MOST_THROWN, MixerStats, Placed, Stage, Start, Thrown, VoiceControl,
+};
 
 use crate::component::*;
 use crate::engine::{AudioEngine, Listening, PlayCommand};
@@ -58,7 +58,7 @@ struct AudioSession {
     last_id: u64,
     /// While the project's sounds go around walls or echo.
     space: Option<Space>,
-    /// How loud the place the listener is in echoes ([`audio_space::Place::fill`]).
+    /// How loud the place the listener is in echoes ([`quasar_space::Place::fill`]).
     fill: f32,
     /// What a sound's score has to be for its walls to be heard.
     important: f32,
@@ -183,7 +183,7 @@ impl Ears<'_> {
                         let heard = if self.config.walls && !ignores_walls {
                             space.heard(playing.id, position, way)
                         } else {
-                            audio_space::Heard::clear(position)
+                            quasar_space::Heard::clear(position)
                         };
                         let heard = way.follow(heard, listener.position, self.seconds);
                         let from = heard.from;
@@ -736,8 +736,8 @@ pub fn update(ctx: &mut SystemContext<'_>) {
 
 #[cfg(test)]
 mod tests {
-    use audio_mixer::BLOCK;
     use pulsar_solids::{Mover, Panel};
+    use quasar_audio::BLOCK;
 
     use super::*;
     use crate::engine::tests::{file, tone, until};
@@ -1332,7 +1332,7 @@ mod tests {
                 game.tick();
                 std::thread::sleep(std::time::Duration::from_millis(4));
                 let space = game.session.space.as_ref().unwrap();
-                space.place() != audio_space::Place::default()
+                space.place() != quasar_space::Place::default()
             });
             (0..200).for_each(|_| {
                 game.tick();

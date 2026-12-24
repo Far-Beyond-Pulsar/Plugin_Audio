@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Instant;
 
-use audio_mixer::{BusControl, MixControl, MixerHandle, MixerStats, desk};
 use pulsar_world_registry::ViewPose;
+use quasar_audio::{BusControl, MixControl, MixerHandle, MixerStats, desk};
 
 use crate::component::{Place, Sound};
 use crate::mixing::Mixing;
@@ -159,7 +159,7 @@ pub(crate) fn state(seen: &Seen<'_>, mixing: &Mixing) -> (f32, State) {
     {
         path.push(parent);
     }
-    let silent = |at: &&usize| mixing.bus(**at).heard_at() <= audio_mixer::mixer::INAUDIBLE;
+    let silent = |at: &&usize| mixing.bus(**at).heard_at() <= quasar_audio::mixer::INAUDIBLE;
     let bus = mixing.bus(at);
     let level = desk::decibels(seen.gain * bus.heard_at());
     let name = |at: usize| {
@@ -194,7 +194,7 @@ pub(crate) fn state(seen: &Seen<'_>, mixing: &Mixing) -> (f32, State) {
 }
 
 fn out_of_range(seen: &Seen<'_>) -> Option<(f32, f32)> {
-    if seen.gain > audio_mixer::mixer::INAUDIBLE {
+    if seen.gain > quasar_audio::mixer::INAUDIBLE {
         return None;
     }
     let (position, reach) = match seen.sound.place {

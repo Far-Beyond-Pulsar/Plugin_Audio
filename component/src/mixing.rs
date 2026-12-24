@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use audio_mixer::{Bus, BusControl, Change, Compressor, Desk, Duck, Mix, MixControl, Range, Tone};
+use quasar_audio::{Bus, BusControl, Change, Compressor, Desk, Duck, Mix, MixControl, Range, Tone};
 
 use crate::component::Wanted;
 use crate::mixer::{self, CompressorFile, MixerFile};

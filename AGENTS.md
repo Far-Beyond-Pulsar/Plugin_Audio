@@ -26,10 +26,14 @@ rather than copying rules here.
 | [Helio `docs/architecture/layered-rewrite.md`](https://github.com/Far-Beyond-Pulsar/Helio/blob/main/docs/architecture/layered-rewrite.md) | Layers, rules, buffer contracts, extension points |
 | Pulsar-Native `AGENTS.md`, `.agents/PLUGIN_SYSTEM.md`, `.agents/CRATES.md` | Plugin descriptors, the installed set, submodule pins |
 
+The mixer (`quasar-audio`) and how sound gets through a level (`quasar-space`) are
+[Quasar](https://github.com/Far-Beyond-Pulsar/Quasar)'s: change them there, with their tests, and move the revision in
+Pulsar-Native's `Cargo.toml`.
+
 ## Key commands (from the Pulsar-Native root)
 
 ```
-cargo test -p audio_space -p audio_mixer -p audio_component -p audio_plugin -p audio_editor
+cargo test -p audio_component -p audio_plugin -p audio_editor
 cargo test -p one_owner          every concept has one owner (scans this plugin)
 cargo test -p installed_plugins  the installed set and absent plugins
 ```

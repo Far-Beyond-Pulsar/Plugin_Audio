@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use audio_component::engine::{self, AudioEngine, Listening, PlayCommand};
-use audio_mixer::{Overview, Placed, SoundInfo, Start, VoiceControl};
 use editor_task_queue::{TaskDescription, TaskDuration};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
+use quasar_audio::{Overview, Placed, SoundInfo, Start, VoiceControl};
 use rust_i18n::t;
 use ui::button::{Button, ButtonVariants as _};
 use ui::dock::{Panel, PanelEvent};

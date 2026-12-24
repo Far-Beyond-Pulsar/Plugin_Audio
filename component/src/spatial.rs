@@ -1,12 +1,12 @@
 //! How loud a sound is where the listener is, and from which side of them it
 //! comes. What that is on speakers or headphones is the mixer's
-//! ([`audio_mixer::stage`]).
+//! ([`quasar_audio::stage`]).
 //!
 //! Pure functions of the listener and a source, so they are tested without a
 //! device. Levels are linear amplitude.
 
-use audio_mixer::Placed;
 use pulsar_world_registry::ViewPose;
+use quasar_audio::Placed;
 
 use crate::settings::{AudioConfig, Falloff};
 
