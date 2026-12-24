@@ -1,18 +1,20 @@
 //! What a crowded scene costs the device's thread: many looping sounds, the
 //! loudest of them mixed.
 //!
-//! `cargo run --release -p audio_mixer --example crowd [playing] [mixed] [buses] [walls] [shared]`
+//! `cargo run --release -p audio_mixer --example crowd [playing] [mixed] [buses] [walls] [shared] [stage] [thrown]`
 //!
 //! Every bus filters, equalises and compresses what it holds. With `walls` 1
 //! every sound comes through one, into a room. With `shared` 8, every 8 of them
-//! are speakers of one file, each with a channel of it.
+//! are speakers of one file, each with a channel of it. With `stage` 1 all are
+//! around the listener, who turns, on headphones, and with 2 on 7.1 speakers. With
+//! `thrown` 16, seven walls throw back each of the first 16.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use audio_mixer::{
-    Air, BLOCK, Bus, BusControl, Clip, Compressor, Desk, Feed, Mixer, RATE, Range, Sound, Start,
-    StereoGain, Tone, Voice, VoiceControl,
+    Air, BLOCK, Bus, BusControl, Clip, Compressor, Desk, Feed, MOST_THROWN, Mixer, Placed, RATE,
+    Range, Sound, Stage, Start, Surround, Thrown, Tone, Voice, VoiceControl,
 };
 
 /// `count` buses in a chain of groups of four, each with all it can have.
@@ -42,12 +44,33 @@ fn desk(count: usize) -> Desk {
 }
 
 fn main() {
+    // As on a device's thread ([`audio_mixer::Output`]).
+    quasar_dsp::set_flush_to_zero();
     let mut args = std::env::args().skip(1).map_while(|arg| arg.parse().ok());
     let playing: usize = args.next().unwrap_or(1000);
     let mixed: usize = args.next().unwrap_or(256);
     let buses: usize = args.next().unwrap_or(0);
     let walls = args.next().unwrap_or(0) > 0;
     let shared: usize = args.next().unwrap_or(0).min(32);
+    let stage = match args.next().unwrap_or(0) {
+        0 => Stage::Speakers,
+        1 => Stage::Headphones,
+        _ => Stage::Surround(Surround::Eight),
+    };
+    let thrown: usize = args.next().unwrap_or(0);
+    // Where sound `n` is after `block` blocks.
+    let place = |n: usize, block: usize, level: f32| {
+        if stage == Stage::Speakers {
+            return Placed::centred(level);
+        }
+        let angle = n as f32 * 2.4 + block as f32 * 0.02;
+        let up = (n % 19) as f32 / 9.5 - 0.95;
+        let flat = (1.0 - up * up).sqrt();
+        Placed {
+            level,
+            to: [angle.sin() * flat, up, -angle.cos() * flat],
+        }
+    };
 
     // A few seconds each of 32 different sounds, as a level shares them.
     let clips: Vec<Arc<Clip>> = (0..32)
@@ -63,13 +86,14 @@ fn main() {
     ] {
         let (mut mixer, handle) = Mixer::new(playing.max(1));
         handle.set_most_heard(mixed);
+        handle.set_stage(stage);
         if buses > 0 {
             handle.set_desk(desk(buses));
         }
         let mut controls = Vec::new();
         let mut speakers = Vec::new();
         for n in 0..playing {
-            let gain = StereoGain::centred(0.01 + (n * 7919 % 1000) as f32 / 1.0e4);
+            let gain = place(n, 0, 0.01 + (n * 7919 % 1000) as f32 / 1.0e4);
             let pitch = if pitched {
                 0.8 + (n / shared.max(1) % 41) as f32 * 0.01
             } else {
@@ -82,6 +106,16 @@ fn main() {
                     high: 0.4,
                     room: 0.01,
                 });
+            }
+            for at in 0..if n < thrown { MOST_THROWN } else { 0 } {
+                let placed = place(n + 7 * at, 0, 0.1);
+                let late = 0.005 + 0.004 * at as f32;
+                let air = Air {
+                    middle: 0.9,
+                    high: 0.8,
+                    room: 0.0,
+                };
+                control.set_thrown(at, Thrown { placed, late, air });
             }
             control.set_bus((n % buses.max(1)) as u32);
             controls.push(Arc::clone(&control));
@@ -108,7 +142,7 @@ fn main() {
                     for (n, control) in controls.iter().enumerate() {
                         let sway = ((block + n) as f32 * 0.01).sin() * 0.004;
                         let level = 0.01 + (n * 7919 % 1000) as f32 / 1.0e4 + sway;
-                        control.set_gain(StereoGain::centred(level.max(0.0)));
+                        control.place(place(n, block, level.max(0.0)));
                     }
                 }
                 let began = Instant::now();

@@ -16,6 +16,7 @@ default = ["gpu", "playback"]
 playback = [
     "dep:audio_mixer",
     "dep:cpal",
+    "dep:windows",
     "dep:pulsar_component_lifecycle",
 ]
 # The rendering half: the rows, the passes and their settings. A dedicated
@@ -74,6 +75,16 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 # The volumes projects saved before mixers were files.
 toml = { workspace = true }
+
+# Whether the output is worn on the head: `cpal` does not say.
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, optional = true, features = [
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
 
 [dev-dependencies]
 # A level's walls, given as a plugin gives them.

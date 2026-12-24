@@ -16,6 +16,8 @@
 //! A portal is heard through as well: a search of its own goes on where it
 //! leads to ([`Beyond`]).
 //!
+//! What walls throw back of one sound is [`Search::bounces`]'s to say.
+//!
 //! What the place around the listener does to every sound in it is a
 //! [`Place`]'s to say.
 //!
@@ -29,6 +31,7 @@
 //! Lengths are metres, +Y is up.
 
 mod beyond;
+mod bounce;
 mod loss;
 mod map;
 mod place;
@@ -38,6 +41,7 @@ mod stuff;
 mod tile;
 
 pub use beyond::{Beyond, Opening, Passage};
+pub use bounce::{Bounce, MOST_BOUNCES};
 pub use loss::BANDS;
 pub use map::Map;
 pub use place::Place;

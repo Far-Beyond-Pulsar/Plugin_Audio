@@ -30,6 +30,10 @@ fn stuff(surface: &str) -> Stuff {
         "ice" => Stuff::ICE,
         "cloth" => Stuff::CLOTH,
         "flesh" => Stuff::FLESH,
+        "asphalt" => Stuff::ASPHALT,
+        "gravel" => Stuff::GRAVEL,
+        "mud" => Stuff::MUD,
+        "snow" => Stuff::SNOW,
         _ => Stuff::UNKNOWN,
     }
 }

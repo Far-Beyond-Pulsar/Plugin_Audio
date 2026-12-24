@@ -114,6 +114,55 @@ with no material).
 them, 13 ms for a search through 400 rooms, 0.02 to 0.07 ms for each sound, 0.5 ms for what the place echoes, and 3 ms to
 compare 4,000 things that move with the openings. A portal adds 2 ms once, and 0.012 ms for each sound.
 
+### The walls next to one
+
+The loudest sounds are also heard from the walls, the floor and the ceiling near them: each a few thousandths of a second
+later, as dull as the wall is, and from its own side. That is how one hears that a wall is close, and where it is. The
+rest of the echo is as loud as without them, all together.
+
+- Project settings, page **Spatial**: `Sounds with Reflections`, 8 of them by default, up to 16, or none. Which ones they
+  are goes by how loud they are and their priority. `Reverb` sets how loud the walls are too.
+- **`space/src/bounce.rs`** finds them: a flat wall is a mirror to sound, so what it throws back comes from the sound's
+  image behind it. One bounce is kept of each wall, up to 7 for a sound, within 30 m of the view and 16 m of a wall. A
+  wall counts by how much of the piece of it that is needed is there, so walking past its end is not heard as a step.
+  `tests/bounces.rs` compares it with the exact images in a room.
+- **`mixer/src/thrown.rs`** plays them, from what each of these sounds was in the last eighth of a second. As one walks,
+  their ways get longer and shorter evenly; another wall fades in where one fades out.
+- Not heard: what is thrown back twice before it arrives (the echo has it), leaning walls, closed doors, and the walls
+  behind a portal.
+
+Finding them takes 0.05 ms for a sound, and up to 0.15 ms between many thin walls, on the thread that searches the level.
+Mixing the walls of 16 sounds is about 1% of a core.
+
+## On headphones and on speakers around the room
+
+Sounds with a place in the world are heard from all around on headphones: behind, above and below as well as from the
+sides. Each ear gets a sound when it would reach it and as the head colours it on the way. The echo of a room comes from
+all around too. Music and sounds with no place in the world are played as they were made.
+
+- Project settings, page **Spatial**: `Listening On` is `Automatic`, `Speakers` or `Headphones`. Automatic goes by what
+  the system says its output is. Windows says so for headsets and most headphones; elsewhere it means speakers.
+- **Set Listening On** (`audio::set_listening_on`) is for the settings of a player and wins over the project's.
+  **Listening On** says what is chosen. A change is heard at once, with a fade of two hundredths of a second.
+- On two speakers sounds are placed between them. On 4, 5.1 or 7.1 speakers a sound comes from the ones next to where it
+  is (Quasar's panner again), and from all of them when it is overhead. Music and sounds with no place stay on the front
+  two, the echo of a room comes from all but the centre, and the bass speaker is left to the system. This is on Windows,
+  which says which channel is which speaker; elsewhere the front two play.
+- A headset with a surround mode of its own should have it off: sounds would be placed twice.
+
+How it works:
+
+- **`mixer/src/head.rs`**: 26 speakers stand around the head, and a sound is added to the three closest to where it comes
+  from (Quasar's panner), for each ear at its own time. One filter for each speaker and ear then makes two signals of
+  them all, so the filters cost the same for one sound or for a thousand.
+- **`mixer/src/stage.rs`** is the one place that says what a direction becomes, on speakers or around the head, and
+  what each channel of the device gets.
+- Buses hold what the speakers play until the end of the mix, so a bus's filters, compressor and volume work the same.
+- **`mixer/head/`** is the head, a measured one: where it is from, its licence, and how close this comes to it.
+
+`cargo run --release -p audio_mixer --example crowd 1000 256 0 0 0 1` measures it: 10% of one core for 256 sounds heard,
+against 3% to 4% on speakers. The filters are 0.5% of that whatever plays. A bus with every effect on costs about 1%.
+
 ## Characters hear as the player does
 
 What an NPC hears comes the same ways: around corners, through doorways, doors and portals, and through walls by what
@@ -163,4 +212,4 @@ With `shared` 8 as a fifth argument (`0 0 8` after the counts) every 8 sounds ar
 With `walls` as a fourth argument every sound is muffled and echoes: about 0.03% more for each, and 2.5% for the echo
 itself.
 
-Not yet: sound cues, sound for headphones and speakers around the listener.
+Not yet: sound cues.

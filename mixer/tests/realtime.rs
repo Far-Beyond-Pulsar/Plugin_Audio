@@ -6,8 +6,8 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use audio_mixer::{
-    Bus, BusControl, Change, Clip, Compressor, Desk, Feed, Mix, MixControl, Mixer, Output, RATE,
-    Range, Sound, Start, StereoGain, Voice, VoiceControl,
+    Bus, BusControl, Change, Clip, Compressor, Desk, Feed, Mix, MixControl, Mixer, Output, Placed,
+    RATE, Range, Sound, Start, Thrown, Voice, VoiceControl,
 };
 
 thread_local! {
@@ -77,10 +77,20 @@ fn mixing_never_calls_the_allocator() {
     let mut out = vec![0.0; 2048];
     for round in 0..200u32 {
         for i in 0..3 {
-            let gain = StereoGain::centred((i + 1) as f32 * 0.1);
+            let gain = Placed::centred((i + 1) as f32 * 0.1);
             let control = VoiceControl::new(gain, 0.5 + (round % 7) as f32 * 0.3, 1.0);
+            // More of them than walls are lent to, that come and go.
+            control.set_thrown(
+                (round % 5) as usize,
+                Thrown {
+                    placed: gain,
+                    late: 0.01 * i as f32,
+                    ..Thrown::NOTHING
+                },
+            );
             let start = Start {
                 looping: round % 5 == 0,
+                mono: true,
                 ..Start::default()
             };
             controls.push(Arc::clone(&control));
@@ -88,7 +98,7 @@ fn mixing_never_calls_the_allocator() {
         }
         // And three that share a reading of eight channels.
         let shared = (0..3).map(|i| {
-            let control = VoiceControl::new(StereoGain::centred(0.3), 1.0, 1.0);
+            let control = VoiceControl::new(Placed::centred(0.3), 1.0, 1.0);
             control.set_channel(i);
             controls.push(Arc::clone(&control));
             let start = Start {

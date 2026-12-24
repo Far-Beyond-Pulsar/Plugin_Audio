@@ -8,8 +8,9 @@ use quasar_core::bands::Band8;
 use quasar_dsp::AudioBuffer;
 use quasar_dsp::late_reverb::FdnReverbNode;
 
-use crate::desk::Wave;
+use crate::stage::{PAST, Stand};
 use crate::voice::{load, store};
+use crate::wave::Wave;
 use crate::{BLOCK, RATE};
 
 /// Decays shorter and longer than any room's are taken as these, in seconds.
@@ -51,6 +52,9 @@ impl RoomControl {
 pub(crate) struct Room {
     reverb: FdnReverbNode,
     out: AudioBuffer,
+    /// The end of each of its signals' last block, for the ears that get it
+    /// later.
+    past: [[f32; PAST]; Stand::MOST_ECHOES],
     /// What sounds sent into it in this block.
     pub sent: [f32; BLOCK],
     /// Whether any did.
@@ -66,7 +70,8 @@ impl Room {
         reverb.set_wet(1.0);
         Self {
             reverb,
-            out: AudioBuffer::new(2, BLOCK as u16),
+            out: AudioBuffer::new(Stand::MOST_ECHOES as u16, BLOCK as u16),
+            past: [[0.0; PAST]; Stand::MOST_ECHOES],
             sent: [0.0; BLOCK],
             fed: false,
             decay: [0.0; 3],
@@ -74,8 +79,9 @@ impl Room {
         }
     }
 
-    /// The next block of it, added to `into`. Whether there was any.
-    pub fn play(&mut self, control: &RoomControl, into: &mut Wave) -> bool {
+    /// The next block of it, added to `into` from all around, as `stand` has
+    /// it. Whether there was any.
+    pub fn play(&mut self, control: &RoomControl, stand: &Stand, into: &mut Wave) -> bool {
         let decay = control.decay();
         if std::mem::take(&mut self.fed) {
             // Until it is 80 dB down.
@@ -94,12 +100,15 @@ impl Room {
             let bands = [low, low, low, middle, middle, middle, high, high];
             self.reverb.set_t60(&Band8::new(bands));
         }
-        self.reverb.process_bus(&self.sent, &mut self.out, 2);
+        let signals = stand.echoes();
+        self.reverb.process_bus(&self.sent, &mut self.out, signals);
         self.sent = [0.0; BLOCK];
-        for (channel, into) in into.iter_mut().enumerate() {
-            for (into, sample) in into.iter_mut().zip(self.out.channel(channel as u16)) {
-                *into += sample;
-            }
+        for (at, past) in self.past.iter_mut().enumerate().take(signals) {
+            let mut samples = [0.0; PAST + BLOCK];
+            samples[..PAST].copy_from_slice(past);
+            samples[PAST..].copy_from_slice(self.out.channel(at as u16));
+            past.copy_from_slice(&samples[BLOCK..]);
+            stand.add_echo(at, &samples, into);
         }
         true
     }
@@ -207,6 +216,7 @@ impl Muffle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Stage;
 
     /// How loud a tone of `hertz` comes through.
     fn through(air: Air, hertz: f32) -> f32 {
@@ -242,16 +252,16 @@ mod tests {
         let ringing = |seconds: f32| {
             let control = RoomControl::default();
             control.set_decay([seconds; 3]);
-            let mut room = Room::new();
+            let (mut room, stand) = (Room::new(), Stand::new(Stage::Speakers));
             room.sent[0] = 1.0;
             room.fed = true;
             let mut loud = Vec::new();
             for _ in 0..4_000 {
-                let mut wave = [[0.0; BLOCK]; 2];
-                if !room.play(&control, &mut wave) {
+                let mut wave = Wave::new();
+                if !room.play(&control, &stand, &mut wave) {
                     break;
                 }
-                loud.push(wave[0].iter().map(|s| s * s).sum::<f32>());
+                loud.push(wave.ears[0].iter().map(|s| s * s).sum::<f32>());
             }
             // From its loudest, how long until it is 40 dB down.
             let most = loud.iter().fold(0.0f32, |most, s| most.max(*s));

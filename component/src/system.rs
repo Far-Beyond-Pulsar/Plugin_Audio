@@ -13,7 +13,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-use audio_mixer::{Air, MixerStats, Start, StereoGain, VoiceControl};
+use audio_mixer::mixer::INAUDIBLE;
+use audio_mixer::{
+    Air, LATEST, MOST_THROWN, MixerStats, Placed, Stage, Start, Thrown, VoiceControl,
+};
 use pulsar_component_lifecycle::{ActorCx, WorldActor};
 use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Entity, World};
@@ -24,9 +27,9 @@ use crate::component::*;
 use crate::engine::{AudioEngine, Listening, PlayCommand};
 use crate::live::{self, LiveSession, PlayingSound, Snapshot};
 use crate::mixing::Mixing;
-use crate::settings::AudioConfig;
-use crate::space::{self, Space, Way};
-use crate::spatial::{distance, positional_gain, zone_level};
+use crate::settings::{AudioConfig, HeardOn};
+use crate::space::{self, Space, Walls, Way};
+use crate::spatial::{distance, placed, zone_level};
 
 struct Playing {
     /// Unlike any other's of the session.
@@ -35,6 +38,7 @@ struct Playing {
     control: Arc<VoiceControl>,
     sound: Sound,
     way: Way,
+    walls: Walls,
 }
 
 /// One session's audio.
@@ -44,6 +48,8 @@ struct AudioSession {
     /// The project's mix, re-read when `settings` reports a change.
     config: AudioConfig,
     settings: Watch,
+    /// What the player chose to listen with, over the project's setting.
+    heard_on: Option<HeardOn>,
     mixing: Mixing,
     live: Arc<LiveSession>,
     playing: Vec<Playing>,
@@ -54,6 +60,8 @@ struct AudioSession {
     space: Option<Space>,
     /// How loud the place the listener is in echoes ([`audio_space::Place::fill`]).
     fill: f32,
+    /// What a sound's score has to be for its walls to be heard.
+    important: f32,
     last_tick: Instant,
     /// Sources whose play-on-start has been taken.
     started: HashSet<Entity>,
@@ -110,7 +118,7 @@ impl Playing {
 }
 
 fn control_of(sound: &Sound, mixing: &mut Mixing) -> Arc<VoiceControl> {
-    let control = VoiceControl::new(StereoGain::default(), sound.pitch, sound.priority);
+    let control = VoiceControl::new(Placed::default(), sound.pitch, sound.priority);
     control.set_bus(mixing.id(&sound.bus));
     control.set_channel(sound.channel);
     control
@@ -122,12 +130,20 @@ const ECHO: f32 = 0.7;
 /// Seconds in which one place's echo turns into the next one's.
 const NEXT_PLACE: f32 = 0.3;
 
+/// How much of the echo stays when all of it could be the nearest walls'.
+const REST_OF_ECHO: f32 = 0.5;
+/// How much louder another sound has to be to have its walls heard instead.
+const MORE_IMPORTANT: f32 = 1.25;
+/// Metres a second.
+const SPEED: f32 = 343.0;
+
 /// Where sounds are heard from in a tick.
 struct Ears<'a> {
     config: &'a AudioConfig,
     listener: Option<&'a ViewPose>,
     space: Option<&'a mut Space>,
     fill: f32,
+    important: f32,
     /// Since the last tick.
     seconds: f32,
 }
@@ -136,8 +152,9 @@ impl Ears<'_> {
     /// Set how `playing` is heard, before its bus.
     fn hear(&mut self, playing: &mut Playing) {
         let volume = playing.sound.volume;
+        let mut thrown = [Thrown::NOTHING; MOST_THROWN];
         let (gain, air) = match playing.sound.place {
-            Place::Screen => (StereoGain::centred(volume), Air::CLEAR),
+            Place::Screen => (Placed::centred(volume), Air::CLEAR),
             Place::Zone {
                 position,
                 radius,
@@ -145,7 +162,7 @@ impl Ears<'_> {
             } => {
                 let distance = self.listener.map_or(0.0, |l| distance(l, position));
                 let level = volume * zone_level(distance, radius, fade);
-                (StereoGain::centred(level), Air::CLEAR)
+                (Placed::centred(level), Air::CLEAR)
             }
             Place::Point {
                 position,
@@ -155,7 +172,7 @@ impl Ears<'_> {
             } => {
                 let gain = |position, volume| {
                     let (min, max) = (min_distance, max_distance);
-                    positional_gain(self.listener, position, volume, min, max, self.config)
+                    placed(self.listener, position, volume, min, max, self.config)
                 };
                 match (&mut self.space, self.listener) {
                     (Some(space), Some(listener))
@@ -175,15 +192,49 @@ impl Ears<'_> {
                         let far = distance(listener, from) / max_distance.max(0.01);
                         let echo = (self.fill * min_distance).min(1.0) * (1.0 - far * far).max(0.0);
                         let room = volume * heard.echo * echo * ECHO * self.config.reverb;
-                        let (level, air) = space::air(heard.loss, room);
-                        (gain(from, volume * level), air)
+                        let (level, mut air) = space::air(heard.loss, room);
+                        let placed = gain(from, volume * level);
+                        if self.config.reflections > 0 && !ignores_walls {
+                            let control = &playing.control;
+                            let score = placed.level * control.priority();
+                            let is_important = score > self.important;
+                            let found = space.bounces(playing.id, position, is_important);
+                            let near = distance(listener, position);
+                            let way = distance(listener, from);
+                            let walls = playing.walls.follow(found).iter();
+                            for (thrown, wall) in thrown.iter_mut().zip(walls) {
+                                let Some(wall) = wall else { continue };
+                                let long = distance(listener, wall.from).max(0.01);
+                                let (left, dull) = space::air(wall.loss, 0.0);
+                                // Also next to the sound, where it gets no
+                                // louder, a wall is as much further as it is.
+                                let loud = volume * left * self.config.reverb;
+                                let most = gain(position, loud).level * (near / long).min(1.0);
+                                let mut placed = gain(wall.from, loud);
+                                placed.level = placed.level.min(most);
+                                *thrown = Thrown {
+                                    placed,
+                                    late: ((long - way) / SPEED).clamp(0.0, LATEST),
+                                    air: dull,
+                                };
+                            }
+                            // They are part of the echo: it is as loud as
+                            // before.
+                            let walls = thrown.iter().map(|wall| wall.placed.level.powi(2));
+                            let rest = air.room.powi(2) - walls.sum::<f32>();
+                            air.room = rest.max(0.0).sqrt().max(air.room * REST_OF_ECHO);
+                        }
+                        (placed, air)
                     }
                     _ => (gain(position, volume), Air::CLEAR),
                 }
             }
         };
-        playing.control.set_gain(gain);
+        playing.control.place(gain);
         playing.control.set_air(air);
+        for (at, thrown) in thrown.into_iter().enumerate() {
+            playing.control.set_thrown(at, thrown);
+        }
     }
 }
 
@@ -217,11 +268,13 @@ impl AudioSession {
                 engine_state::settings::global_config(),
                 crate::settings::OWNER,
             ),
+            heard_on: None,
             playing: Vec::new(),
             starting: Vec::new(),
             last_id: 0,
             space: None,
             fill: 0.0,
+            important: 0.0,
             last_tick: Instant::now(),
             started: HashSet::new(),
             changed: Vec::new(),
@@ -245,8 +298,11 @@ impl AudioSession {
     ) {
         self.apply_settings(engine_state::settings::global_config());
         if let Some(wanted) = take_wanted(world) {
+            self.heard_on = wanted.heard_on;
             self.mixing.want(wanted);
         }
+        let heard_on = self.heard_on.unwrap_or(self.config.heard_on);
+        self.engine.set_heard_on(heard_on);
         self.engine.tick();
         let seconds = self.last_tick.elapsed().as_secs_f32();
         self.last_tick = Instant::now();
@@ -275,7 +331,7 @@ impl AudioSession {
             let (sound, control) = (&playing.sound, &playing.control);
             let seen = live::Seen {
                 sound,
-                gain: control.gain().peak(),
+                gain: control.placed().level,
                 listener,
                 is_mixed: control.is_mixed(),
                 is_loading: self.engine.is_loading(&sound.asset),
@@ -347,7 +403,42 @@ impl AudioSession {
                 _ => None,
             });
         let sounds = sounds.collect();
-        space.tell(world, listener.position, sounds);
+        // The loudest, and those that are already heard so a little longer.
+        let most = self.config.reflections;
+        let mut important: Vec<_> = self
+            .playing
+            .iter()
+            .filter(|_| most > 0)
+            .filter_map(|playing| {
+                let Place::Point {
+                    position,
+                    max_distance,
+                    ignores_walls: false,
+                    ..
+                } = playing.sound.place
+                else {
+                    return None;
+                };
+                let score = playing.control.score();
+                let is_heard = score > INAUDIBLE && !playing.control.is_finished();
+                let more = if playing.walls.are_any() {
+                    MORE_IMPORTANT
+                } else {
+                    1.0
+                };
+                (is_heard && is_near(position, max_distance))
+                    .then_some((score * more, (playing.id, position)))
+            })
+            .collect();
+        self.important = INAUDIBLE;
+        if important.len() > most {
+            let by_score = |a: &(f32, _), b: &(f32, _)| b.0.total_cmp(&a.0);
+            important.select_nth_unstable_by(most, by_score);
+            self.important = important[most].0;
+            important.truncate(most);
+        }
+        let important = important.into_iter().map(|(_, sound)| sound).collect();
+        space.tell(world, listener.position, sounds, important);
     }
 
     fn start(&mut self, player: Player, sound: Sound, listener: Option<&ViewPose>) {
@@ -359,12 +450,14 @@ impl AudioSession {
             control,
             sound,
             way: Way::default(),
+            walls: Walls::default(),
         };
         let mut ears = Ears {
             config: &self.config,
             listener,
             space: self.space.as_mut(),
             fill: self.fill,
+            important: self.important,
             seconds: 0.0,
         };
         // As it is heard from its first sample on.
@@ -496,6 +589,7 @@ impl AudioSession {
             listener,
             space: self.space.as_mut(),
             fill: self.fill,
+            important: self.important,
             seconds,
         };
         self.playing.retain_mut(|playing| {
@@ -618,6 +712,12 @@ pub fn stats(scope: &SessionScope) -> Option<MixerStats> {
         .map(|session| session.engine.stats())
 }
 
+/// What the session of `scope` mixes for.
+pub fn stage(scope: &SessionScope) -> Option<Stage> {
+    let session = scope.resource::<AudioSession>()?;
+    Some(session.engine.stage())
+}
+
 /// The `pulsar.audio.update` system.
 pub fn update(ctx: &mut SystemContext<'_>) {
     if !ctx.runtime.kind().is_playing() {
@@ -728,7 +828,11 @@ mod tests {
             game.is_heard(loops[0])
         });
         assert!(!game.is_heard(loops[199]));
-        assert_eq!(game.session.engine.stats().playing, 200);
+        // They all wait for one file, and start one after the other.
+        until("all of them play", || {
+            game.tick();
+            game.session.engine.stats().playing == 200
+        });
         for n in [199, 100, 7] {
             game.listener.position[0] = f64::from(n) * 10.0;
             // Two ticks: the first tells the mixer, the second is all it is.
@@ -764,6 +868,51 @@ mod tests {
             "{loudest:?}"
         );
         assert!(game.session.playing.is_empty());
+    }
+
+    /// On speakers a sound from the right is the right one's alone. Around the
+    /// head both ears hear it, the far one less.
+    #[test]
+    fn a_sound_is_placed_for_what_the_player_listens_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let asset = tone(dir.path(), "hum.wav", 0.5);
+        let mut game = Game::new();
+        let right = Place::Point {
+            position: [5.0, 0.0, 0.0],
+            min_distance: 2.0,
+            max_distance: 30.0,
+            ignores_walls: false,
+        };
+        let handle = game.play(&asset, 1.0, true, right);
+        until("it is heard", || {
+            game.tick();
+            game.is_heard(handle)
+        });
+        let far_ear = |game: &mut Game| {
+            // The change itself is a short fade.
+            for _ in 0..8 {
+                game.tick();
+            }
+            let heard = game.tick();
+            let peak = |ear: usize| heard.iter().fold(0.0f32, |most, f| most.max(f[ear].abs()));
+            peak(0) / peak(1)
+        };
+        // Nothing says that the output is worn, so this is for speakers.
+        assert_eq!(game.session.config.heard_on, HeardOn::Automatic);
+        assert!(far_ear(&mut game) < 0.05);
+        game.session.config.heard_on = HeardOn::Headphones;
+        let around = far_ear(&mut game);
+        assert!((0.1..0.95).contains(&around), "{around}");
+        // What the player chose is over the project's setting.
+        want(&mut game.world, |wanted| {
+            wanted.heard_on = Some(HeardOn::Speakers);
+        });
+        assert!(far_ear(&mut game) < 0.05);
+        want(&mut game.world, |wanted| {
+            wanted.heard_on = Some(HeardOn::Headphones);
+        });
+        let again = far_ear(&mut game);
+        assert!((again - around).abs() < 0.05, "{again} {around}");
     }
 
     #[test]
@@ -1099,15 +1248,19 @@ mod tests {
         let gain = |game: &Game| {
             let mut playing = game.session.playing.iter();
             let one = playing.find(|p| p.player == Player::Handle(music));
-            one.unwrap().control.gain()
+            one.unwrap().control.placed()
         };
         let before = gain(&game);
         game.listener.position = [200.0, 1.6, 8.9];
         for tick in 0..60 {
             let _ = game.tick();
             let now = gain(&game);
-            let off = (now.peak() - before.peak()).abs() / before.peak();
-            assert!(off < 0.1, "{tick}: {now:?}, {before:?} before");
+            let off = (now.level - before.level).abs() / before.level;
+            let side = (now.to[0] - before.to[0]).abs();
+            assert!(
+                off < 0.1 && side < 0.15,
+                "{tick}: {now:?}, {before:?} before"
+            );
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
     }
@@ -1200,6 +1353,73 @@ mod tests {
         let hall = ringing(vec![side(-20.0), side(20.0), end(-20.0), end(20.0), roof]);
         let field = ringing(vec![]);
         assert!(hall > 1e-3 && field < 1e-5, "{hall}, {field}");
+    }
+
+    /// The walls of a sound's control that are heard.
+    fn thrown(game: &Game, handle: i64) -> Vec<Thrown> {
+        let mut playing = game.session.playing.iter();
+        let one = playing.find(|p| p.player == Player::Handle(handle));
+        let control = &one.unwrap().control;
+        let walls = (0..MOST_THROWN).map(|at| control.thrown(at));
+        walls.filter(|wall| wall.placed.level > 0.0).collect()
+    }
+
+    #[test]
+    fn the_loudest_sounds_are_heard_from_the_walls_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let asset = tone(dir.path(), "hum.wav", 0.5);
+        let mut game = Game::new();
+        game.session.config.reflections = 1;
+        game.session.settings.take();
+        // A wall 2 m to the right, under the sky.
+        let walls = Arc::new(WallSource::default());
+        walls.set(vec![[[2.0, 0.0, -20.0], [2.5, 6.0, 20.0]]]);
+        let entity = game.world.spawn();
+        game.world.insert(entity, Walls(Arc::clone(&walls)));
+        game.listener.position = [0.0, 1.6, 0.0];
+        let ahead = Place::Point {
+            position: [0.0, 1.6, -4.0],
+            min_distance: 1.0,
+            max_distance: 60.0,
+            ignores_walls: false,
+        };
+        let loud = game.play(&asset, 1.0, true, ahead);
+        let quiet = game.play(&asset, 0.3, true, ahead);
+        let wait = |game: &mut Game, what: &str, done: &dyn Fn(&Game) -> bool| {
+            until(what, || {
+                game.tick();
+                std::thread::sleep(std::time::Duration::from_millis(4));
+                done(game)
+            });
+        };
+        wait(&mut game, "the wall is heard", &|game| {
+            let to_the_right = |wall: &Thrown| wall.placed.to[0] > 0.5;
+            thrown(game, loud).iter().any(to_the_right)
+        });
+        let found = thrown(&game, loud);
+        let wall = found.iter().find(|wall| wall.placed.to[0] > 0.5).unwrap();
+        // It comes from (4, -4), where the sound is seen in the wall.
+        let further = 32.0f32.sqrt() - 4.0;
+        assert!((wall.late - further / SPEED).abs() < 1e-4, "{wall:?}");
+        assert!((wall.placed.to[0] - 0.5f32.sqrt()).abs() < 0.01);
+        let straight = game.session.playing[0].control.placed().level;
+        assert!((0.5..0.75).contains(&(wall.placed.level / straight)));
+        assert!(thrown(&game, quiet).is_empty(), "only the loudest");
+
+        // One that is louder has its walls from its first moment on.
+        let click = game.play(&asset, 3.0, false, ahead);
+        game.tick();
+        assert_eq!(thrown(&game, click).len(), found.len());
+
+        // Without the wall, or the setting, there is nothing.
+        walls.set(Vec::new());
+        wait(&mut game, "the wall is gone", &|game| {
+            let to_the_right = |wall: &Thrown| wall.placed.to[0] > 0.5;
+            !thrown(game, loud).iter().any(to_the_right)
+        });
+        game.session.config.reflections = 0;
+        game.tick();
+        assert!(thrown(&game, loud).is_empty());
     }
 
     /// Why each sound of a scene is not heard, in words the editor shows.

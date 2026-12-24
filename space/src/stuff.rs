@@ -51,6 +51,13 @@ impl Stuff {
     /// A crowd.
     pub const FLESH: Self = stuff(0.2, [48.0, 60.0, 72.0], [0.46, 0.95, 0.95]);
 
+    pub const ASPHALT: Self = stuff(0.15, [40.0, 58.0, 76.0], [0.02, 0.03, 0.05]);
+    /// Loose. What it lets through is an estimate, as that of the next two.
+    pub const GRAVEL: Self = stuff(0.15, [47.0, 59.0, 71.0], [0.60, 0.70, 0.80]);
+    /// What it takes is an estimate: its pores are full of water.
+    pub const MUD: Self = stuff(0.15, [49.0, 61.0, 73.0], [0.05, 0.10, 0.15]);
+    pub const SNOW: Self = stuff(0.15, [34.0, 46.0, 58.0], [0.75, 0.95, 0.95]);
+
     /// Decibels that `metres` of it take.
     pub fn through(&self, metres: f32) -> [f32; 3] {
         let mut between = Between::default();

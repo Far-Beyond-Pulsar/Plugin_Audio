@@ -1,9 +1,11 @@
-//! Where a sound is heard from: distance falloff and stereo placement.
+//! How loud a sound is where the listener is, and from which side of them it
+//! comes. What that is on speakers or headphones is the mixer's
+//! ([`audio_mixer::stage`]).
 //!
 //! Pure functions of the listener and a source, so they are tested without a
-//! device. Gains are linear amplitude.
+//! device. Levels are linear amplitude.
 
-use audio_mixer::StereoGain;
+use audio_mixer::Placed;
 use pulsar_world_registry::ViewPose;
 
 use crate::settings::{AudioConfig, Falloff};
@@ -30,41 +32,36 @@ pub fn attenuation(distance: f32, min_distance: f32, max_distance: f32, falloff:
     }
 }
 
-/// Equal-power gains for a source at `source`, heard from `listener`, with
-/// `config`'s falloff and panning. With no listener the source plays centred
-/// at full `volume`.
-pub fn positional_gain(
+/// How a source at `source` is heard by `listener`, with `config`'s falloff.
+/// With no listener it plays centred at full `volume`, and centred too when
+/// `config` wants no sides.
+pub fn placed(
     listener: Option<&ViewPose>,
     source: [f64; 3],
     volume: f32,
     min_distance: f32,
     max_distance: f32,
     config: &AudioConfig,
-) -> StereoGain {
+) -> Placed {
     let Some(listener) = listener else {
-        return StereoGain::centred(volume);
+        return Placed::centred(volume);
     };
     let to = towards(listener, source);
     let distance = length(to);
     let level = volume * attenuation(distance, min_distance, max_distance, config.falloff);
-    if !config.stereo_panning {
-        return StereoGain::centred(level);
+    if !config.stereo_panning || distance <= 1e-4 {
+        return Placed::centred(level);
     }
     let right = normalized(cross(listener.forward, listener.up));
-    let sideways = if distance > 1e-4 {
-        ((to[0] * right[0] + to[1] * right[1] + to[2] * right[2]) / distance).clamp(-1.0, 1.0)
-    } else {
-        0.0
-    };
-    // Inside the minimum distance the source surrounds the listener, so the
-    // pan eases in instead of jumping sides as it passes through the head.
-    let pan = sideways * (distance / min_distance.max(0.01)).min(1.0);
-    let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
-    // Scaled so a centred source has gain 1 in both ears, as an unpanned one.
-    let scale = std::f32::consts::SQRT_2;
-    StereoGain {
-        left: level * angle.cos() * scale,
-        right: level * angle.sin() * scale,
+    let up = cross(right, listener.forward);
+    let back = listener.forward.map(|side| -side);
+    // Inside the minimum distance the source surrounds the listener, so its
+    // direction eases in instead of jumping sides as it passes through the
+    // head.
+    let there = (distance / min_distance.max(0.01)).min(1.0) / distance;
+    Placed {
+        level,
+        to: [right, up, back].map(|side| dot(to, side) * there),
     }
 }
 
@@ -88,8 +85,12 @@ fn towards(listener: &ViewPose, source: [f64; 3]) -> [f32; 3] {
     std::array::from_fn(|i| (source[i] - listener.position[i]) as f32)
 }
 
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
 fn length(v: [f32; 3]) -> f32 {
-    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+    dot(v, v).sqrt()
 }
 
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -133,45 +134,41 @@ mod tests {
     }
 
     #[test]
-    fn a_source_to_the_right_is_louder_on_the_right() {
-        let gain = positional_gain(
-            Some(&listener()),
-            [5.0, 0.0, 0.0],
-            1.0,
-            1.0,
-            50.0,
-            &AudioConfig::default(),
-        );
-        assert!(gain.right > gain.left * 10.0, "{gain:?}");
-        let mirrored = positional_gain(
-            Some(&listener()),
-            [-5.0, 0.0, 0.0],
-            1.0,
-            1.0,
-            50.0,
-            &AudioConfig::default(),
-        );
-        assert!((mirrored.left - gain.right).abs() < 1e-5);
+    fn a_source_is_heard_from_where_it_is() {
+        let from = |source| {
+            let config = AudioConfig::default();
+            placed(Some(&listener()), source, 0.8, 1.0, 50.0, &config)
+        };
+        for (source, to) in [
+            ([4.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            ([0.0, 4.0, 0.0], [0.0, 1.0, 0.0]),
+            ([0.0, 0.0, 4.0], [0.0, 0.0, 1.0]),
+            // Through the head: less from there than all around.
+            ([-0.25, 0.0, 0.0], [-0.25, 0.0, 0.0]),
+        ] {
+            let heard = from(source);
+            let off: f32 = heard.to.iter().zip(to).map(|(a, b)| (a - b).abs()).sum();
+            assert!(off < 1e-5, "{source:?}: {heard:?}");
+        }
+        let level = 0.8 * attenuation(4.0, 1.0, 50.0, Falloff::Inverse);
+        assert!((from([4.0, 0.0, 0.0]).level - level).abs() < 1e-5);
     }
 
     #[test]
-    fn straight_ahead_is_centred_at_the_falloff_level() {
-        let gain = positional_gain(
-            Some(&listener()),
-            [0.0, 0.0, -4.0],
-            0.8,
-            1.0,
-            50.0,
-            &AudioConfig::default(),
-        );
-        assert!((gain.left - gain.right).abs() < 1e-5);
-        assert!((gain.left - 0.8 * attenuation(4.0, 1.0, 50.0, Falloff::Inverse)).abs() < 1e-5);
+    fn a_tilted_head_hears_what_is_beside_it_from_above() {
+        let tilted = ViewPose {
+            up: [1.0, 0.0, 0.0],
+            ..listener()
+        };
+        let config = AudioConfig::default();
+        let heard = placed(Some(&tilted), [4.0, 0.0, 0.0], 1.0, 1.0, 50.0, &config);
+        assert!(heard.to[1] > 0.999, "{heard:?}");
     }
 
     #[test]
     fn without_a_listener_a_source_is_centred() {
         assert_eq!(
-            positional_gain(
+            placed(
                 None,
                 [100.0, 0.0, 0.0],
                 0.5,
@@ -179,7 +176,7 @@ mod tests {
                 2.0,
                 &AudioConfig::default()
             ),
-            StereoGain::centred(0.5)
+            Placed::centred(0.5)
         );
     }
 
@@ -225,8 +222,8 @@ mod settings_tests {
             stereo_panning: false,
             ..AudioConfig::default()
         };
-        let gain = positional_gain(Some(&listener), [5.0, 0.0, 0.0], 1.0, 1.0, 50.0, &config);
-        assert_eq!(gain.left, gain.right);
-        assert!(gain.left > 0.0);
+        let gain = placed(Some(&listener), [5.0, 0.0, 0.0], 1.0, 1.0, 50.0, &config);
+        assert_eq!(gain.to, [0.0; 3]);
+        assert!(gain.level > 0.0);
     }
 }

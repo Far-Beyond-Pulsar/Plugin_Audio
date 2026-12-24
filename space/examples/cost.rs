@@ -204,4 +204,13 @@ fn hear(map: &Map, search: &Search, middle: f64, what: &str) {
     }
     let us = began.elapsed().as_secs_f64() * 1e3;
     println!("{what}: {us:.1} us ({bent} of 1000 around a corner)");
+    let began = Instant::now();
+    let mut walls = 0;
+    for sound in 0..1000 {
+        let away = |n: i32| f64::from((sound * n) % 40 - 20) * 0.2;
+        let place = [middle + away(7), 1.2, middle + away(11)];
+        walls += search.bounces(map, place).len();
+    }
+    let us = began.elapsed().as_secs_f64() * 1e3;
+    println!("  what walls throw back of one: {us:.1} us ({walls} for 1000)");
 }

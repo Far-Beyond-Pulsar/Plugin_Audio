@@ -4,8 +4,8 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use audio_mixer::{
-    BLOCK, Clip, Mixer, MixerHandle, Output, RATE, Sound, SoundReader, Start, StereoGain,
-    StreamFeeder, StreamStep, Voice, VoiceControl, stream,
+    BLOCK, Clip, Mixer, MixerHandle, Output, Placed, RATE, Sound, SoundReader, Start, StreamFeeder,
+    StreamStep, Voice, VoiceControl, stream,
 };
 
 /// Seconds of a constant level: what is heard is the gain.
@@ -14,7 +14,7 @@ fn level(seconds: f32) -> Arc<Clip> {
 }
 
 fn control(volume: f32) -> Arc<VoiceControl> {
-    VoiceControl::new(StereoGain::centred(volume), 1.0, 1.0)
+    VoiceControl::new(Placed::centred(volume), 1.0, 1.0)
 }
 
 fn looping() -> Start {
@@ -48,11 +48,13 @@ fn largest_step(heard: &[f32]) -> f32 {
 #[test]
 fn a_one_shot_is_heard_at_its_gains_and_ends() {
     let (mut mixer, handle) = Mixer::new(8);
-    let gain = StereoGain {
-        left: 1.0,
-        right: 0.5,
+    // From the left, and a little more so than halfway.
+    let pan = 0.5f32.atan2(1.0) * std::f32::consts::FRAC_2_PI * 2.0 - 1.0;
+    let placed = Placed {
+        level: 0.625f32.sqrt(),
+        to: [pan, 0.0, 0.0],
     };
-    let sound = VoiceControl::new(gain, 1.0, 1.0);
+    let sound = VoiceControl::new(placed, 1.0, 1.0);
     assert!(play(&handle, &sound, &level(0.05), Start::default()));
     let [left, right] = mixer.block();
     assert!((left[200] - 0.5).abs() < 1e-3 && (right[200] - 0.25).abs() < 1e-3);
@@ -66,7 +68,7 @@ fn a_one_shot_is_heard_at_its_gains_and_ends() {
 fn pitch_changes_how_fast_a_sound_goes_by() {
     for pitch in [0.5, 2.0] {
         let (mut mixer, handle) = Mixer::new(8);
-        let sound = VoiceControl::new(StereoGain::centred(1.0), pitch, 1.0);
+        let sound = VoiceControl::new(Placed::centred(1.0), pitch, 1.0);
         play(&handle, &sound, &level(1.0), Start::default());
         let mut blocks = 0;
         while !sound.is_finished() {
@@ -87,7 +89,7 @@ fn a_pitched_sound_is_the_same_wave_played_faster() {
     let wave: Vec<f32> = (0..RATE as usize).map(tone(200.0)).collect();
     let clip = Arc::new(Clip::new(&[&wave]));
     let (mut mixer, handle) = Mixer::new(8);
-    let sound = VoiceControl::new(StereoGain::centred(1.0), 1.37, 1.0);
+    let sound = VoiceControl::new(Placed::centred(1.0), 1.37, 1.0);
     play(&handle, &sound, &clip, Start::default());
     let heard = listen(&mut mixer, 100);
     let want: Vec<f32> = (0..heard.len()).map(tone(274.0)).collect();
@@ -150,11 +152,11 @@ fn a_sound_too_far_to_hear_costs_no_mixing_and_is_not_cut_in_or_out() {
     let sound = control(1.0);
     play(&handle, &sound, &level(1.0), looping());
     listen(&mut mixer, 2);
-    sound.set_gain(StereoGain::default());
+    sound.place(Placed::default());
     let leaving = listen(&mut mixer, 10);
     assert!(!sound.is_mixed());
     assert_eq!(leaving.last(), Some(&0.0));
-    sound.set_gain(StereoGain::centred(1.0));
+    sound.place(Placed::centred(1.0));
     let returning = listen(&mut mixer, 10);
     assert!(sound.is_mixed());
     assert!((returning.last().unwrap() - 0.5).abs() < 1e-3);
@@ -193,9 +195,9 @@ fn a_stop_fades_as_long_as_asked_and_a_fade_in_starts_silent() {
     let half = listen(&mut mixer, blocks(0.25));
     assert!((half.last().unwrap() - 0.25).abs() < 0.02);
     // Its level follows a change at once, whatever the fade.
-    sound.set_gain(StereoGain::centred(0.0));
+    sound.place(Placed::centred(0.0));
     assert_eq!(listen(&mut mixer, blocks(0.03)).last(), Some(&0.0));
-    sound.set_gain(StereoGain::centred(1.0));
+    sound.place(Placed::centred(1.0));
     listen(&mut mixer, blocks(0.5));
     sound.stop(0.5);
     listen(&mut mixer, blocks(0.4));
@@ -346,12 +348,12 @@ fn a_streamed_sound_heard_again_is_where_it_would_have_been() {
     handle.play(Voice::new(Arc::clone(&playing), sound, looping()));
     fill(&mut feeder);
     listen(&mut mixer, 10);
-    playing.set_gain(StereoGain::default());
+    playing.place(Placed::default());
     for _ in 0..1000 {
         listen(&mut mixer, 1);
         fill(&mut feeder);
     }
-    playing.set_gain(StereoGain::centred(1.0));
+    playing.place(Placed::centred(1.0));
     listen(&mut mixer, 1);
     fill(&mut feeder);
     listen(&mut mixer, 10);

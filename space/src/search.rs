@@ -338,6 +338,11 @@ impl Search {
         &self.shut
     }
 
+    /// Where it goes out from, in the map's frame.
+    pub(crate) fn listener(&self) -> [f32; 3] {
+        self.listener
+    }
+
     /// Corners and beams, to report.
     pub fn size(&self) -> (usize, usize) {
         (self.roots.len(), self.beams.len())

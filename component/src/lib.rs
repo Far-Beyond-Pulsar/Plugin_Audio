@@ -40,5 +40,7 @@ mod space;
 pub mod spatial;
 #[cfg(feature = "playback")]
 pub mod system;
+#[cfg(feature = "playback")]
+mod worn;
 
 pub use component::*;

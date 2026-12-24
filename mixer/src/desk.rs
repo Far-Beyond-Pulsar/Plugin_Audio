@@ -9,14 +9,18 @@
 //! [`MixControl`] and needs no new desk.
 //!
 //! A bus nothing plays into costs next to nothing. One that is heard costs
-//! about what a voice does, and more for each filter it uses.
+//! about what a voice does, and more for each filter it uses. On headphones a
+//! bus holds what goes to every speaker around the head
+//! ([`stage`](crate::stage)), so what it does it does to every direction.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use quasar_dsp::biquad::BiquadFilter;
+use quasar_dsp::vbap::ramp_add;
 
 use crate::voice::{approach, load, per_block, store};
+use crate::wave::{AROUND, Wave, bits};
 use crate::{BLOCK, RATE};
 
 /// Decibels from which on down a level is silence.
@@ -473,7 +477,8 @@ impl Desk {
     }
 
     /// Every bus into the one it plays into, and the first into `out`.
-    pub(crate) fn mix(&mut self, out: &mut Wave) {
+    /// `loudness` is how loud each speaker around is on the left and right.
+    pub(crate) fn mix(&mut self, out: &mut Wave, loudness: Option<&[[f32; 2]; AROUND]>) {
         for strip in &mut self.strips {
             strip.open();
         }
@@ -484,7 +489,7 @@ impl Desk {
                 Some(parent) => (&mut parent.wave, Some(&mut parent.fed)),
                 None => (&mut *out, None),
             };
-            if strip.play(into)
+            if strip.play(into, loudness)
                 && let Some(fed) = fed
             {
                 *fed = true;
@@ -507,11 +512,8 @@ impl Desk {
     }
 }
 
-/// A block of both ears.
-pub(crate) type Wave = [[f32; BLOCK]; 2];
-
 /// Blocks a bus goes on after its last sound: its filters ring for less.
-const TAIL: u32 = 10;
+const TAIL: u8 = 10;
 
 /// A bus at work.
 struct Strip {
@@ -537,10 +539,12 @@ struct State {
     open: f32,
     gain: f32,
     range: Range,
-    filters: [Filter; 5],
+    filters: Box<Filters>,
     squeeze: Squeeze,
-    /// Blocks left to play with nothing fed.
-    tail: u32,
+    /// Blocks left to play with nothing fed, and for each speaker around the
+    /// head.
+    tail: u8,
+    around: [u8; AROUND],
     /// How loud the last block was, after the fader.
     level: f32,
     peak: [f32; 2],
@@ -549,7 +553,7 @@ struct State {
 impl Strip {
     fn new(bus: Bus) -> Self {
         Self {
-            wave: [[0.0; BLOCK]; 2],
+            wave: Wave::new(),
             fed: false,
             to_volume: 0.0,
             to_range: Range::default(),
@@ -565,6 +569,7 @@ impl Strip {
                 filters: Default::default(),
                 squeeze: Squeeze::default(),
                 tail: 0,
+                around: [0; AROUND],
                 level: 0.0,
                 peak: [0.0; 2],
             },
@@ -577,13 +582,13 @@ impl Strip {
     fn open(&mut self) {
         let from = std::mem::replace(&mut self.state.open, self.to_open);
         if self.fed && (from < 1.0 || self.to_open < 1.0) {
-            ramp(&mut self.wave, from, self.to_open);
+            self.wave.ramp(from, self.to_open);
         }
     }
 
     /// Filter what the bus holds, add it to `into`, and empty the bus.
     /// Whether anything was added.
-    fn play(&mut self, into: &mut Wave) -> bool {
+    fn play(&mut self, into: &mut Wave, loudness: Option<&[[f32; 2]; AROUND]>) -> bool {
         let state = &mut self.state;
         if std::mem::take(&mut self.fed) {
             state.tail = TAIL;
@@ -611,25 +616,53 @@ impl Strip {
         };
         const Q: f32 = std::f32::consts::FRAC_1_SQRT_2;
         let (range, tone) = (state.range, self.bus.tone);
-        let [high_pass, low_pass, low, middle, high] = &mut state.filters;
         let wave = &mut self.wave;
-        high_pass.play(wave, range.high_pass > OPEN_HIGH_PASS * 1.01, |f| {
-            f.set_highpass_q(range.high_pass, Q, rate);
-        });
-        low_pass.play(wave, range.low_pass < OPEN_LOW_PASS * 0.99, |f| {
-            f.set_lowpass_q_f64(range.low_pass, Q, rate);
-        });
-        low.play(wave, tone.low != 0.0, |f| {
-            f.set_low_shelf(120.0, tone.low, rate);
-        });
-        middle.play(wave, tone.middle != 0.0, |f| {
-            f.set_peaking(tone.middle_hz.clamp(20.0, 20_000.0), 1.0, tone.middle, rate);
-        });
-        high.play(wave, tone.high != 0.0, |f| {
-            f.set_high_shelf(6_000.0, tone.high, rate);
-        });
+        let mut around = 0;
+        for (at, tail) in state.around.iter_mut().enumerate() {
+            let is_fed = wave.around_fed() >> at & 1 == 1;
+            *tail = if is_fed { TAIL } else { tail.saturating_sub(1) };
+            around |= u64::from(*tail > 0) << at;
+        }
+        let filter = |on: bool, set: &dyn Fn(&mut BiquadFilter)| {
+            on.then(|| {
+                let mut filter = BiquadFilter::default();
+                set(&mut filter);
+                filter.coefficients()
+            })
+        };
+        let how = [
+            filter(range.high_pass > OPEN_HIGH_PASS * 1.01, &|f| {
+                f.set_highpass_q(range.high_pass, Q, rate);
+            }),
+            filter(range.low_pass < OPEN_LOW_PASS * 0.99, &|f| {
+                f.set_lowpass_q_f64(range.low_pass, Q, rate);
+            }),
+            filter(tone.low != 0.0, &|f| {
+                f.set_low_shelf(120.0, tone.low, rate);
+            }),
+            filter(tone.middle != 0.0, &|f| {
+                f.set_peaking(tone.middle_hz.clamp(20.0, 20_000.0), 1.0, tone.middle, rate);
+            }),
+            filter(tone.high != 0.0, &|f| {
+                f.set_high_shelf(6_000.0, tone.high, rate);
+            }),
+        ];
+        state.filters.play(wave, around, &how);
+        // What is heard of it, near enough to say how loud that is: what the
+        // speakers around the head play, by how loud each is.
+        let mut heard = wave.ears;
+        if let Some(loudness) = loudness {
+            for at in bits(around) {
+                for (heard, gain) in heard.iter_mut().zip(loudness[at]) {
+                    if gain > 0.0 {
+                        ramp_add(heard, wave.around(at), gain, gain);
+                    }
+                }
+            }
+        }
+        let mut gains = [1.0; BLOCK];
         match &self.bus.compressor {
-            Some(compressor) => state.squeeze.play(compressor, wave),
+            Some(compressor) => state.squeeze.play(compressor, &heard, &mut gains),
             None => state.squeeze = Squeeze::default(),
         }
         let from = state.gain;
@@ -637,21 +670,31 @@ impl Strip {
         let step = per_block(0.0) * from.max(self.to_gain).max(1.0);
         state.gain = approach(from, self.to_gain, step);
         let slope = (state.gain - from) / BLOCK as f32;
+        for (i, gain) in gains.iter_mut().enumerate() {
+            *gain *= from + slope * i as f32;
+        }
         let (mut peak, mut power) = ([0.0f32; 2], 0.0f32);
-        for ((wave, into), peak) in wave.iter_mut().zip(into).zip(&mut peak) {
-            for (i, (sample, into)) in wave.iter_mut().zip(into).enumerate() {
-                let out = *sample * (from + slope * i as f32);
-                *into += out;
-                *sample = 0.0;
+        for (heard, peak) in heard.iter().zip(&mut peak) {
+            for (sample, gain) in heard.iter().zip(&gains) {
+                let out = sample * gain;
                 *peak = peak.max(out.abs());
                 power += out * out;
             }
         }
+        for (wave, into) in wave.ears.iter().zip(&mut into.ears) {
+            for ((sample, gain), into) in wave.iter().zip(&gains).zip(into) {
+                *into += sample * gain;
+            }
+        }
+        for at in bits(around) {
+            into.add_through(at, wave.around(at), &gains);
+        }
+        wave.clear();
         if power.is_finite() {
             state.level = (power / (2 * BLOCK) as f32).sqrt();
         } else {
             // A sound that was no number would ring in the filters for ever.
-            state.filters = Default::default();
+            *state.filters = Filters::default();
             state.squeeze = Squeeze::default();
             state.level = 0.0;
         }
@@ -674,45 +717,120 @@ impl Strip {
     }
 }
 
-fn ramp(wave: &mut Wave, from: f32, to: f32) {
-    let slope = (to - from) / BLOCK as f32;
-    for channel in wave {
-        for (i, sample) in channel.iter_mut().enumerate() {
-            *sample *= from + slope * i as f32;
+/// The filters of a bus, one after the other.
+const CHAIN: usize = 5;
+/// What each of them does: Quasar's numbers, or nothing while it is off.
+type How = [Option<[f32; 5]>; CHAIN];
+
+/// The filters at work on all of a [`Wave`].
+#[derive(Clone, Default)]
+struct Filters {
+    ears: [Memory<2>; CHAIN],
+    around: [[Memory<4>; CHAIN]; AROUND / 4],
+}
+const _: () = assert!(AROUND.is_multiple_of(4));
+
+/// What a filter remembers of `N` signals: the last two samples that went in
+/// and that came out.
+#[derive(Clone, Copy)]
+struct Memory<const N: usize> {
+    ins: [[f32; N]; 2],
+    outs: [[f32; N]; 2],
+}
+
+impl<const N: usize> Default for Memory<N> {
+    fn default() -> Self {
+        Self {
+            ins: [[0.0; N]; 2],
+            outs: [[0.0; N]; 2],
         }
     }
 }
 
-/// One filter for both ears.
-#[derive(Clone, Default)]
-struct Filter([BiquadFilter; 2]);
-
-impl Filter {
-    /// Filter `wave` when `on`. One that is off still sees the end of each
-    /// block, so that it starts from what was heard and not from silence.
-    fn play(&mut self, wave: &mut Wave, on: bool, set: impl Fn(&mut BiquadFilter)) {
-        if on {
-            let [left, right] = &mut self.0;
-            set(left);
-            let [b0, b1, b2, a1, a2] = left.coefficients();
-            right.set_coefficients(b0, b1, b2, a1, a2);
-            // Both at once, and on copies: the processor then keeps what the
-            // filters hold in its registers, at half the time.
-            let mut at_work = (left.clone(), right.clone());
-            let [wave_left, wave_right] = wave;
-            for (l, r) in wave_left.iter_mut().zip(wave_right) {
-                *l = at_work.0.process(*l);
-                *r = at_work.1.process(*r);
+impl<const N: usize> Memory<N> {
+    fn filter(&mut self, [b0, b1, b2, a1, a2]: [f32; 5], signals: &mut [[f32; N]; BLOCK]) {
+        let ([mut x1, mut x2], [mut y1, mut y2]) = (self.ins, self.outs);
+        for x in signals {
+            let mut y = [0.0; N];
+            for n in 0..N {
+                // What the last sample made comes in last: the next one waits
+                // for no more than that.
+                let before = b0 * x[n] + b1 * x1[n] + b2 * x2[n] - a2 * y2[n];
+                y[n] = before - a1 * y1[n];
             }
-            (*left, *right) = at_work;
-            return;
+            (x2, x1, y2, y1) = (x1, *x, y1, y);
+            *x = y;
         }
-        for (filter, channel) in self.0.iter_mut().zip(wave) {
-            filter.set_coefficients(1.0, 0.0, 0.0, 0.0, 0.0);
-            filter.process(channel[BLOCK - 2]);
-            filter.process(channel[BLOCK - 1]);
+        (self.ins, self.outs) = ([x1, x2], [y1, y2]);
+    }
+}
+
+impl Filters {
+    /// Filter the ears of `wave`, and those of its speakers around the head
+    /// that `around` has a bit for.
+    fn play(&mut self, wave: &mut Wave, around: u64, how: &How) {
+        chain(&mut self.ears, how, &mut wave.ears);
+        for (group, memory) in self.around.iter_mut().enumerate() {
+            if around >> (4 * group) & 0b1111 != 0 {
+                chain(memory, how, wave.around_four(group));
+            }
         }
     }
+}
+
+/// Bring `waves` through the filters that are on. One that is off still sees
+/// the end of each block, so that it starts from what was heard and not from
+/// silence.
+///
+/// All signals go side by side, which a processor does as quickly as one.
+fn chain<const N: usize>(
+    memory: &mut [Memory<N>; CHAIN],
+    how: &How,
+    waves: &mut [[f32; BLOCK]; N],
+) {
+    let mut count = 0;
+    let mut on = [([0.0; 5], Memory::<N>::default()); CHAIN];
+    for (how, memory) in how.iter().zip(&*memory) {
+        if let Some(how) = how {
+            on[count] = (*how, *memory);
+            count += 1;
+        }
+    }
+    let on = &mut on[..count];
+    let last = |waves: &[[f32; BLOCK]; N]| [1, 2].map(|back| lanes(|n| waves[n][BLOCK - back]));
+    let mut seen = last(waves);
+    if !on.is_empty() {
+        // Side by side in memory too.
+        let mut signals = [[0.0; N]; BLOCK];
+        for (n, wave) in waves.iter().enumerate() {
+            for (signals, sample) in signals.iter_mut().zip(wave) {
+                signals[n] = *sample;
+            }
+        }
+        for (how, memory) in &mut *on {
+            memory.filter(*how, &mut signals);
+        }
+        for (n, wave) in waves.iter_mut().enumerate() {
+            for (signals, sample) in signals.iter().zip(wave) {
+                *sample = signals[n];
+            }
+        }
+    }
+    let mut on = on.iter();
+    for (how, memory) in how.iter().zip(memory) {
+        *memory = match how.and_then(|_| on.next()) {
+            Some((_, memory)) => *memory,
+            None => Memory {
+                ins: seen,
+                outs: seen,
+            },
+        };
+        seen = memory.outs;
+    }
+}
+
+fn lanes<const N: usize>(of: impl Fn(usize) -> f32) -> [f32; N] {
+    std::array::from_fn(of)
 }
 
 /// A compressor at work.
@@ -728,7 +846,8 @@ impl Squeeze {
     /// Decibels around the threshold over which it takes hold.
     const KNEE: f32 = 6.0;
 
-    fn play(&mut self, how: &Compressor, wave: &mut Wave) {
+    /// What to play `heard` at, sample by sample, into `gains`.
+    fn play(&mut self, how: &Compressor, heard: &[[f32; BLOCK]; 2], gains: &mut [f32; BLOCK]) {
         let share = |seconds: f32| {
             let looks = seconds.max(1.0e-4) * RATE as f32 / Self::LOOK as f32;
             1.0 - (-1.0 / looks).exp()
@@ -736,16 +855,17 @@ impl Squeeze {
         let (attack, release) = (share(how.attack), share(how.release));
         let kept = 1.0 - 1.0 / how.ratio.max(1.0);
         let makeup = amplitude(how.makeup);
-        let [left, right] = wave;
+        let [left, right] = heard;
         let looks = left
-            .chunks_exact_mut(Self::LOOK)
-            .zip(right.chunks_exact_mut(Self::LOOK));
+            .chunks_exact(Self::LOOK)
+            .zip(right.chunks_exact(Self::LOOK))
+            .zip(gains.chunks_exact_mut(Self::LOOK));
         let mut from = amplitude(self.reduction) * makeup;
-        for (left, right) in looks {
+        for ((left, right), gains) in looks {
             // Both ears by the louder one, or the middle would wander.
             let loudest = left
                 .iter()
-                .chain(&*right)
+                .chain(right)
                 .fold(0.0f32, |most, sample| most.max(sample.abs()));
             let over = decibels(loudest) - how.above;
             let over = if over <= -Self::KNEE / 2.0 {
@@ -764,10 +884,8 @@ impl Squeeze {
             self.reduction += (wanted - self.reduction) * share;
             let to = amplitude(self.reduction) * makeup;
             let slope = (to - from) / Self::LOOK as f32;
-            for (i, (left, right)) in left.iter_mut().zip(right).enumerate() {
-                let gain = from + slope * i as f32;
-                *left *= gain;
-                *right *= gain;
+            for (i, gain) in gains.iter_mut().enumerate() {
+                *gain = from + slope * i as f32;
             }
             from = to;
         }

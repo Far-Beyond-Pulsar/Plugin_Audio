@@ -5,6 +5,7 @@
 //! What a sound is (its file, volume, pitch, distances) stays on its
 //! component.
 
+use audio_mixer::MOST_WITH_WALLS;
 use engine_state::settings::{
     ConfigManager, DropdownOption, FieldType, NS_PROJECT, NamespaceSchema, SchemaEntry, Validator,
 };
@@ -37,6 +38,42 @@ impl Falloff {
     ];
 }
 
+crate::mixer::name_type! {
+    /// A way of listening, by its name ([`HeardOn::named`]). The editor
+    /// offers those there are.
+    HeardOnName
+}
+
+/// What the player listens with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HeardOn {
+    /// What the system says its output is; speakers where it does not say.
+    #[default]
+    Automatic,
+    /// Two, or as many as the output has around the room.
+    Speakers,
+    Headphones,
+}
+
+impl HeardOn {
+    pub const ALL: [(Self, &'static str); 3] = [
+        (Self::Automatic, "Automatic"),
+        (Self::Speakers, "Speakers"),
+        (Self::Headphones, "Headphones"),
+    ];
+
+    pub fn name(self) -> &'static str {
+        Self::ALL[self as usize].1
+    }
+
+    /// The one called `name`, in capitals or not.
+    pub fn named(name: &str) -> Option<Self> {
+        let mut all = Self::ALL.iter();
+        all.find(|(_, known)| known.eq_ignore_ascii_case(name.trim()))
+            .map(|(heard_on, _)| *heard_on)
+    }
+}
+
 /// How a session's sounds are mixed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioConfig {
@@ -45,13 +82,17 @@ pub struct AudioConfig {
     /// Most sounds mixed at once: the loudest. The others play on unheard.
     pub max_voices: usize,
     pub falloff: Falloff,
-    /// Positional sources are placed left and right; off, they only fade
+    /// What sounds are placed for, until a script says otherwise.
+    pub heard_on: HeardOn,
+    /// Positional sources are heard from where they are; off, they only fade
     /// with distance (mono output, or one-sided hearing).
     pub stereo_panning: bool,
     /// Sounds go around walls and are duller through them.
     pub walls: bool,
     /// How much of the place they are in is heard: 1 is as it would be.
     pub reverb: f32,
+    /// The most sounds whose nearest walls are heard one by one: the loudest.
+    pub reflections: usize,
     /// Decoded sounds kept for reuse, in bytes; sounds no voice plays are
     /// dropped first.
     pub clip_cache_bytes: usize,
@@ -63,9 +104,11 @@ impl Default for AudioConfig {
             mixer: String::new(),
             max_voices: 64,
             falloff: Falloff::Inverse,
+            heard_on: HeardOn::Automatic,
             stereo_panning: true,
             walls: true,
             reverb: 1.0,
+            reflections: 8,
             clip_cache_bytes: 256 << 20,
         }
     }
@@ -96,6 +139,9 @@ impl AudioConfig {
                         .map(|(falloff, _, _)| *falloff)
                 })
                 .unwrap_or(defaults.falloff),
+            heard_on: get("heard_on")
+                .and_then(|v| HeardOn::named(v.as_str().ok()?))
+                .unwrap_or(defaults.heard_on),
             stereo_panning: get("stereo_panning")
                 .and_then(|v| v.as_bool().ok())
                 .unwrap_or(defaults.stereo_panning),
@@ -105,6 +151,7 @@ impl AudioConfig {
             reverb: get("reverb")
                 .and_then(|v| v.as_float().ok())
                 .map_or(defaults.reverb, |v| v.clamp(0.0, 2.0) as f32),
+            reflections: int("reflections", defaults.reflections).min(MOST_WITH_WALLS),
             clip_cache_bytes: int("clip_cache_mb", defaults.clip_cache_bytes >> 20)
                 .saturating_mul(1 << 20),
         }
@@ -165,9 +212,30 @@ pub fn register(cfg: &'static ConfigManager) {
             )),
         )
         .setting(
+            "heard_on",
+            SchemaEntry::new(
+                "On headphones, positional sources are heard all around: behind, above and below \
+                 too. Speakers are two, or as many as the system has around the room (4, 5.1 or \
+                 7.1). Automatic goes by what the system says is plugged in, which only Windows \
+                 does; elsewhere it means two speakers. Set Listening On lets a player choose",
+                defaults.heard_on.name(),
+            )
+            .label("Listening On")
+            .page("Spatial")
+            .field_type(FieldType::Dropdown {
+                options: HeardOn::ALL
+                    .iter()
+                    .map(|(_, name)| DropdownOption::new(*name, *name))
+                    .collect(),
+            })
+            .validator(Validator::string_one_of(
+                HeardOn::ALL.iter().map(|(_, name)| *name),
+            )),
+        )
+        .setting(
             "stereo_panning",
             SchemaEntry::new(
-                "Positional sources are heard to the left or right of the view. Off, both \
+                "Positional sources are heard from where they are around the view. Off, both \
                  ears hear the same, fading only with distance",
                 defaults.stereo_panning,
             )
@@ -202,6 +270,23 @@ pub fn register(cfg: &'static ConfigManager) {
                 step: 0.05,
             })
             .validator(Validator::float_range(0.0, 2.0)),
+        )
+        .setting(
+            "reflections",
+            SchemaEntry::new(
+                "The loudest positional sources are also heard from the walls, floor and ceiling \
+                 next to them, each a moment later and from its own side, so one hears how close \
+                 a wall is. This is how many of them. The rest only have the reverb, which sets \
+                 how loud these are too",
+                defaults.reflections as i64,
+            )
+            .label("Sounds with Reflections")
+            .page("Spatial")
+            .field_type(sizes(&[0, 4, 8, 16], |v| match v {
+                0 => "None".to_owned(),
+                v => format!("{v} sounds"),
+            }))
+            .validator(Validator::int_range(0, MOST_WITH_WALLS as i64)),
         )
         .setting(
             "max_voices",
@@ -248,13 +333,27 @@ mod tests {
     }
 
     #[test]
+    fn a_way_of_listening_is_known_by_its_name() {
+        for (heard_on, name) in HeardOn::ALL {
+            assert_eq!(heard_on.name(), name);
+            assert_eq!(
+                HeardOn::named(&format!(" {} ", name.to_lowercase())),
+                Some(heard_on)
+            );
+        }
+        assert_eq!(HeardOn::named("a tin can"), None);
+    }
+
+    #[test]
     fn every_setting_reaches_the_configuration() {
         for (key, value) in [
             (MIXER, ConfigValue::String("audio/game.mixer".into())),
             ("falloff", ConfigValue::String("linear".into())),
+            ("heard_on", ConfigValue::String("Headphones".into())),
             ("stereo_panning", ConfigValue::Bool(false)),
             ("walls", ConfigValue::Bool(false)),
             ("reverb", ConfigValue::Float(0.5)),
+            ("reflections", ConfigValue::Int(4)),
             ("max_voices", ConfigValue::Int(16)),
             ("clip_cache_mb", ConfigValue::Int(64)),
         ] {

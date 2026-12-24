@@ -139,7 +139,7 @@ impl LiveSession {
 /// What the state of a sound follows from.
 pub(crate) struct Seen<'a> {
     pub sound: &'a Sound,
-    /// The louder ear's gain, without the bus.
+    /// Its level, without the bus.
     pub gain: f32,
     pub listener: Option<&'a ViewPose>,
     pub is_mixed: bool,

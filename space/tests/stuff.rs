@@ -2,55 +2,8 @@
 
 mod level;
 
-use std::sync::Arc;
-
-use audio_space::{COLUMN, COLUMNS, Heard, Map, Panel, Search, Shut, Solid, Stuff, TILE, Tile};
-use level::Random;
-
-const TILES: i32 = 3;
-const HIGH: f64 = 3.0;
-const EARS: f64 = 1.5;
-
-/// Ground at 0 and a ceiling, all of `stuff`, with what `solid` adds at an x
-/// and z, and `panels`.
-fn map_of(
-    stuff: Stuff,
-    solid: impl Fn(f64, f64) -> Option<Stuff>,
-    panels: impl IntoIterator<Item = Panel>,
-) -> Map {
-    let panels: Vec<Panel> = panels.into_iter().collect();
-    let places = (0..TILES).flat_map(|z| (0..TILES).map(move |x| [x, z]));
-    Map::new(places.map(|place| {
-        let columns = |column: &mut dyn FnMut(&[Solid])| {
-            for index in 0..COLUMNS * COLUMNS {
-                let at = [index % COLUMNS, index / COLUMNS];
-                let [x, z] =
-                    [0, 1].map(|i| f64::from(place[i]) * TILE + (at[i] as f64 + 0.5) * COLUMN);
-                let piece = |low, high, stuff| Solid { low, high, stuff };
-                let mut solids = vec![piece(f64::NEG_INFINITY, 0.0, stuff)];
-                solids.extend(solid(x, z).map(|stuff| piece(0.0, HIGH, stuff)));
-                solids.push(piece(HIGH, f64::INFINITY, stuff));
-                column(&solids);
-            }
-        };
-        (place, Arc::new(Tile::of(place, columns, panels.clone())))
-    }))
-}
-
-/// A wall from one place in plan to another, from the ground up.
-fn panel(a: [f64; 2], b: [f64; 2], high: f64, metres: f32, stuff: Stuff) -> Panel {
-    let corner = |[x, z]: [f64; 2], y| [x, y, z];
-    Panel {
-        corners: [
-            corner(a, 0.0),
-            corner(b, 0.0),
-            corner(b, high),
-            corner(a, high),
-        ],
-        metres,
-        stuff,
-    }
-}
+use audio_space::{Heard, Map, Panel, Search, Shut, Stuff};
+use level::{EARS, HIGH, Random, map_of, panel};
 
 fn hear(map: &Map, listener: [f64; 2], sound: [f64; 2]) -> Heard {
     let at = |[x, z]: [f64; 2]| [x, EARS, z];

@@ -11,6 +11,7 @@ use pulsar_script_vm::{Host, NativeBuilder, NativeFn, Obj, ScriptError};
 
 use crate::component::{self, AudioRequest, AudioSourceComponent, Place, Player, Sound};
 use crate::mixer::{EFFECTS, INTERFACE};
+use crate::settings::{AudioConfig, HeardOn};
 
 /// What the plugin's root registers.
 pub fn all() -> Vec<NativeFn> {
@@ -27,6 +28,8 @@ pub fn all() -> Vec<NativeFn> {
         start_mix(),
         stop_mix(),
         is_mix_on(),
+        set_listening_on(),
+        listening_on(),
     ]
 }
 
@@ -256,6 +259,47 @@ fn is_mix_on() -> NativeFn {
     .side_effect_free()
     .build(|host: &mut Host, mix: String| {
         component::wanted(host.world()).is_some_and(|wanted| wanted.mixes.contains(&key(&mix)))
+    })
+}
+
+fn set_listening_on() -> NativeFn {
+    node(
+        "audio::set_listening_on",
+        "Set Listening On",
+        "What the player listens with: Headphones, Speakers, or Automatic to go by what the \
+         system says is plugged in. For the settings of a player. On headphones, sounds in the \
+         world are heard all around. It holds until the game ends.",
+    )
+    .attr("pin_type.with", "HeardOnName")
+    .params(["with"])
+    .build(|host: &mut Host, with: String| {
+        let Some(heard_on) = HeardOn::named(&with) else {
+            tracing::warn!(
+                "audio: a script chose to listen on '{with}', which is none of Automatic, \
+                 Speakers and Headphones"
+            );
+            return Ok(());
+        };
+        component::want(host.world_mut()?, |wanted| {
+            wanted.heard_on = Some(heard_on);
+        });
+        Ok::<_, ScriptError>(())
+    })
+}
+
+fn listening_on() -> NativeFn {
+    node(
+        "audio::listening_on",
+        "Listening On",
+        "What the player listens with: what Set Listening On chose, or the project's setting.",
+    )
+    .side_effect_free()
+    .build(|host: &mut Host| {
+        let chosen = component::wanted(host.world()).and_then(|wanted| wanted.heard_on);
+        let heard_on = chosen.unwrap_or_else(|| {
+            AudioConfig::from_config(engine_state::settings::global_config()).heard_on
+        });
+        heard_on.name().to_owned()
     })
 }
 

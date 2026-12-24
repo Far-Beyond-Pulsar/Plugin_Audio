@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use audio_component::engine::{self, AudioEngine, Listening, PlayCommand};
-use audio_mixer::{Overview, SoundInfo, Start, StereoGain, VoiceControl};
+use audio_mixer::{Overview, Placed, SoundInfo, Start, VoiceControl};
 use editor_task_queue::{TaskDescription, TaskDuration};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
@@ -92,7 +92,7 @@ impl SoundPanel {
             looping: false,
             _volume_changes: cx.subscribe(&volume, |this, _, _: &SliderEvent, cx| {
                 if let Some(playing) = &this.playing {
-                    playing.control.set_gain(this.gain(cx));
+                    playing.control.place(this.gain(cx));
                 }
             }),
             volume,
@@ -109,8 +109,8 @@ impl SoundPanel {
     }
 
     /// The slider as loudness: evenly spaced to the ear, not to the number.
-    fn gain(&self, cx: &App) -> StereoGain {
-        StereoGain::centred(self.volume.read(cx).value().end().powi(2))
+    fn gain(&self, cx: &App) -> Placed {
+        Placed::centred(self.volume.read(cx).value().end().powi(2))
     }
 
     fn is_heard(&self) -> bool {

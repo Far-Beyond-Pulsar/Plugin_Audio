@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use audio_mixer::Air;
-use audio_space::{Beyond, Heard, Map, Passage, Place, Search, TILE};
+use audio_mixer::{Air, MOST_THROWN};
+use audio_space::{Beyond, Bounce, Heard, MOST_BOUNCES, Map, Passage, Place, Search, TILE};
 use editor_task_queue::{ServiceDescription, ServiceHandle, TaskContext, ThreadRole};
 use glam::DVec3;
 use pulsar_scenedb::World;
@@ -50,6 +50,8 @@ struct Told {
     listener: [f64; 3],
     /// Every sound with a place, by its number.
     sounds: Vec<(u64, [f64; 3])>,
+    /// Those whose walls are heard.
+    important: Vec<(u64, [f64; 3])>,
     /// Those that sounds come through, closest first.
     passages: Vec<Passage>,
     /// The level's solid things, when they are others than before.
@@ -63,6 +65,7 @@ struct Told {
 struct Answer {
     solved: Option<Arc<Solved>>,
     heard: Arc<HashMap<u64, Heard>>,
+    bounces: Arc<HashMap<u64, Vec<Bounce>>>,
     place: Place,
 }
 
@@ -174,8 +177,15 @@ impl Space {
         });
     }
 
-    /// Say where everything is now.
-    pub fn tell(&mut self, world: &World, listener: [f64; 3], sounds: Vec<(u64, [f64; 3])>) {
+    /// Say where everything is now: the listener, the sounds, and those of
+    /// them that are `important` enough for their walls to be heard.
+    pub fn tell(
+        &mut self,
+        world: &World,
+        listener: [f64; 3],
+        sounds: Vec<(u64, [f64; 3])>,
+        important: Vec<(u64, [f64; 3])>,
+    ) {
         let sources = pulsar_solids::sources(world);
         self.passages = closest(pulsar_solids::passages(world), listener.into());
         self.listener = Some(listener);
@@ -186,6 +196,7 @@ impl Space {
         }
         told.listener = listener;
         told.sounds = sounds;
+        told.important = important;
         told.passages.clone_from(&self.passages);
         told.is_new = true;
         drop(told);
@@ -222,6 +233,23 @@ impl Space {
         match &self.after {
             Some(passage) => passage.carried(&heard),
             None => heard,
+        }
+    }
+
+    /// What walls throw back of the sound `id` at `place`. Of one that is not
+    /// known yet it is worked out here if it is `important`.
+    pub fn bounces(&mut self, id: u64, place: [f64; 3], important: bool) -> Vec<Bounce> {
+        // On the other side of a passage there are other walls.
+        if self.after.is_some() {
+            return Vec::new();
+        }
+        match (self.answer.bounces.get(&id), &self.answer.solved) {
+            (Some(bounces), _) => bounces.clone(),
+            (None, Some(solved)) if important && self.placed < AT_ONCE => {
+                self.placed += 1;
+                solved.search.bounces(&solved.map, place)
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -270,6 +298,7 @@ fn run(shared: &Shared, ctx: &TaskContext) {
         let began = Instant::now();
         told.is_new = false;
         let (listener, sounds) = (told.listener, told.sounds.clone());
+        let important = told.important.clone();
         let passages = told.passages.clone();
         if let Some(sources) = told.sources.take() {
             ground.tiles.set_sources(sources);
@@ -320,8 +349,13 @@ fn run(shared: &Shared, ctx: &TaskContext) {
         };
         solved = Some(Arc::clone(&found));
         let heard = |(id, place): &(u64, [f64; 3])| (*id, found.hear(*place));
+        let bounces = |(id, place): &(u64, [f64; 3])| {
+            let bounces = found.search.bounces(&found.map, *place);
+            (*id, bounces)
+        };
         let answer = Answer {
             heard: Arc::new(sounds.iter().map(heard).collect()),
+            bounces: Arc::new(important.iter().map(bounces).collect()),
             place: found
                 .map
                 .place(found.search.shut(), listener)
@@ -424,6 +458,43 @@ impl Way {
             loss: [0, 1, 2].map(|i| (heard.loss[i] + self.loss[i]).max(0.0)),
             echo: heard.echo + self.echo,
         }
+    }
+}
+
+/// Metres a wall's image of a sound moves at most between two answers. One
+/// that is further away is another wall's.
+const SAME_WALL: f64 = 1.0;
+const _: () = assert!(MOST_BOUNCES <= MOST_THROWN);
+
+/// The walls that a sound is heard from. Each keeps its number as long as it
+/// is there.
+#[derive(Clone, Debug, Default)]
+pub struct Walls([Option<Bounce>; MOST_BOUNCES]);
+
+impl Walls {
+    /// Whether there are any.
+    pub fn are_any(&self) -> bool {
+        self.0.iter().any(Option::is_some)
+    }
+
+    /// The walls as they are now, by their numbers.
+    pub fn follow(&mut self, mut found: Vec<Bounce>) -> &[Option<Bounce>; MOST_BOUNCES] {
+        for wall in &mut self.0 {
+            *wall = wall.and_then(|before| {
+                let far = |bounce: &Bounce| DVec3::from(bounce.from).distance(before.from.into());
+                let all = found.iter().enumerate();
+                let (at, _) = all
+                    .map(|(at, bounce)| (at, far(bounce)))
+                    .filter(|(_, far)| *far < SAME_WALL)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))?;
+                Some(found.remove(at))
+            });
+        }
+        let free = self.0.iter_mut().filter(|wall| wall.is_none());
+        for (wall, bounce) in free.zip(found) {
+            *wall = Some(bounce);
+        }
+        &self.0
     }
 }
 
