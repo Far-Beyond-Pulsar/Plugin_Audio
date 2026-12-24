@@ -51,6 +51,17 @@ test = "Pulsar-Native plugins/installed/tests/sounds.rs a_falling_crate_and_a_wa
 status = "verified"
 
 [[class]]
+name = "MusicComponent"
+category = "Audio"
+world_registered = true
+own_gpu_columns = false
+owner = "audio_component::component"
+disposition = "non-render: music has no place in the world; the pulsar.audio.update system plays it and sends its beats"
+target_contract = "10-actor-plugin-and-schedule-boundaries.md"
+test = "Pulsar-Native plugins/installed/tests/sounds.rs a_packaged_games_music_tells_a_blueprint_its_bars_and_a_sound_waits_for_its_beat"
+status = "verified"
+
+[[class]]
 name = "SoundEffectComponent"
 category = "Audio"
 world_registered = true

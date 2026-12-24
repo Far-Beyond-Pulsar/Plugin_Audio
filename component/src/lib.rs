@@ -12,6 +12,8 @@
 //!   ([`surface`]).
 //! - Sound graphs ([`graph`]): files that say which recordings make up a
 //!   sound, and how one plays ([`cue`]).
+//! - Music ([`music`]): files that say how a piece follows the game, and how
+//!   one plays, on its beat ([`score`]).
 //! - The engine ([`engine`]): the output device, loading and streaming.
 //! - The project's mixer ([`mixer`]): its buses, saved mixes and ducking, a
 //!   file. What a running session makes of it is `mixing`'s.
@@ -41,10 +43,13 @@ pub mod live;
 pub mod mixer;
 #[cfg(feature = "playback")]
 mod mixing;
+pub mod music;
 pub mod natives;
 pub mod noises;
 #[cfg(feature = "playback")]
 pub mod recorded;
+#[cfg(feature = "playback")]
+pub mod score;
 pub mod settings;
 #[cfg(feature = "playback")]
 mod space;

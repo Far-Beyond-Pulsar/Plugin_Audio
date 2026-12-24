@@ -38,6 +38,28 @@ pub fn is_graph(asset: &str) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case(EXTENSION))
 }
 
+/// Whether `asset` names what recordings are made into, not one of them.
+pub fn is_made(asset: &str) -> bool {
+    is_graph(asset) || crate::music::is_music(asset)
+}
+
+/// A file of the engine's own as `text`, if it is of `newest` or before.
+pub(crate) fn parse<T: serde::de::DeserializeOwned>(text: &str, newest: u32) -> Result<T, String> {
+    // The version first: what a newer one has in it is not an error here.
+    #[derive(Deserialize)]
+    struct Versioned {
+        #[serde(default)]
+        version: u32,
+    }
+    let Versioned { version } = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    if version > newest {
+        return Err(format!(
+            "it is from a newer version of the engine ({version}, this one reads {newest})"
+        ));
+    }
+    serde_json::from_str(text).map_err(|error| error.to_string())
+}
+
 /// What a parameter holds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -370,20 +392,7 @@ impl Kind {
 
 impl SoundGraph {
     pub fn parse(text: &str) -> Result<Self, String> {
-        // The version first: what a newer one has in it is not an error here.
-        #[derive(Deserialize)]
-        struct Versioned {
-            #[serde(default)]
-            version: u32,
-        }
-        let Versioned { version } =
-            serde_json::from_str(text).map_err(|error| error.to_string())?;
-        if version > VERSION {
-            return Err(format!(
-                "it is from a newer version of the engine ({version}, this one reads {VERSION})"
-            ));
-        }
-        serde_json::from_str(text).map_err(|error| error.to_string())
+        parse(text, VERSION)
     }
 
     pub fn read(path: &Path) -> Result<Self, String> {
@@ -472,7 +481,7 @@ pub enum Fault {
     Circle,
     /// It names no file, or no recording of the engine's.
     NoFile,
-    /// It names a sound graph.
+    /// It names a sound graph or a piece of music.
     GraphInGraph,
     /// It goes by a parameter that there is none of.
     NoParameter(String),
@@ -511,7 +520,7 @@ pub fn check(graph: &SoundGraph) -> Vec<Problem> {
         }
         match &node.kind {
             Kind::File { file, .. } if file.trim().is_empty() => found(of, Fault::NoFile),
-            Kind::File { file, .. } if is_graph(file) => found(of, Fault::GraphInGraph),
+            Kind::File { file, .. } if is_made(file) => found(of, Fault::GraphInGraph),
             Kind::Recording { recording, .. } if Bank::named(recording).is_none() => {
                 found(of, Fault::NoFile);
             }
@@ -531,17 +540,17 @@ pub fn check(graph: &SoundGraph) -> Vec<Problem> {
     problems
 }
 
-/// Counts the changes to graphs' files.
+/// Counts the changes to the files of graphs and music.
 static CHANGES: AtomicU64 = AtomicU64::new(0);
 
-/// Another number once the file of a graph has changed.
+/// Another number once the file of a graph or of music has changed.
 pub fn changes() -> u64 {
     CHANGES.load(Ordering::Acquire)
 }
 
-/// The file at `path` changed: sessions read their graphs again.
+/// The file at `path` changed: sessions read it again as they play it next.
 pub fn file_changed(path: &Path) -> bool {
-    let ours = is_graph(&path.to_string_lossy());
+    let ours = is_made(&path.to_string_lossy());
     if ours {
         CHANGES.fetch_add(1, Ordering::AcqRel);
     }

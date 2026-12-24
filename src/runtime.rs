@@ -2,7 +2,7 @@
 
 use audio_component::{
     AmbientSoundComponent, AudioSourceComponent, FootstepComponent, ImpactSoundComponent,
-    SoundEffectComponent,
+    MusicComponent, SoundEffectComponent,
 };
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use pulsar_component_lifecycle::ActorTable;
@@ -67,6 +67,10 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
             actor: lifecycle::<SoundEffectComponent>(),
             ..ClassSpec::default()
         })
+        .class::<MusicComponent>(ClassSpec {
+            actor: lifecycle::<MusicComponent>(),
+            ..ClassSpec::default()
+        })
         .class::<ImpactSoundComponent>(ClassSpec {
             actor: impacts(),
             ..ClassSpec::default()
@@ -96,7 +100,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         paused: audio_component::system::paused,
     });
 
-    // Sessions play a sound graph as it was saved last.
+    // Sessions play a sound graph or music as it was saved last.
     #[cfg(feature = "playback")]
     p.add(
         engine_backend::scene::game_hooks::AssetChangedRegistration {
@@ -172,6 +176,7 @@ mod tests {
             "AudioSourceComponent",
             "AmbientSoundComponent",
             "SoundEffectComponent",
+            "MusicComponent",
             "ImpactSoundComponent",
             "FootstepComponent",
         ] {

@@ -1,8 +1,10 @@
-//! The sound, sound graph and mixer file types and the tabs they open in.
+//! The sound, sound graph, music and mixer file types and the tabs they open in.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use audio_component::graph::SoundGraph;
+use audio_component::music::Music;
 use gpui::{App, AppContext as _, Window};
 use plugin_editor_api::file_types::copy_file_for_cook;
 use plugin_editor_api::*;
@@ -13,6 +15,7 @@ use ui::dock::PanelView;
 
 use crate::graph::GraphPanel;
 use crate::mixer::MixerPanel;
+use crate::music::MusicPanel;
 use crate::panel::SoundPanel;
 
 /// The provider's id.
@@ -20,6 +23,7 @@ pub const PROVIDER: &str = "com.pulsar.audio";
 const EDITOR: &str = "sound";
 const MIXER: &str = "audio-mixer";
 const GRAPH: &str = "sound-graph";
+const MUSIC: &str = "music";
 
 pub struct SoundProvider;
 
@@ -66,7 +70,19 @@ impl BuiltinEditorProvider for SoundProvider {
                 default_content: crate::graph::new(),
                 categories: vec![t!("Audio.Category").to_string()],
                 creation_directory: Some("audio".to_string()),
-                cook: crate::graph::cook,
+                cook: crate::cook::cook::<SoundGraph>,
+            }])
+            .chain([FileTypeDefinition {
+                id: FileTypeId::new(audio_component::music::EXTENSION),
+                extension: audio_component::music::EXTENSION.to_string(),
+                display_name: t!("Audio.Music.FileType").to_string(),
+                icon: IconName::MusicNote,
+                color: gpui::rgb(0xF472B6).into(),
+                structure: FileStructure::Standalone,
+                default_content: crate::music::new(),
+                categories: vec![t!("Audio.Category").to_string()],
+                creation_directory: Some("audio".to_string()),
+                cook: crate::cook::cook::<Music>,
             }])
             .collect()
     }
@@ -89,11 +105,16 @@ impl BuiltinEditorProvider for SoundProvider {
             display_name: t!("Audio.Graph.Editor").to_string(),
             supported_file_types: vec![FileTypeId::new(audio_component::graph::EXTENSION)],
         };
-        vec![sound, mixer, graph]
+        let music = EditorMetadata {
+            id: EditorId::new(MUSIC),
+            display_name: t!("Audio.Music.Editor").to_string(),
+            supported_file_types: vec![FileTypeId::new(audio_component::music::EXTENSION)],
+        };
+        vec![sound, mixer, graph, music]
     }
 
     fn can_handle(&self, editor_id: &EditorId) -> bool {
-        [EDITOR, MIXER, GRAPH].contains(&editor_id.as_str())
+        [EDITOR, MIXER, GRAPH, MUSIC].contains(&editor_id.as_str())
     }
 
     fn create_editor(
@@ -105,6 +126,10 @@ impl BuiltinEditorProvider for SoundProvider {
     ) -> Result<Arc<dyn PanelView>, PluginError> {
         if audio_component::graph::is_graph(&file_path.to_string_lossy()) {
             let panel = cx.new(|cx| GraphPanel::new(&file_path, window, cx));
+            return Ok(Arc::new(panel));
+        }
+        if audio_component::music::is_music(&file_path.to_string_lossy()) {
+            let panel = cx.new(|cx| MusicPanel::new(&file_path, window, cx));
             return Ok(Arc::new(panel));
         }
         let is_mixer = file_path.extension().is_some_and(|extension| {

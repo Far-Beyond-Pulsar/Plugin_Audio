@@ -1,9 +1,10 @@
-//! Picking a bus or a saved mix of the project's mixer, or a way of listening,
-//! in the properties and on Blueprint pins.
+//! Picking a bus or a saved mix of the project's mixer, a way of listening
+//! or a time in the music, in the properties and on Blueprint pins.
 
 use std::any::TypeId;
 
 use audio_component::mixer::{BusName, MixName, MixerFile};
+use audio_component::music::{Time, TimeName};
 use audio_component::settings::{HeardOn, HeardOnName};
 use gpui::*;
 use pulsar_reflection::{
@@ -28,6 +29,12 @@ impl Named for BusName {
 impl Named for HeardOnName {
     fn of(_: &MixerFile) -> Vec<String> {
         HeardOn::ALL.map(|(_, name)| name.to_owned()).into()
+    }
+}
+
+impl Named for TimeName {
+    fn of(_: &MixerFile) -> Vec<String> {
+        Time::ALL.map(|time| time.name().to_owned()).into()
     }
 }
 
@@ -118,5 +125,11 @@ inventory::submit! {
     UiPropertyEditorHint {
         type_id: TypeId::of::<HeardOnName>(),
         fn_ptr: erase_property_editor_fn_ptr(picker::<HeardOnName> as PropertyEditorFactory),
+    }
+}
+inventory::submit! {
+    UiPropertyEditorHint {
+        type_id: TypeId::of::<TimeName>(),
+        fn_ptr: erase_property_editor_fn_ptr(picker::<TimeName> as PropertyEditorFactory),
     }
 }

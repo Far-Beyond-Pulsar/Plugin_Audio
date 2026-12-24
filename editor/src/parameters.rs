@@ -1,7 +1,7 @@
-//! The left column: the values of the game that the sound follows, and trying
-//! them out.
+//! The left column of an editor: the values of the game that the sound or
+//! music follows, and trying them out.
 
-use audio_component::graph::{Parameter, SoundGraph, Value, key};
+use audio_component::graph::{Parameter, Value, key};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use rust_i18n::t;
@@ -9,22 +9,24 @@ use ui::button::Button;
 use ui::menu::PopupMenuItem;
 use ui::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex};
 
-use super::edit;
-use super::panel::{Selected, side_panel};
-use crate::fields::{Range, choice, range};
+use crate::column::{column, watch};
+use crate::fields::{Fields, choice};
+use crate::form::{Parametric, about, tried_range};
+use crate::tab::Editor;
 
-side_panel!(
-    ParametersPanel,
-    "sound-parameters",
-    "Audio.Graph.Parameters",
-    fields
-);
+pub struct ParametersPanel<E: Editor> {
+    of: WeakEntity<E>,
+    fields: Fields,
+    focus: FocusHandle,
+}
 
-/// `name`, or with a number behind it if there is one called so.
-fn free_name(graph: &SoundGraph, name: &str) -> String {
+column!([<E: Editor>] ParametersPanel<E>, "sound-parameters", "Audio.Graph.Parameters");
+
+/// `name`, or with a number behind it if one that `is_taken`.
+pub fn free_name(name: &str, is_taken: impl Fn(&str) -> bool) -> String {
     let mut free = name.to_owned();
     for n in 2.. {
-        if graph.parameter(&free).is_none() {
+        if !is_taken(&free) {
             break;
         }
         free = format!("{name} {n}");
@@ -32,27 +34,32 @@ fn free_name(graph: &SoundGraph, name: &str) -> String {
     free
 }
 
-/// How the slider of a number goes.
-pub fn tried_range(parameter: &Parameter) -> Range {
-    let [low, high] = parameter.range.unwrap_or([0.0, 1.0]);
-    let high = high.max(low + 0.01);
-    let step = ((high - low) / 100.0).max(0.01);
-    range(low, high, step, 2, "")
-}
+impl<E: Editor> ParametersPanel<E> {
+    pub fn new(of: WeakEntity<E>, cx: &mut Context<Self>) -> Self {
+        watch(&of, cx);
+        Self {
+            of,
+            fields: Fields::default(),
+            focus: cx.focus_handle(),
+        }
+    }
 
-impl ParametersPanel {
     fn add(&self, parameter: Parameter, cx: &mut App) {
-        let _ = self.of.update(cx, |panel, cx| {
-            let count = panel.graph(cx).parameters.len();
-            panel.edit("parameter.add", cx, |graph| {
-                let name = free_name(graph, &parameter.name);
-                graph.parameters.push(Parameter { name, ..parameter });
+        let _ = self.of.update(cx, |editor, cx| {
+            let at = editor.tab().document.clone().update(cx, |document, cx| {
+                document.edit("parameter.add", cx, |content| {
+                    let is_taken = |name: &str| content.find(name).is_some();
+                    let name = free_name(&parameter.name, is_taken);
+                    let parameters = content.parameters_mut();
+                    parameters.push(Parameter { name, ..parameter });
+                });
+                document.content().parameters().len().saturating_sub(1)
             });
-            panel.select(Selected::Parameter(count), cx);
+            editor.select_parameter(at, cx);
         });
     }
 
-    fn add_buttons(&self, graph: &SoundGraph, enabled: bool, cx: &mut Context<Self>) -> Div {
+    fn add_buttons(&self, content: &E::File, enabled: bool, cx: &mut Context<Self>) -> Div {
         let button = |id: &'static str, label: &str| {
             Button::new(id)
                 .debug_selector(|| id.to_owned())
@@ -62,9 +69,11 @@ impl ParametersPanel {
                 .outline()
                 .disabled(!enabled)
         };
-        let missing: Vec<Parameter> = edit::of_the_engine()
-            .into_iter()
-            .filter(|parameter| graph.parameter(&parameter.name).is_none())
+        let engine = E::File::of_the_engine();
+        let has_any = !engine.is_empty();
+        let missing = engine.into_iter();
+        let missing: Vec<Parameter> = missing
+            .filter(|parameter| content.find(&parameter.name).is_none())
             .collect();
         let this = cx.entity();
         h_flex()
@@ -94,11 +103,12 @@ impl ParametersPanel {
                     },
                 )),
             )
-            .child(
-                button("add-engine", "Audio.Graph.AddEngine")
+            .when(has_any, |row| {
+                let button = button("add-engine", "Audio.Graph.AddEngine")
                     .disabled(!enabled || missing.is_empty())
-                    .dropdown_caret(true)
-                    .dropdown_menu_with_anchor(Corner::TopLeft, move |menu, _, _| {
+                    .dropdown_caret(true);
+                row.child(
+                    button.dropdown_menu_with_anchor(Corner::TopLeft, move |menu, _, _| {
                         missing.iter().fold(menu, |menu, parameter| {
                             let (this, parameter) = (this.clone(), parameter.clone());
                             let item = PopupMenuItem::new(parameter.name.clone());
@@ -107,7 +117,8 @@ impl ParametersPanel {
                             }))
                         })
                     }),
-            )
+                )
+            })
     }
 
     /// The control that tries a parameter out.
@@ -121,10 +132,7 @@ impl ParametersPanel {
     ) -> AnyElement {
         let (of, name) = (self.of.clone(), parameter.name.clone());
         let set = move |value: Value, cx: &mut App| {
-            let _ = of.update(cx, |panel, cx| {
-                let preview = panel.preview.clone();
-                preview.update(cx, |preview, cx| preview.try_out(&name, value, cx));
-            });
+            let _ = of.update(cx, |editor, cx| editor.try_out(&name, value, cx));
         };
         let known = key(&parameter.name);
         match now {
@@ -151,17 +159,18 @@ impl ParametersPanel {
     }
 }
 
-impl Render for ParametersPanel {
+impl<E: Editor> Render for ParametersPanel<E> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(panel) = self.of.upgrade() else {
+        let Some(editor) = self.of.upgrade() else {
             return div().into_any_element();
         };
-        let (graph, enabled, selected, values) = {
-            let panel = panel.read(cx);
-            let graph = panel.graph(cx).clone();
-            let preview = panel.preview.read(cx);
-            let values: Vec<Value> = graph
-                .parameters
+        let (content, enabled, selected, values) = {
+            let editor = editor.read(cx);
+            let document = editor.tab().document.read(cx);
+            let content = document.content().clone();
+            let preview = editor.tab().preview.read(cx);
+            let values: Vec<Value> = content
+                .parameters()
                 .iter()
                 .map(|p| match (preview.tried(&p.name), &p.value) {
                     (Some(tried), own)
@@ -172,12 +181,12 @@ impl Render for ParametersPanel {
                     (_, own) => own.clone(),
                 })
                 .collect();
-            (graph, panel.can_edit(cx), panel.selected.clone(), values)
+            (content, document.can_edit(), editor.parameter(), values)
         };
         let mut rows = Vec::new();
-        for (at, (parameter, value)) in graph.parameters.iter().zip(values).enumerate() {
+        for (at, (parameter, value)) in content.parameters().iter().zip(values).enumerate() {
             let trying = self.trying(at, parameter, value, window, cx);
-            let is_selected = selected == Selected::Parameter(at);
+            let is_selected = selected == Some(at);
             let theme = cx.theme();
             let (chosen, hover) = (theme.list_active, theme.list_hover);
             let of = self.of.clone();
@@ -193,17 +202,14 @@ impl Render for ParametersPanel {
                     .when(is_selected, |row| row.bg(chosen))
                     .hover(move |row| row.bg(hover))
                     .on_click(move |_, _, cx| {
-                        let _ = of.update(cx, |panel, cx| {
-                            panel.select(Selected::Parameter(at), cx);
-                        });
+                        let _ = of.update(cx, |editor, cx| editor.select_parameter(at, cx));
                     })
                     .child(div().text_sm().child(parameter.name.clone()))
                     .child(trying),
             );
         }
-        let quiet = cx.theme().muted_foreground;
-        let about = if rows.is_empty() {
-            t!("Audio.Graph.ParametersNone")
+        let what = if rows.is_empty() {
+            t!(E::File::NONE)
         } else {
             t!("Audio.Graph.ParametersTry")
         };
@@ -212,15 +218,9 @@ impl Render for ParametersPanel {
             .size_full()
             .overflow_y_scroll()
             .track_focus(&self.focus)
-            .child(
-                div()
-                    .p_3()
-                    .text_xs()
-                    .text_color(quiet)
-                    .child(about.to_string()),
-            )
+            .child(div().px_3().pt_3().child(about(what.to_string(), cx)))
             .children(rows)
-            .child(div().p_3().child(self.add_buttons(&graph, enabled, cx)))
+            .child(div().p_3().child(self.add_buttons(&content, enabled, cx)))
             .into_any_element()
     }
 }

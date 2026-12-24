@@ -2,27 +2,30 @@
 //!
 //! The document is the [`SoundGraph`]. The [`canvas`] shows a graph made from
 //! it and hands back what was done to that; beside it are the parameters
-//! ([`parameters`]) and what is selected ([`properties`]), laid out by
-//! [`panel`]. It is heard without a game ([`preview`]).
+//! ([`parameters`](crate::parameters)) and what is selected ([`properties`]),
+//! laid out by [`panel`]. It is heard without a game
+//! ([`preview`](crate::preview)).
 
 mod canvas;
-mod cook;
 mod edit;
 mod panel;
-mod parameters;
-mod preview;
 mod properties;
 mod words;
 
+use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 
-use audio_component::graph::SoundGraph;
+use audio_component::cue::{Cue, Graph};
+use audio_component::graph::{Parameter, SoundGraph};
 use serde_json::Value;
 
-pub use cook::cook;
 pub use panel::GraphPanel;
 
+use crate::cook::MadeOfFiles;
 use crate::document::{Content, with_ids, without_ids};
+use crate::form::Parametric;
+use crate::preview::Audible;
 
 const LISTS: [&str; 1] = ["parameters"];
 
@@ -44,6 +47,54 @@ impl Content for SoundGraph {
 
     fn from_shared(value: Value) -> Result<Self, String> {
         Self::parse(&without_ids(value, &LISTS).to_string())
+    }
+}
+
+impl MadeOfFiles for SoundGraph {
+    fn files(&self) -> BTreeSet<&str> {
+        self.files()
+    }
+
+    fn move_files(&mut self, to: fn(&str) -> String) {
+        self.move_files(to);
+    }
+}
+
+impl Parametric for SoundGraph {
+    const NONE: &'static str = "Audio.Graph.ParametersNone";
+
+    fn parameters(&self) -> &Vec<Parameter> {
+        &self.parameters
+    }
+
+    fn parameters_mut(&mut self) -> &mut Vec<Parameter> {
+        &mut self.parameters
+    }
+
+    fn rename(&mut self, at: usize, name: &str) {
+        self.rename_parameter(at, name);
+    }
+
+    fn of_the_engine() -> Vec<Parameter> {
+        edit::of_the_engine()
+    }
+}
+
+impl Audible for SoundGraph {
+    type Made = Graph;
+    /// The nodes that are heard now.
+    type Heard = BTreeSet<String>;
+
+    fn make(&self) -> Graph {
+        Graph::new(self)
+    }
+
+    fn cue(made: Arc<Graph>) -> Cue {
+        Cue::of(made)
+    }
+
+    fn heard(cue: &Cue) -> BTreeSet<String> {
+        cue.nodes().into_iter().map(str::to_owned).collect()
     }
 }
 

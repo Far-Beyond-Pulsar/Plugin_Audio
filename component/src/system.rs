@@ -18,9 +18,11 @@ use pulsar_events::gamma::DynValue;
 use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Entity, World};
 use pulsar_settings::project::Watch;
-use pulsar_world_registry::{SessionKind, SessionScope, SystemContext, ViewPose};
+use pulsar_world_registry::{
+    SessionKind, SessionScope, SystemContext, ViewPose, queue_component_event,
+};
 use quasar_audio::mixer::INAUDIBLE;
-use quasar_audio::{Air, LATEST, MOST_THROWN, MixerStats, Placed, Stage, Thrown};
+use quasar_audio::{Air, LATEST, MOST_THROWN, MixerStats, Placed, Stage, Thrown, VoiceControl};
 
 use crate::component::*;
 use crate::cue::{self, Cue, roll};
@@ -28,6 +30,7 @@ use crate::engine::{AudioEngine, Listening, PlayCommand};
 use crate::graph::{self, Parameters, Value};
 use crate::live::{self, LiveSession, PlayingSound, Snapshot};
 use crate::mixing::Mixing;
+use crate::music::Time;
 use crate::settings::{AudioConfig, HeardOn};
 use crate::space::{self, Space, Walls, Way};
 use crate::spatial::{distance, placed, zone_level};
@@ -62,6 +65,7 @@ struct AudioSession {
     playing: Vec<Playing>,
     /// What starts at the end of the tick, all of it together.
     starting: Vec<PlayCommand>,
+    beats: Beats,
     last_id: u64,
     /// While the project's sounds go around walls or echo.
     space: Option<Space>,
@@ -90,6 +94,25 @@ struct AudioSession {
     dice: u64,
 }
 
+/// When the next beat, bar and end of a section are in the music that began
+/// last, on its clock.
+#[derive(Default)]
+struct Beats([Option<(Arc<VoiceControl>, f64)>; Time::ALL.len()]);
+
+impl Beats {
+    fn of(playing: &[Playing]) -> Self {
+        let mut last = playing.iter().rev();
+        let music = last.find(|playing| playing.cue.beat(Time::Beat).is_some());
+        music.map_or_else(Self::default, |music| {
+            Self(Time::ALL.map(|on| music.cue.beat(on)))
+        })
+    }
+
+    fn next(&self, on: Time) -> Option<(Arc<VoiceControl>, f64)> {
+        self.0[on as usize].clone()
+    }
+}
+
 impl Playing {
     /// Go on for a tick ([`Cue::tick`]). What starts is added to `starting`.
     fn go_on(&mut self, ears: &Ears<'_>, with: &mut With<'_>) -> bool {
@@ -115,6 +138,7 @@ impl Playing {
             bus: self.bus,
             channel: sound.channel,
             mono: matches!(sound.place, Place::Point { .. }),
+            beat: &|on| with.beats.next(on),
         })
     }
 }
@@ -125,6 +149,7 @@ struct With<'a> {
     parameters: &'a Parameters,
     starting: &'a mut Vec<PlayCommand>,
     dice: &'a mut u64,
+    beats: &'a Beats,
 }
 
 /// How loud a place echoes against its sounds, at the setting of 1: what is
@@ -265,6 +290,8 @@ fn source(world: &World, instance: Entity) -> Option<(Sound, bool)> {
             (c.enabled, c.sound(world, instance), c.play_on_start)
         } else if let Some(c) = world.get::<AmbientSoundComponent>(instance) {
             (c.enabled, c.sound(world, instance), c.play_on_start)
+        } else if let Some(c) = world.get::<MusicComponent>(instance) {
+            (c.enabled, c.sound(world, instance), c.play_on_start)
         } else {
             let c = world.get::<SoundEffectComponent>(instance)?;
             (c.enabled, c.sound(world, instance), false)
@@ -288,6 +315,7 @@ impl AudioSession {
             heard_on: None,
             playing: Vec::new(),
             starting: Vec::new(),
+            beats: Beats::default(),
             last_id: 0,
             space: None,
             fill: 0.0,
@@ -333,6 +361,7 @@ impl AudioSession {
         let seconds = self.last_tick.elapsed().as_secs_f32();
         self.last_tick = Instant::now();
         self.enter_place(seconds, listener);
+        self.beats = Beats::of(&self.playing);
         self.take_ended();
         self.take_changed(world, listener);
         for request in requests {
@@ -340,6 +369,7 @@ impl AudioSession {
         }
         self.take_moves(world, listener, game);
         let ended = self.follow(world, listener, seconds);
+        self.tell_beats(world);
         let starting = std::mem::take(&mut self.starting);
         if !starting.is_empty() {
             self.engine.play_together(starting);
@@ -348,6 +378,32 @@ impl AudioSession {
         crate::component::ended(world, &ended);
         if self.live.is_watched() {
             self.live.tell(self.snapshot(world, listener));
+        }
+    }
+
+    /// Raise the events of the music's beats.
+    fn tell_beats(&mut self, world: &mut World) {
+        for playing in &mut self.playing {
+            let beats = playing.cue.take_beats();
+            let Player::Component(instance) = playing.player else {
+                continue;
+            };
+            if beats.is_empty() || world.get::<MusicComponent>(instance).is_none() {
+                continue;
+            }
+            for beat in beats {
+                let (at, bar) = (i64::from(beat.beat), i64::from(beat.bar));
+                let (at, bar) = (DynValue::I64(at), DynValue::I64(bar));
+                let section = DynValue::Str(beat.section.to_string());
+                if beat.is_new {
+                    let fields = vec![section.clone()];
+                    queue_component_event(world, instance, SECTION_BEGAN, fields);
+                }
+                if beat.beat == 1 {
+                    queue_component_event(world, instance, BAR, vec![bar.clone(), section]);
+                }
+                queue_component_event(world, instance, BEAT, vec![at, bar]);
+            }
         }
     }
 
@@ -367,7 +423,7 @@ impl AudioSession {
                 channels: self.engine.channels(&sound.asset),
             };
             let (level, state) = live::state(&seen, mixing);
-            let made_of = parts.iter().filter(|_| playing.cue.is_graph());
+            let made_of = parts.iter().filter(|_| playing.cue.is_made());
             PlayingSound {
                 asset: sound.asset.to_string(),
                 made_of: made_of.map(|part| part.asset.to_string()).collect(),
@@ -484,7 +540,7 @@ impl AudioSession {
         let playing = Playing {
             id: self.last_id,
             player,
-            cue: Cue::new(sound.asset.clone(), sound.looping, sound.fade_in),
+            cue: Cue::new(sound.asset.clone(), sound.looping, sound.fade_in, sound.on),
             bus: self.mixing.id(&sound.bus),
             sound,
             way: Way::default(),
@@ -511,6 +567,7 @@ impl AudioSession {
             parameters: &self.parameters,
             starting: &mut self.starting,
             dice: &mut self.dice,
+            beats: &self.beats,
         };
         for playing in &mut self.playing[which] {
             if playing.go_on(&ears, &mut with) {
@@ -553,7 +610,7 @@ impl AudioSession {
         }
         let graphs = graph::changes();
         if std::mem::replace(&mut self.graphs, graphs) != graphs {
-            self.engine.forget_graphs();
+            self.engine.forget_made();
         }
     }
 
@@ -597,6 +654,7 @@ impl AudioSession {
                     asset: playing.sound.asset.clone(),
                     looping: playing.sound.looping,
                     fade_in: playing.sound.fade_in,
+                    on: playing.sound.on,
                     parameters: std::mem::take(&mut playing.sound.parameters),
                     ..sound
                 };
@@ -727,6 +785,7 @@ macro_rules! lifecycle {
 lifecycle!(AudioSourceComponent);
 lifecycle!(AmbientSoundComponent);
 lifecycle!(SoundEffectComponent);
+lifecycle!(MusicComponent);
 
 impl WorldActor for ImpactSoundComponent {
     fn enabled(&self) -> bool {
@@ -854,6 +913,7 @@ pub fn update(ctx: &mut SystemContext<'_>) {
 #[cfg(test)]
 mod tests {
     use pulsar_solids::{Mover, Panel};
+    use pulsar_world_registry::ComponentEventOutbox;
     use quasar_audio::BLOCK;
 
     use super::*;
@@ -899,12 +959,13 @@ mod tests {
                 place,
                 bus: crate::mixer::EFFECTS.to_owned(),
                 parameters: Parameters::new(),
+                on: Time::Now,
             };
             play(&mut self.world, sound)
         }
 
         /// A source that begins with the next tick, at an object of its own.
-        fn source(&mut self, entity: Entity, source: AudioSourceComponent) {
+        fn source<T: Send + Sync + 'static>(&mut self, entity: Entity, source: T) {
             self.world
                 .insert(entity, attachments::ComponentOwner::new(entity, true));
             self.world.insert(entity, source);
@@ -1555,6 +1616,74 @@ mod tests {
         assert!(thrown(&game, loud).is_empty());
     }
 
+    #[test]
+    fn music_tells_its_beats_and_goes_where_a_script_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let hum = tone(dir.path(), "hum.wav", 2.0);
+        let piece = dir.path().join("piece.music");
+        let sections = ["Calm", "Fight"]
+            .map(|name| serde_json::json!({"name": name, "bars": 1, "layers": [{"files": [hum]}]}));
+        let text = serde_json::json!({"tempo": 240, "beats": 3, "sections": sections});
+        engine_fs::virtual_fs::write_file(&piece, text.to_string().as_bytes()).unwrap();
+        let mut game = Game::new();
+        let band = game.world.spawn();
+        let music = MusicComponent {
+            sound_asset: piece.to_string_lossy().into_owned().into(),
+            ..MusicComponent::default()
+        };
+        game.source(band, music);
+        let beat = "MusicComponent.beat";
+        let mut told = Vec::new();
+        let mut hear = |game: &mut Game, beats: usize| {
+            told.clear();
+            until("the beats are told", || {
+                game.tick();
+                let outbox = game.world.remove::<ComponentEventOutbox>(band);
+                let events = outbox.into_iter().flat_map(|outbox| outbox.events);
+                told.extend(events.map(|event| (event.name, event.fields)));
+                told.iter().filter(|(name, _)| name == beat).count() >= beats
+            });
+            told.clone()
+        };
+        let number = DynValue::I64;
+        let calm = DynValue::Str("Calm".to_owned());
+        let fight = DynValue::Str("Fight".to_owned());
+        let told = hear(&mut game, 4);
+        let want = [
+            ("MusicComponent.section", vec![calm.clone()]),
+            ("MusicComponent.bar", vec![number(1), calm.clone()]),
+            (beat, vec![number(1), number(1)]),
+            (beat, vec![number(2), number(1)]),
+            (beat, vec![number(3), number(1)]),
+            ("MusicComponent.bar", vec![number(1), calm]),
+            (beat, vec![number(1), number(1)]),
+        ];
+        assert_eq!(told, want.map(|(name, fields)| (name.to_owned(), fields)));
+
+        // On the beat of it, once its file is read.
+        let sound = Sound {
+            on: Time::Beat,
+            asset: hum.as_str().into(),
+            ..SoundEffectComponent::default().sound(&game.world, band)
+        };
+        let handle = play(&mut game.world, sound);
+        MusicComponent::go_to_section(&mut game.world, band, "fight".to_owned()).unwrap();
+        let told = hear(&mut game, 8);
+        let begins: Vec<_> = told
+            .iter()
+            .filter(|(name, _)| name == SECTION_BEGAN)
+            .collect();
+        assert_eq!(begins, [&(SECTION_BEGAN.to_owned(), vec![fight])]);
+        assert!(is_playing(&game.world, handle));
+        let player = Player::Component(band);
+        request(&mut game.world, AudioRequest::Stop { player, fade: 0.1 });
+        until("it fades out", || {
+            game.tick();
+            game.session.playing.iter().all(|p| p.player != player)
+        });
+        assert!(Beats::of(&game.session.playing).next(Time::Bar).is_none());
+    }
+
     /// Why each sound of a scene is not heard, in words the editor shows.
     #[test]
     fn a_silent_sound_says_why() {
@@ -1621,6 +1750,7 @@ mod tests {
             },
             bus: crate::mixer::EFFECTS.to_owned(),
             parameters: Parameters::new(),
+            on: Time::Now,
         };
         let listener = game.listener;
         game.session.start(Player::Nobody, sound, Some(&listener));
