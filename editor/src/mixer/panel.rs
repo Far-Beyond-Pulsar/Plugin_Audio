@@ -13,17 +13,13 @@ use plugin_editor_api::{Redo, Undo};
 use quasar_audio::{Loudness, RATE, Reading, SpscConsumer};
 use rust_i18n::t;
 use ui::button::{Button, ButtonVariants as _};
-use ui::confirm::{ConfirmHost, Confirmation};
+use ui::confirm::ConfirmHost;
 use ui::dock::{Panel, PanelEvent};
-use ui::menu::PopupMenuItem;
 use ui::tab::{Tab as TabButton, TabBar};
-use ui::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, TitleBar, h_flex,
-    v_flex,
-};
+use ui::{ActiveTheme as _, IconName, Sizable as _, StyledExt as _, TitleBar, h_flex, v_flex};
 
-use super::document::Document;
-use super::fields::Fields;
+use crate::document::{self, Document};
+use crate::fields::{Fields, decibels};
 
 /// How often the meters move, and how often a session is looked for while
 /// none plays.
@@ -81,7 +77,7 @@ impl Live {
 }
 
 pub struct MixerPanel {
-    pub(super) document: Entity<Document>,
+    pub(super) document: Entity<Document<MixerFile>>,
     pub(super) fields: Fields,
     /// The bus whose page is shown, by its place in the file.
     pub(super) bus: usize,
@@ -111,7 +107,7 @@ impl MixerPanel {
         Self::new(document, true, cx)
     }
 
-    fn new(document: Entity<Document>, is_window: bool, cx: &mut Context<Self>) -> Self {
+    fn new(document: Entity<Document<MixerFile>>, is_window: bool, cx: &mut Context<Self>) -> Self {
         let follow = cx.spawn(async move |this, cx| {
             let mut wait = FRAME;
             loop {
@@ -193,18 +189,21 @@ impl MixerPanel {
     }
 
     fn revert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ask = Confirmation::new(t!("Audio.Mixer.RevertTitle").to_string())
-            .message(t!("Audio.Mixer.RevertText").to_string())
-            .danger();
-        self.confirm.ask(ask, window, cx, |this, _, cx| {
-            this.document.update(cx, |document, cx| document.revert(cx));
-        });
+        self.confirm
+            .ask(document::ask_to_revert(), window, cx, |this, _, cx| {
+                this.document.update(cx, |document, cx| document.revert(cx));
+            });
+    }
+
+    fn name(&self, cx: &App) -> String {
+        let name = self.document.read(cx).name();
+        name.unwrap_or_else(|| t!("Audio.Mixer.Default").to_string())
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let document = self.document.read(cx);
-        let (name, changed) = (document.name(), document.is_changed());
-        let (can_undo, can_redo) = (document.can_undo(), document.can_redo());
+        let revert = cx.listener(|this, _: &ClickEvent, window, cx| this.revert(window, cx));
+        let buttons = Document::buttons(&self.document, revert, cx);
+        let name = self.name(cx);
         h_flex()
             .flex_none()
             .h(px(40.0))
@@ -213,47 +212,7 @@ impl MixerPanel {
             .bg(cx.theme().secondary)
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(
-                Button::new("mixer-save")
-                    .icon(IconName::FloppyDisk)
-                    .small()
-                    .when(changed, |button| button.primary())
-                    .when(!changed, |button| button.ghost())
-                    .disabled(!changed)
-                    .tooltip(t!("Audio.Mixer.Save").to_string())
-                    .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
-            )
-            .child(
-                Button::new("mixer-revert")
-                    .icon(IconName::Refresh)
-                    .ghost()
-                    .small()
-                    .disabled(!changed)
-                    .tooltip(t!("Audio.Mixer.Revert").to_string())
-                    .on_click(cx.listener(|this, _, window, cx| this.revert(window, cx))),
-            )
-            .child(
-                Button::new("mixer-undo")
-                    .icon(IconName::Undo)
-                    .ghost()
-                    .small()
-                    .disabled(!can_undo)
-                    .tooltip(t!("Audio.Mixer.Undo").to_string())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.document.update(cx, |document, cx| document.undo(cx));
-                    })),
-            )
-            .child(
-                Button::new("mixer-redo")
-                    .icon(IconName::Redo)
-                    .ghost()
-                    .small()
-                    .disabled(!can_redo)
-                    .tooltip(t!("Audio.Mixer.Redo").to_string())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.document.update(cx, |document, cx| document.redo(cx));
-                    })),
-            )
+            .children(buttons)
             .child(div().px_2().text_sm().font_semibold().child(name))
             .child(div().flex_1())
             .child(self.output(cx))
@@ -386,66 +345,6 @@ impl MixerPanel {
     }
 }
 
-/// `-12.0`, and a line for silence.
-pub(crate) fn decibels(value: f32) -> String {
-    if value <= -80.0 {
-        "-\u{221e}".to_owned()
-    } else {
-        // Adding 0 turns -0.0 into 0.0.
-        format!("{:.1}", (value * 10.0).round() / 10.0 + 0.0)
-    }
-}
-
-/// A named control on a page.
-pub(super) fn row(label: impl Into<SharedString>, control: impl IntoElement, cx: &App) -> Div {
-    h_flex()
-        .gap_2()
-        .min_h(px(28.0))
-        .child(
-            div()
-                .w(px(120.0))
-                .flex_none()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(label.into()),
-        )
-        .child(control)
-}
-
-/// A group of rows with a heading.
-pub(super) fn group(heading: impl Into<SharedString>) -> Div {
-    v_flex()
-        .gap_1()
-        .child(div().pb_1().text_sm().font_semibold().child(heading.into()))
-}
-
-/// One of `names`, picked from a menu.
-pub(super) fn choice(
-    id: impl Into<SharedString>,
-    current: &str,
-    names: Vec<String>,
-    enabled: bool,
-    pick: impl Fn(&str, &mut App) + 'static,
-) -> AnyElement {
-    let pick = std::rc::Rc::new(pick);
-    let shown = current.to_owned();
-    Button::new(id.into())
-        .label(shown.clone())
-        .dropdown_caret(true)
-        .outline()
-        .small()
-        .disabled(!enabled)
-        .dropdown_menu_with_anchor(Corner::TopLeft, move |menu, _, _| {
-            names.iter().fold(menu, |menu, name| {
-                let (pick, name) = (std::rc::Rc::clone(&pick), name.clone());
-                let item = PopupMenuItem::new(name.clone())
-                    .checked(audio_component::mixer::same(&name, &shown));
-                menu.item(item.on_click(move |_, _, cx| pick(&name, cx)))
-            })
-        })
-        .into_any_element()
-}
-
 impl EventEmitter<PanelEvent> for MixerPanel {}
 
 impl Focusable for MixerPanel {
@@ -461,11 +360,11 @@ impl Panel for MixerPanel {
     }
 
     fn title(&self, _: &Window, cx: &App) -> AnyElement {
-        self.document.read(cx).name().into_any_element()
+        self.name(cx).into_any_element()
     }
 
     fn tab_name(&self, cx: &App) -> Option<SharedString> {
-        Some(self.document.read(cx).name().into())
+        Some(self.name(cx).into())
     }
 
     fn tab_icon(&self, _: &App) -> Option<IconName> {
@@ -483,7 +382,7 @@ impl Panel for MixerPanel {
 
 impl Render for MixerPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let buses = self.document.read(cx).mixer().buses.len();
+        let buses = self.document.read(cx).content().buses.len();
         self.bus = self.bus.min(buses.saturating_sub(1));
         let title = self.is_window.then(|| {
             let text = t!("Audio.Mixer.Tool").to_string();
@@ -629,7 +528,7 @@ mod tests {
                 cx.simulate_click(bounds.center(), Modifiers::default());
             }
         }
-        let now = panel.read_with(cx, |panel, cx| panel.document.read(cx).mixer().clone());
+        let now = panel.read_with(cx, |panel, cx| panel.document.read(cx).content().clone());
         assert_eq!((now.mixes.len(), now.ducking.len()), (2, 2));
         // Drawing it changed nothing else.
         assert_eq!(now.buses, mixer.buses);

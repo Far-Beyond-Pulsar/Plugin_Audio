@@ -16,6 +16,8 @@ macro_rules! surfaces {
         }
 
         impl Surface {
+            pub const ALL: &'static [Self] = &[$(Self::$surface),*];
+
             /// The one that a physics material names; [`Surface::Default`] for
             /// a name that is not known.
             pub fn named(name: &str) -> Self {

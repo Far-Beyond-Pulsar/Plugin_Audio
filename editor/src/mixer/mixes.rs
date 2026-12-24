@@ -8,8 +8,9 @@ use ui::button::{Button, ButtonVariants as _};
 use ui::switch::Switch;
 use ui::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex};
 
-use super::fields::{self, Range};
-use super::panel::{MixerPanel, choice, row};
+use super::panel::MixerPanel;
+use crate::document::Document;
+use crate::fields::{self, Range, choice, row};
 
 fn names(mixer: &MixerFile) -> Vec<String> {
     mixer.buses.iter().map(|bus| bus.name.clone()).collect()
@@ -62,10 +63,11 @@ impl MixerPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let document = self.document.clone();
+        let enabled = self.document.read(cx).can_edit();
+        let set = Document::on_number(&self.document, what.clone(), set);
         let number = self
             .fields
-            .number(&document, what, range, value, set, window, cx);
+            .number(what, range, value, enabled, set, window, cx);
         row(t!(label).to_string(), number, cx)
             .flex_1()
             .min_w(px(380.0))
@@ -80,7 +82,7 @@ impl MixerPanel {
         cx: &App,
     ) -> AnyElement {
         let document = self.document.read(cx);
-        let (names, enabled) = (names(document.mixer()), document.can_edit());
+        let (names, enabled) = (names(document.content()), document.can_edit());
         let document = self.document.clone();
         choice(what.clone(), current, names, enabled, move |name, cx| {
             document.update(cx, |document, cx| {
@@ -90,7 +92,7 @@ impl MixerPanel {
     }
 
     pub(super) fn mixes_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let mixer = self.document.read(cx).mixer().clone();
+        let mixer = self.document.read(cx).content().clone();
         let can_edit = self.document.read(cx).can_edit();
         let mut cards = Vec::new();
         for (at, mix) in mixer.mixes.iter().enumerate() {
@@ -141,9 +143,10 @@ impl MixerPanel {
             }
         };
         let what = format!("mix.{at}.name");
+        let rename = Document::on_text(&self.document, what.clone(), rename);
         let name = self
             .fields
-            .name(&document, what, &mix.name, rename, window, cx);
+            .name(what, &mix.name, can_edit, rename, window, cx);
         let is_on = self.live.as_ref().is_some_and(|live| {
             let mut mixes = live.shown.mixes.iter();
             mixes.any(|(there, mix_control)| {
@@ -345,7 +348,7 @@ impl MixerPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mixer = self.document.read(cx).mixer().clone();
+        let mixer = self.document.read(cx).content().clone();
         let can_edit = self.document.read(cx).can_edit();
         let mut cards = Vec::new();
         for (at, duck) in mixer.ducking.iter().enumerate() {

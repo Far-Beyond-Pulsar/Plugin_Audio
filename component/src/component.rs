@@ -23,6 +23,7 @@ use pulsar_scenedb::{Entity, World};
 use serde::{Deserialize, Serialize};
 
 use crate::asset::Asset;
+use crate::graph::{Parameters, Value, key};
 use crate::mixer::{AMBIENCE, BusName, EFFECTS, INTERFACE};
 use crate::settings::HeardOn;
 use crate::surface::Surface;
@@ -35,8 +36,17 @@ pub const IMPACT_SOUND_CLASS_NAME: &str = "ImpactSoundComponent";
 pub const FOOTSTEP_CLASS_NAME: &str = "FootstepComponent";
 
 pulsar_world_registry::asset_path_type! {
-    /// A sound file, project-relative. The formats the audio thread decodes.
-    pub SoundAssetPath, empty = "No sound", extensions = ["wav", "ogg", "mp3", "flac"]
+    /// A sound file, project-relative: a recording, in the formats the audio
+    /// threads decode, or a sound graph.
+    pub SoundAssetPath, empty = "No sound", extensions = ["wav", "ogg", "mp3", "flac", "sound"]
+}
+
+impl SoundAssetPath {
+    /// The endings of recordings: a sound graph is made of those.
+    pub fn recordings() -> impl Iterator<Item = &'static str> {
+        let all = Self::EXTENSIONS.iter().copied();
+        all.filter(|extension| *extension != crate::graph::EXTENSION)
+    }
 }
 
 /// The channel of a sound file that is played, from 1 on, or all of them at 0.
@@ -72,7 +82,8 @@ type RegisteredSourceChannel = SourceChannel;
 pub struct AudioSourceComponent {
     #[property(category = "Sound")]
     pub enabled: bool,
-    /// The sound file (.wav, .ogg, .mp3 or .flac), project-relative.
+    /// The sound file (.wav, .ogg, .mp3 or .flac) or sound graph (.sound),
+    /// project-relative.
     #[property(category = "Sound")]
     pub sound_asset: SoundAssetPath,
     /// Which channel of the file it plays. Sources that start together with
@@ -135,7 +146,8 @@ impl Default for AudioSourceComponent {
 pub struct AmbientSoundComponent {
     #[property(category = "Sound")]
     pub enabled: bool,
-    /// The sound file (.wav, .ogg, .mp3 or .flac), project-relative.
+    /// The sound file (.wav, .ogg, .mp3 or .flac) or sound graph (.sound),
+    /// project-relative.
     #[property(category = "Sound")]
     pub sound_asset: SoundAssetPath,
     #[property(min = 0.0, max = 4.0, step = 0.05, category = "Sound")]
@@ -184,7 +196,8 @@ impl Default for AmbientSoundComponent {
 pub struct SoundEffectComponent {
     #[property(category = "Sound")]
     pub enabled: bool,
-    /// The sound file (.wav, .ogg, .mp3 or .flac), project-relative.
+    /// The sound file (.wav, .ogg, .mp3 or .flac) or sound graph (.sound),
+    /// project-relative.
     #[property(category = "Sound")]
     pub sound_asset: SoundAssetPath,
     #[property(min = 0.0, max = 4.0, step = 0.05, category = "Sound")]
@@ -227,7 +240,7 @@ pub struct ImpactSoundComponent {
     /// says.
     #[property(category = "Sound")]
     pub surface: Surface,
-    /// A sound (.wav, .ogg, .mp3 or .flac) in place of the engine's own:
+    /// A sound file or sound graph (.sound) in place of the engine's own:
     /// louder the harder it hits, and never twice at the same pitch.
     #[property(category = "Sound")]
     pub sound_asset: SoundAssetPath,
@@ -277,7 +290,7 @@ impl Default for ImpactSoundComponent {
 pub struct FootstepComponent {
     #[property(category = "Sound")]
     pub enabled: bool,
-    /// A step (.wav, .ogg, .mp3 or .flac) in place of the engine's own, on
+    /// A step, a sound file or sound graph (.sound), in place of the engine's own, on
     /// any ground.
     #[property(category = "Sound")]
     pub sound_asset: SoundAssetPath,
@@ -364,6 +377,14 @@ pub enum AudioRequest {
         handle: i64,
         bus: String,
     },
+    /// Tell a sound graph a value of the game ([`crate::graph`]). What a
+    /// component is told also holds for what it plays later.
+    SetParameter {
+        player: Player,
+        /// As [`key`] makes it.
+        name: String,
+        value: Value,
+    },
 }
 
 /// What scripts want of the project's mixer. Buses and mixes are kept by
@@ -376,6 +397,8 @@ pub struct Wanted {
     pub mixes: BTreeSet<String>,
     /// What the player listens with, where they chose it.
     pub heard_on: Option<HeardOn>,
+    /// What every sound graph goes by that was not told otherwise.
+    pub parameters: Parameters,
 }
 
 /// A sound as it was when it was asked for.
@@ -392,6 +415,8 @@ pub struct Sound {
     pub place: Place,
     /// The name of the bus it plays into.
     pub bus: String,
+    /// What a sound graph goes by.
+    pub parameters: Parameters,
 }
 
 /// Where a sound is.
@@ -476,6 +501,16 @@ impl AudioRequests {
                 bus: ref name,
             } => match self.asked(handle) {
                 Some(sound) => sound.bus.clone_from(name),
+                None => self.queue.push(request),
+            },
+            AudioRequest::SetParameter {
+                player: Player::Handle(handle),
+                ref name,
+                ref value,
+            } => match self.asked(handle) {
+                Some(sound) => {
+                    sound.parameters.insert(name.clone(), value.clone());
+                }
                 None => self.queue.push(request),
             },
             _ => self.queue.push(request),
@@ -589,6 +624,7 @@ impl AudioSourceComponent {
             channel: self.source_channel.0,
             volume: self.volume,
             pitch: self.pitch,
+            parameters: Parameters::new(),
             priority: self.priority,
             looping: self.looping,
             fade_in: 0.0,
@@ -610,6 +646,7 @@ impl AmbientSoundComponent {
             channel: 0,
             volume: self.volume,
             pitch: 1.0,
+            parameters: Parameters::new(),
             priority: self.priority,
             looping: true,
             fade_in: self.fade_in,
@@ -630,6 +667,7 @@ impl SoundEffectComponent {
             channel: 0,
             volume: self.volume,
             pitch: self.pitch,
+            parameters: Parameters::new(),
             priority: self.priority,
             looping: false,
             fade_in: 0.0,
@@ -639,6 +677,15 @@ impl SoundEffectComponent {
 }
 
 // ── Script methods ──────────────────────────────────────────────────────────
+
+fn tell(world: &mut World, instance: Entity, name: &str, value: Value) {
+    let told = AudioRequest::SetParameter {
+        player: Player::Component(instance),
+        name: key(name),
+        value,
+    };
+    request(world, told);
+}
 
 macro_rules! sound_methods {
     ($component:ident, $name:expr) => {
@@ -664,6 +711,33 @@ macro_rules! sound_methods {
                         sound,
                     },
                 );
+                Ok(())
+            }
+
+            /// Tell the sound graph of this component a number, by the
+            /// name of its parameter, for what it plays now and later.
+            #[world_method(category = "Audio")]
+            fn set_parameter(
+                world: &mut World,
+                entity: Entity,
+                name: String,
+                value: f64,
+            ) -> Result<(), String> {
+                tell(world, entity, &name, Value::Number(value as f32));
+                Ok(())
+            }
+
+            /// Tell the sound graph of this component a text, such as what
+            /// something is made of, by the name of its parameter, for what
+            /// it plays now and later.
+            #[world_method(category = "Audio")]
+            fn set_text_parameter(
+                world: &mut World,
+                entity: Entity,
+                name: String,
+                value: String,
+            ) -> Result<(), String> {
+                tell(world, entity, &name, Value::Text(value));
                 Ok(())
             }
 

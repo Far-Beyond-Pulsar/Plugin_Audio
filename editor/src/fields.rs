@@ -1,17 +1,21 @@
-//! The mixer's controls for numbers and names, made as they are first shown
-//! and kept in step with the document.
+//! The controls that the audio editors are made of: numbers and names, made
+//! as they are first shown and kept in step with what they show, and rows,
+//! groups and choices of them.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 
-use audio_component::mixer::MixerFile;
+use audio_component::SoundAssetPath;
+use gpui::prelude::FluentBuilder as _;
 use gpui::*;
+use rust_i18n::t;
+use ui::button::Button;
 use ui::input::{Input, InputEvent, InputState, NumberInput, NumberInputEvent, StepAction};
+use ui::menu::PopupMenuItem;
 use ui::slider::{Slider, SliderEvent, SliderState};
-use ui::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex};
-
-use super::document::Document;
-use super::panel::MixerPanel;
+use ui::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex};
+use ui_common::asset_picker::{AssetPickedEvent, AssetPicker, AssetQuery};
 
 /// How a number is shown and typed.
 #[derive(Clone, Copy)]
@@ -23,6 +27,8 @@ pub struct Range {
     pub unit: &'static str,
     /// The slider goes by ratios and not by differences: frequencies.
     pub by_ratio: bool,
+    /// It has a slider: it is known how far it goes.
+    pub slides: bool,
 }
 
 pub const VOLUME: Range = range(-80.0, 12.0, 0.5, 1, "dB");
@@ -38,7 +44,14 @@ pub const HERTZ: Range = Range {
     ..range(20.0, 20_000.0, 10.0, 0, "Hz")
 };
 
-const fn range(min: f32, max: f32, step: f32, decimals: usize, unit: &'static str) -> Range {
+pub const PITCH: Range = range(-24.0, 24.0, 0.5, 1, "st");
+/// Any number.
+pub const FREE: Range = Range {
+    slides: false,
+    ..range(-1.0e6, 1.0e6, 1.0, 2, "")
+};
+
+pub const fn range(min: f32, max: f32, step: f32, decimals: usize, unit: &'static str) -> Range {
     Range {
         min,
         max,
@@ -46,6 +59,7 @@ const fn range(min: f32, max: f32, step: f32, decimals: usize, unit: &'static st
         decimals,
         unit,
         by_ratio: false,
+        slides: true,
     }
 }
 
@@ -91,8 +105,6 @@ pub fn fader_place(level: f32) -> f32 {
     }
 }
 
-type Set<T> = Rc<dyn Fn(&mut MixerFile, T)>;
-
 struct Number {
     slider: Entity<SliderState>,
     typed: Entity<InputState>,
@@ -109,11 +121,17 @@ struct Name {
     _events: Subscription,
 }
 
+struct File {
+    picker: Entity<AssetPicker>,
+    _events: Subscription,
+}
+
 /// The controls that were shown, by what they change.
 #[derive(Default)]
 pub struct Fields {
+    files: HashMap<SharedString, File>,
     numbers: HashMap<SharedString, Number>,
-    faders: HashMap<usize, Fader>,
+    faders: HashMap<SharedString, Fader>,
     names: HashMap<SharedString, Name>,
 }
 
@@ -131,39 +149,30 @@ fn is_typed_in(input: &Entity<InputState>, window: &Window, cx: &App) -> bool {
 
 impl Fields {
     /// A number called `what` that stands at `value`, as a slider and a box
-    /// to type in.
+    /// to type in. `change` is told what it is moved to; it is the one that
+    /// `what` was first shown with.
     #[allow(clippy::too_many_arguments)]
-    pub fn number(
+    pub fn number<P: 'static>(
         &mut self,
-        document: &Entity<Document>,
         what: impl Into<SharedString>,
         range: Range,
         value: f32,
-        set: impl Fn(&mut MixerFile, f32) + 'static,
+        enabled: bool,
+        change: impl Fn(f32, &mut App) + 'static,
         window: &mut Window,
-        cx: &mut Context<MixerPanel>,
+        cx: &mut Context<P>,
     ) -> AnyElement {
-        let what = what.into();
-        let enabled = document.read(cx).can_edit();
-        let number = self.numbers.entry(what.clone()).or_insert_with(|| {
-            let set: Set<f32> = Rc::new(set);
+        let number = self.numbers.entry(what.into()).or_insert_with(|| {
             let slider = cx.new(|_| slider(range.place(value)));
             let typed = cx.new(|cx| {
                 InputState::new(window, cx).default_value(format!("{value:.*}", range.decimals))
             });
-            let edit = {
-                let (document, what) = (document.clone(), what.clone());
-                move |value: f32, cx: &mut Context<MixerPanel>| {
-                    if value.is_finite() {
-                        let value = value.clamp(range.min, range.max);
-                        let (set, what) = (Rc::clone(&set), what.clone());
-                        document.update(cx, |document, cx| {
-                            document.edit(what, cx, |mixer| set(mixer, value));
-                        });
-                    }
+            let edit = Rc::new(move |value: f32, cx: &mut App| {
+                if value.is_finite() {
+                    change(value.clamp(range.min, range.max), cx);
                 }
-            };
-            let (slid, wrote, stepped) = (edit.clone(), edit.clone(), edit);
+            });
+            let (slid, wrote, stepped) = (Rc::clone(&edit), Rc::clone(&edit), edit);
             Number {
                 _events: [
                     cx.subscribe(&slider, move |_, _, event: &SliderEvent, cx| {
@@ -204,7 +213,9 @@ impl Fields {
                 typed,
             }
         });
-        move_to(&number.slider, range.place(value), window, cx);
+        if range.slides {
+            move_to(&number.slider, range.place(value), window, cx);
+        }
         let text = format!("{value:.*}", range.decimals);
         if !is_typed_in(&number.typed, window, cx) && number.typed.read(cx).value() != text {
             number
@@ -219,44 +230,35 @@ impl Fields {
         h_flex()
             .flex_1()
             .gap_2()
-            .child(
-                div()
-                    .flex_1()
-                    .child(Slider::new(&number.slider).disabled(!enabled)),
-            )
+            .when(range.slides, |row| {
+                let slider = Slider::new(&number.slider).disabled(!enabled);
+                row.child(div().flex_1().min_w_0().child(slider))
+            })
             .child(
                 div()
                     .w(px(84.0))
                     .child(NumberInput::new(&number.typed).xsmall().disabled(!enabled)),
             )
-            .child(unit)
+            .when(!range.unit.is_empty(), |row| row.child(unit))
             .into_any_element()
     }
 
-    /// The fader of the bus at `at`.
-    pub fn fader(
+    /// A volume called `what`, as the fader of a desk.
+    pub fn fader<P: 'static>(
         &mut self,
-        document: &Entity<Document>,
-        at: usize,
+        what: impl Into<SharedString>,
         level: f32,
+        enabled: bool,
+        change: impl Fn(f32, &mut App) + 'static,
         window: &mut Window,
-        cx: &mut Context<MixerPanel>,
+        cx: &mut Context<P>,
     ) -> AnyElement {
-        let enabled = document.read(cx).can_edit();
-        let fader = self.faders.entry(at).or_insert_with(|| {
+        let fader = self.faders.entry(what.into()).or_insert_with(|| {
             let slider = cx.new(|_| slider(fader_place(level)));
-            let document = document.clone();
             Fader {
                 _events: cx.subscribe(&slider, move |_, _, event: &SliderEvent, cx| {
                     let SliderEvent::Change(place) = event;
-                    let level = (fader_level(place.end()) * 2.0).round() / 2.0;
-                    document.update(cx, |document, cx| {
-                        document.edit(format!("bus.{at}.volume"), cx, |mixer| {
-                            if let Some(bus) = mixer.buses.get_mut(at) {
-                                bus.volume = level;
-                            }
-                        });
-                    });
+                    change((fader_level(place.end()) * 2.0).round() / 2.0, cx);
                 }),
                 slider,
             }
@@ -273,22 +275,60 @@ impl Fields {
             .into_any_element()
     }
 
-    /// A name to type, taken once it is left or entered. `set` says whether
-    /// it will do.
-    pub fn name(
+    /// A recording of the project's, picked from those there are.
+    pub fn recording<P: 'static>(
         &mut self,
-        document: &Entity<Document>,
         what: impl Into<SharedString>,
         value: &str,
-        set: impl Fn(&mut MixerFile, &str) + 'static,
+        enabled: bool,
+        change: impl Fn(&str, &mut App) + 'static,
         window: &mut Window,
-        cx: &mut Context<MixerPanel>,
+        cx: &mut Context<P>,
     ) -> AnyElement {
         let what = what.into();
-        let enabled = document.read(cx).can_edit();
-        let name = self.names.entry(what.clone()).or_insert_with(|| {
+        let file = self.files.entry(what.clone()).or_insert_with(|| {
+            let root = engine_state::get_project_path().map(PathBuf::from);
+            let endings = SoundAssetPath::recordings().map(AssetQuery::extension);
+            let picker = cx
+                .new(|cx| AssetPicker::new(value, Vec::new(), root, endings.collect(), window, cx));
+            File {
+                _events: cx.subscribe(&picker, move |_, picker, _: &AssetPickedEvent, cx| {
+                    let path = picker.read(cx).selected_path().replace('\\', "/");
+                    change(&path, cx);
+                }),
+                picker,
+            }
+        });
+        if file.picker.read(cx).selected_path() != value {
+            file.picker
+                .update(cx, |picker, _| picker.set_selected_path(value));
+        }
+        let name = value.rsplit('/').next().filter(|name| !name.is_empty());
+        let name = name.map_or_else(|| t!("Audio.Graph.Choose").to_string(), str::to_owned);
+        let button = Button::new("recording").small().outline();
+        AssetPicker::control(
+            file.picker.clone(),
+            what,
+            Corner::TopLeft,
+            button.disabled(!enabled),
+            name,
+        )
+        .into_any_element()
+    }
+
+    /// A name to type, taken once it is left or entered. `change` says
+    /// whether it will do.
+    pub fn name<P: 'static>(
+        &mut self,
+        what: impl Into<SharedString>,
+        value: &str,
+        enabled: bool,
+        change: impl Fn(&str, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<P>,
+    ) -> AnyElement {
+        let name = self.names.entry(what.into()).or_insert_with(|| {
             let typed = cx.new(|cx| InputState::new(window, cx).default_value(value.to_owned()));
-            let (document, what) = (document.clone(), what.clone());
             Name {
                 _events: cx.subscribe(&typed, move |_, typed, event: &InputEvent, cx| {
                     if !matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
@@ -296,9 +336,7 @@ impl Fields {
                     }
                     let name = typed.read(cx).value().trim().to_owned();
                     if !name.is_empty() {
-                        document.update(cx, |document, cx| {
-                            document.edit(what.clone(), cx, |mixer| set(mixer, &name));
-                        });
+                        change(&name, cx);
                     }
                     cx.notify();
                 }),
@@ -315,6 +353,66 @@ impl Fields {
             .disabled(!enabled)
             .into_any_element()
     }
+}
+
+/// `-12.0`, and a line for silence.
+pub fn decibels(value: f32) -> String {
+    if value <= -80.0 {
+        "-\u{221e}".to_owned()
+    } else {
+        // Adding 0 turns -0.0 into 0.0.
+        format!("{:.1}", (value * 10.0).round() / 10.0 + 0.0)
+    }
+}
+
+/// A named control on a page.
+pub fn row(label: impl Into<SharedString>, control: impl IntoElement, cx: &App) -> Div {
+    h_flex()
+        .gap_2()
+        .min_h(px(28.0))
+        .child(
+            div()
+                .w(px(120.0))
+                .flex_none()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(label.into()),
+        )
+        .child(control)
+}
+
+/// A group of rows with a heading.
+pub fn group(heading: impl Into<SharedString>) -> Div {
+    v_flex()
+        .gap_1()
+        .child(div().pb_1().text_sm().font_semibold().child(heading.into()))
+}
+
+/// One of `names`, picked from a menu.
+pub fn choice(
+    id: impl Into<SharedString>,
+    current: &str,
+    names: Vec<String>,
+    enabled: bool,
+    pick: impl Fn(&str, &mut App) + 'static,
+) -> AnyElement {
+    let pick = Rc::new(pick);
+    let shown = current.to_owned();
+    Button::new(id.into())
+        .label(shown.clone())
+        .dropdown_caret(true)
+        .outline()
+        .small()
+        .disabled(!enabled)
+        .dropdown_menu_with_anchor(Corner::TopLeft, move |menu, _, _| {
+            names.iter().fold(menu, |menu, name| {
+                let (pick, name) = (Rc::clone(&pick), name.clone());
+                let item = PopupMenuItem::new(name.clone())
+                    .checked(audio_component::mixer::same(&name, &shown));
+                menu.item(item.on_click(move |_, _, cx| pick(&name, cx)))
+            })
+        })
+        .into_any_element()
 }
 
 fn slider(place: f32) -> SliderState {

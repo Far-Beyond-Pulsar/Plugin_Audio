@@ -9,7 +9,8 @@ use rust_i18n::t;
 use ui::switch::Switch;
 use ui::{ActiveTheme as _, h_flex, v_flex};
 
-use super::panel::{MixerPanel, decibels};
+use super::panel::MixerPanel;
+use crate::fields::decibels;
 
 const ROW: Pixels = px(26.0);
 
@@ -131,8 +132,11 @@ impl MixerPanel {
 }
 
 fn sound_row(sound: &PlayingSound, most_heard: usize, cx: &App) -> Div {
-    let name = sound.asset.rsplit(['/', '\\']).next();
-    let name = name.unwrap_or_default().to_owned();
+    let short = |asset: &str| {
+        let name = asset.rsplit(['/', '\\']).next();
+        name.unwrap_or_default().to_owned()
+    };
+    let name = short(&sound.asset);
     let name = match sound.channel {
         0 => name,
         n => t!("Audio.Playing.Channel", sound = name, channel = n).to_string(),
@@ -141,6 +145,13 @@ fn sound_row(sound: &PlayingSound, most_heard: usize, cx: &App) -> Div {
         t!("Audio.Playing.Looping", sound = name).to_string()
     } else {
         name
+    };
+    // A graph says what it chose.
+    let name = if sound.made_of.is_empty() {
+        name
+    } else {
+        let chosen: Vec<String> = sound.made_of.iter().map(|asset| short(asset)).collect();
+        format!("{name}: {}", chosen.join(", "))
     };
     let object = sound.object.clone();
     let object = object.unwrap_or_else(|| t!("Audio.Playing.Script").to_string());
@@ -172,6 +183,7 @@ mod tests {
     fn what_is_not_heard_comes_first_then_the_loudest() {
         let sound = |asset: &str, level, state| PlayingSound {
             asset: asset.into(),
+            made_of: Vec::new(),
             channel: 0,
             object: None,
             bus: "Effects".into(),

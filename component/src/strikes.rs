@@ -11,6 +11,7 @@ use pulsar_world_registry::ViewPose;
 
 use crate::asset::Asset;
 use crate::component::{ImpactSoundComponent, Place, Sound};
+use crate::graph::{self, Parameters, Value};
 use crate::recorded::Bank;
 use crate::spatial::distance;
 use crate::surface::Surface;
@@ -126,13 +127,13 @@ pub fn sounds(
     let mut sounds = Vec::new();
     for (_, struck, impact) in heard.into_iter().take(MOST) {
         let volume = impact.volume * (struck.speed / FULL).powf(0.7).min(1.0);
+        let [object, other] = struck.objects;
+        let surface = |n: usize| surface_of(world, struck.objects[n], struck.surfaces[n]);
+        let mut parameters = Parameters::new();
         // What is played: how loud, and how much higher or lower.
         let mut parts: Vec<(Asset, f32, f32)> = Vec::new();
         if impact.sound_asset.is_empty() {
-            let [object, other] = struck.objects;
-            let bank =
-                |n: usize| Bank::hit(surface_of(world, struck.objects[n], struck.surfaces[n]));
-            let [own, met] = [bank(0), bank(1)];
+            let [own, met] = [0, 1].map(|n| Bank::hit(surface(n)));
             let pitch = pitch(size(physics, object));
             parts.push((Asset::Own(own.take(None, dice())), volume, pitch));
             let speaks = attachments::enabled_components_of::<ImpactSoundComponent>(world, other);
@@ -144,6 +145,13 @@ pub fn sounds(
                 parts.push((asset, volume * part, pitch.sqrt() * lower));
             }
         } else {
+            let text = |n: usize| Value::Text(surface(n).name().to_owned());
+            parameters.extend([
+                (graph::SURFACE.to_owned(), text(0)),
+                (graph::OTHER_SURFACE.to_owned(), text(1)),
+                (graph::SPEED.to_owned(), Value::Number(struck.speed)),
+                (graph::SIZE.to_owned(), Value::Number(size(physics, object))),
+            ]);
             parts.push((impact.sound_asset.0.as_str().into(), volume, 1.0));
         }
         for (asset, volume, pitch) in parts {
@@ -163,6 +171,7 @@ pub fn sounds(
                     ignores_walls: false,
                 },
                 bus: impact.bus.0.clone(),
+                parameters: parameters.clone(),
             });
         }
     }

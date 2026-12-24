@@ -14,6 +14,7 @@ use pulsar_world_registry::ViewPose;
 
 use crate::asset::Asset;
 use crate::component::{FootstepComponent, Place, Sound, position_of};
+use crate::graph::{self, Parameters, Value};
 use crate::recorded::{Bank, Recording};
 use crate::spatial::distance;
 use crate::strikes::surface_of;
@@ -90,7 +91,8 @@ fn stride(stride: f32, speed: f32) -> f32 {
 }
 
 impl Walker {
-    /// Follow it to `at` in `seconds`. A step it takes: how hard, and where.
+    /// Follow it to `at` in `seconds`. A step it takes: how fast it goes, or
+    /// falls, and where.
     fn follow(
         &mut self,
         world: &World,
@@ -142,7 +144,7 @@ impl Walker {
             && fell > FELL
         {
             self.walked = 0.0;
-            return Some((force(WALK + fell), ground));
+            return Some((WALK + fell, ground));
         }
         if is_new {
             return None;
@@ -156,7 +158,7 @@ impl Walker {
             return None;
         }
         self.walked = 0.0;
-        Some((force(speed), ground))
+        Some((speed, ground))
     }
 }
 
@@ -198,23 +200,27 @@ impl Walkers {
             }
             let object = attachments::object_of(world, instance);
             let step = walker.follow(world, physics, object, (at, seconds), steps.stride);
-            let Some((force, ground)) = step else {
+            let Some((speed, ground)) = step else {
                 continue;
             };
+            let surface = ground.object.map_or(ground.surface, |object| {
+                surface_of(world, object, ground.surface)
+            });
+            let mut parameters = Parameters::new();
             let asset = if steps.sound_asset.is_empty() {
-                let surface = ground.object.map_or(ground.surface, |object| {
-                    surface_of(world, object, ground.surface)
-                });
                 let recording = Bank::step(surface).take(walker.last, dice());
                 walker.last = Some(recording);
                 Asset::Own(recording)
             } else {
+                let surface = Value::Text(surface.name().to_owned());
+                parameters.insert(graph::SURFACE.to_owned(), surface);
+                parameters.insert(graph::SPEED.to_owned(), Value::Number(speed));
                 steps.sound_asset.0.as_str().into()
             };
             sounds.push(Sound {
                 asset,
                 channel: 0,
-                volume: steps.volume * force,
+                volume: steps.volume * force(speed),
                 pitch: 1.0 + 0.05 * ((dice() % 1000) as f32 / 500.0 - 1.0),
                 priority: steps.priority,
                 looping: false,
@@ -226,6 +232,7 @@ impl Walkers {
                     ignores_walls: false,
                 },
                 bus: steps.bus.0.clone(),
+                parameters,
             });
         }
         sounds

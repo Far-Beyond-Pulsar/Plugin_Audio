@@ -29,6 +29,7 @@ fn main() {
             .into(),
         control: Arc::clone(&control),
         start: Start::default(),
+        after: None,
     });
     for _ in 0..seconds as u32 {
         if control.is_finished() {

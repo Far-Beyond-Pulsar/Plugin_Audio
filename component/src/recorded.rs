@@ -21,10 +21,10 @@ macro_rules! banks {
         }
 
         impl Bank {
-            #[cfg(test)]
-            const ALL: &'static [Self] = &[$(Self::$bank),*];
+            pub const ALL: &'static [Self] = &[$(Self::$bank),*];
 
-            fn name(self) -> &'static str {
+            /// What a sound graph calls it.
+            pub fn name(self) -> &'static str {
                 match self {
                     $(Self::$bank => $name,)*
                 }
@@ -70,6 +70,16 @@ banks! {
 }
 
 impl Bank {
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|bank| bank.name() == name)
+    }
+
+    /// All its takes.
+    pub fn takes(self) -> impl Iterator<Item = Recording> {
+        let takes = 0..self.files().len() as u8;
+        takes.map(move |take| Recording { bank: self, take })
+    }
+
     /// A foot on `ground`.
     pub fn step(ground: Surface) -> Self {
         match ground {

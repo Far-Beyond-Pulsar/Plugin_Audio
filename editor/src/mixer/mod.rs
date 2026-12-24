@@ -4,7 +4,6 @@
 
 mod buses;
 mod document;
-mod fields;
 mod mixes;
 mod names;
 mod panel;
@@ -14,7 +13,6 @@ use gpui::*;
 use rust_i18n::t;
 
 pub use panel::MixerPanel;
-pub(crate) use panel::decibels;
 
 /// The window's button and menu entry.
 pub fn tool_label() -> String {
