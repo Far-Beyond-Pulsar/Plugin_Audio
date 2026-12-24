@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::desk::Wave;
+use crate::feed::{Feed, Tap, Tapped};
+use crate::reel::{READ, Reel, Sound};
 use crate::room::{Air, AirControl, Muffle, Room};
-use crate::stream::StreamReader;
-use crate::{BLOCK, Clip, RATE};
+use crate::{BLOCK, RATE};
 
 /// How loud a sound is in the left and the right ear: linear amplitude.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -53,6 +54,10 @@ pub struct VoiceControl {
     priority: AtomicU32,
     /// The bus it plays into, by its id.
     bus: AtomicU32,
+    /// The one channel of the sound it plays, from 1 on; 0 for all of it.
+    channel: AtomicU32,
+    /// Voices that hear the same reading of the sound; 0 when it has its own.
+    company: AtomicU32,
     /// Seconds the end fades over.
     stop_fade: AtomicU32,
     stopping: AtomicBool,
@@ -71,6 +76,8 @@ impl VoiceControl {
             pitch: AtomicU32::new(pitch.to_bits()),
             priority: AtomicU32::new(priority.to_bits()),
             bus: AtomicU32::new(0),
+            channel: AtomicU32::new(0),
+            company: AtomicU32::new(0),
             stop_fade: AtomicU32::new(0),
             stopping: AtomicBool::new(false),
             finished: AtomicBool::new(false),
@@ -131,6 +138,27 @@ impl VoiceControl {
         self.bus.load(Ordering::Relaxed)
     }
 
+    /// Play only this channel of the sound, from 1 on, or all of it at 0. A
+    /// voice that plays in a [`Feed`] fades from the one to the other; one with
+    /// a reading of its own plays all of the sound, whatever is asked here.
+    pub fn set_channel(&self, channel: u32) {
+        self.channel.store(channel, Ordering::Relaxed);
+    }
+
+    pub fn channel(&self) -> u32 {
+        self.channel.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_company(&self, voices: usize) {
+        self.company.store(voices as u32, Ordering::Release);
+    }
+
+    /// How many voices started together in one [`Feed`], this one included; 0
+    /// for one with a reading of its own.
+    pub fn company(&self) -> usize {
+        self.company.load(Ordering::Acquire) as usize
+    }
+
     /// What the sound is ranked by when more are audible than are mixed.
     pub(crate) fn score(&self) -> f32 {
         let loud = self.gain().peak().max(self.air().room);
@@ -170,15 +198,6 @@ impl VoiceControl {
     }
 }
 
-/// What a voice plays.
-pub enum Sound {
-    Clip(Arc<Clip>),
-    Stream(StreamReader),
-    /// Nothing, for as long as a sound of this many frames takes: a session
-    /// with no device keeps time without decoding anything.
-    Silence(u64),
-}
-
 /// How a sound starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Start {
@@ -210,35 +229,36 @@ pub(crate) fn approach(current: f32, target: f32, step: f32) -> f32 {
     }
 }
 
-/// The most frames of a sound one block reads: the fastest pitch, and one
-/// frame before and two after for the interpolation.
-pub(crate) const READ: usize = BLOCK * 4 + 4;
-
-/// Room the mixer lends each voice in turn.
+/// Room the mixer lends each voice and feed in turn.
 pub(crate) struct Scratch {
-    left: [f32; READ],
-    right: [f32; READ],
-    /// A sound that is not at its own speed, at the mixer's.
-    bent: [[f32; BLOCK]; 2],
+    pub samples: [f32; READ],
+    /// A block for the left and the right ear.
+    ears: [[f32; BLOCK]; 2],
+    tapped: Tapped,
 }
 
 impl Default for Scratch {
     fn default() -> Self {
         Self {
-            left: [0.0; READ],
-            right: [0.0; READ],
-            bent: [[0.0; BLOCK]; 2],
+            samples: [0.0; READ],
+            ears: [[0.0; BLOCK]; 2],
+            tapped: Tapped::default(),
         }
     }
+}
+
+/// Where a voice has its sound from.
+enum Source {
+    Own(Reel),
+    /// A reading it shares.
+    Feed(Box<Tap>),
 }
 
 /// A playing sound, owned by the mixer.
 pub struct Voice {
     pub(crate) control: Arc<VoiceControl>,
-    sound: Sound,
+    source: Source,
     start: Start,
-    /// Frames of the sound played; a loop counts on.
-    position: f64,
     now: Moment,
     muffle: Muffle,
     /// The bus it is in: one it is to change is left silent first.
@@ -246,15 +266,12 @@ pub struct Voice {
     /// Chosen to be heard.
     pub(crate) heard: bool,
     begun: bool,
-    /// A stream that had nothing to give where it was heard: it waits there.
-    dry: bool,
 }
 
 /// How a voice sounds at the edge of a block; within one it goes evenly from
 /// one to the next.
 #[derive(Clone, Copy)]
 struct Moment {
-    step: f64,
     gain: StereoGain,
     air: Air,
     /// The fade in, and the fade out at a stop.
@@ -280,16 +297,21 @@ pub(crate) enum Step {
 }
 
 impl Voice {
-    pub fn new(control: Arc<VoiceControl>, mut sound: Sound, start: Start) -> Self {
-        if start.from > 0.0
-            && let Sound::Stream(stream) = &mut sound
-        {
-            // Its first read then says where to decode from.
-            stream.suspend();
-        }
+    /// A voice of a sound with one or two channels, all of which it plays. A
+    /// [`Feed`] is for one with more, or for one of them.
+    pub fn new(control: Arc<VoiceControl>, sound: Sound, start: Start) -> Self {
+        let reel = Reel::new(sound, start.looping, start.from);
+        Self::with(control, Source::Own(reel), start)
+    }
+
+    /// A voice that hears a feed with others.
+    pub(crate) fn tapping(control: Arc<VoiceControl>, tap: Tap, start: Start) -> Self {
+        Self::with(control, Source::Feed(Box::new(tap)), start)
+    }
+
+    fn with(control: Arc<VoiceControl>, source: Source, start: Start) -> Self {
         Self {
             now: Moment {
-                step: 1.0,
                 gain: StereoGain::default(),
                 air: Air::CLEAR,
                 // A plain start begins at its level: its attack is the sound's.
@@ -299,22 +321,24 @@ impl Voice {
             muffle: Muffle::default(),
             bus: control.bus(),
             control,
-            sound,
+            source,
             start,
-            position: (start.from.max(0.0) * f64::from(RATE)).round(),
             heard: false,
             begun: false,
-            dry: false,
         }
     }
 
-    /// Frames of the sound, when known.
-    fn length(&self) -> Option<u64> {
-        match &self.sound {
-            Sound::Clip(clip) => Some(clip.frames() as u64),
-            Sound::Stream(stream) => stream.length(),
-            Sound::Silence(frames) => Some(*frames),
+    /// The feed it hears, if it has no sound of its own.
+    pub(crate) fn tap(&mut self) -> Option<&mut Tap> {
+        match &mut self.source {
+            Source::Own(_) => None,
+            Source::Feed(tap) => Some(tap),
         }
+    }
+
+    /// Whether anything of it was heard in the last block.
+    pub(crate) fn was_heard(&self) -> bool {
+        self.now.level > 0.0
     }
 
     /// Go where the game wants the sound. Whether it is there.
@@ -326,29 +350,27 @@ impl Voice {
         self.bus == wanted
     }
 
-    fn at_end(&self) -> bool {
-        match self.length() {
-            Some(0) => true,
-            Some(length) => !self.start.looping && self.position >= length as f64,
-            None => false,
-        }
-    }
-
     /// Play one block, added to `mix` when the voice is heard, and to `room`
-    /// as far as it fills it, at `bus` times its level.
+    /// as far as it fills it, at `bus` times its level. One that hears a
+    /// `feed` takes its share of the block that one has just played.
     pub(crate) fn play(
         &mut self,
         mix: &mut Wave,
         (room, bus): (&mut Room, f32),
+        feed: Option<&Feed>,
         scratch: &mut Scratch,
     ) -> Step {
-        let step = self.advance(mix, (room, bus), scratch);
+        let step = self.advance(mix, (room, bus), feed, scratch);
         self.control
             .mixed
             .store(step == Step::Mixed, Ordering::Relaxed);
+        let position = match &self.source {
+            Source::Own(reel) => reel.position(),
+            Source::Feed(_) => feed.map_or(0.0, Feed::position),
+        };
         self.control
             .position
-            .store(self.position.to_bits(), Ordering::Relaxed);
+            .store(position.to_bits(), Ordering::Relaxed);
         if step == Step::Ended {
             self.control.finish();
         }
@@ -359,12 +381,12 @@ impl Voice {
         &mut self,
         mix: &mut Wave,
         (room, bus): (&mut Room, f32),
+        feed: Option<&Feed>,
         scratch: &mut Scratch,
     ) -> Step {
         let stopping = self.control.is_stopping();
         if !self.begun {
             // The first block has nothing to come from.
-            self.now.step = f64::from(self.control.pitch());
             self.now.gain = self.control.gain();
             self.now.air = self.control.air();
             self.now.level = if self.heard { 1.0 } else { 0.0 };
@@ -373,7 +395,6 @@ impl Voice {
         let air = self.control.air();
         let glide = |now: f32, to: f32| approach(now, to, per_block(0.0));
         let to = Moment {
-            step: f64::from(self.control.pitch()),
             air: Air {
                 middle: glide(from.air.middle, air.middle),
                 high: glide(from.air.high, air.high),
@@ -395,76 +416,54 @@ impl Voice {
             ),
         };
         let unheard = !self.heard && from.level <= 0.0;
-        if self.at_end() || (stopping && (unheard || !self.begun || from.fade <= 0.0)) {
+        let over = match &self.source {
+            Source::Own(reel) => reel.at_end(),
+            Source::Feed(_) => feed.is_none_or(Feed::is_over),
+        };
+        if over || (stopping && (unheard || !self.begun || from.fade <= 0.0)) {
             return Step::Ended;
         }
-        // The block's speed goes evenly from the last one's to the new one.
-        let bend = (to.step - from.step) / BLOCK as f64;
-        let travel = move |frame: f64| frame * from.step + 0.5 * frame * (frame - 1.0) * bend;
-        let end = self.position + travel(BLOCK as f64);
-
-        if unheard || matches!(self.sound, Sound::Silence(_)) {
-            if let Sound::Stream(stream) = &mut self.sound {
-                stream.suspend();
-            }
-            self.dry = false;
+        if unheard {
+            let ends = match &mut self.source {
+                Source::Own(reel) => {
+                    reel.pass(self.control.pitch());
+                    reel.at_end()
+                }
+                Source::Feed(_) => feed.is_none_or(Feed::ends),
+            };
             self.begun = true;
             self.now = Moment { level: 0.0, ..to };
-            self.position = end;
-            return if self.at_end() {
-                Step::Ended
-            } else {
-                Step::Unheard
-            };
+            return if ends { Step::Ended } else { Step::Unheard };
         }
 
-        let first = self.position.floor() as i64 - 1;
-        let count = ((end.ceil() as i64 + 2 - first) as usize).min(READ);
-        let (left, right) = (&mut scratch.left[..count], &mut scratch.right[..count]);
-        let channels = match &mut self.sound {
-            Sound::Clip(clip) => {
-                clip.read(first, self.start.looping, left, right);
-                clip.channels()
-            }
-            Sound::Stream(stream) => {
-                if !stream.read(first, left, right) {
-                    // Nothing decoded here yet. A sound that has not begun
-                    // waits for its first frame and one that ran dry waits
-                    // where it is; one heard again goes on until it catches
-                    // up.
-                    self.dry |= from.level > 0.0;
-                    if self.begun {
-                        self.now = Moment { level: 0.0, ..to };
-                        if !self.dry {
-                            self.position = end;
+        // The block as it is played, or nothing decoded here yet.
+        let [left, right] = &mut scratch.ears;
+        let played = match &mut self.source {
+            Source::Own(reel) => reel
+                .play(self.control.pitch(), from.level > 0.0)
+                .map(|turn| {
+                    reel.copy(&turn, 0, left, &mut scratch.samples);
+                    let is_stereo = reel.channels() == 2;
+                    if is_stereo {
+                        reel.copy(&turn, 1, right, &mut scratch.samples);
+                    }
+                    if is_stereo && self.start.mono {
+                        for (l, r) in left.iter_mut().zip(&*right) {
+                            *l = 0.5 * (*l + r);
                         }
                     }
-                    return Step::Unheard;
-                }
-                stream.channels()
-            }
-            Sound::Silence(_) => return Step::Unheard,
+                    (!is_stereo || self.start.mono, reel.at_end())
+                }),
+            Source::Feed(tap) => feed.filter(|feed| feed.has_played()).map(|feed| {
+                tap.hear(feed, [&mut *left, &mut *right], &mut scratch.tapped);
+                (tap.is_mono(), feed.ends())
+            }),
         };
-        if channels == 2 && self.start.mono {
-            for (l, r) in left.iter_mut().zip(&*right) {
-                *l = 0.5 * (*l + r);
+        let Some((is_mono, ends)) = played else {
+            if self.begun {
+                self.now = Moment { level: 0.0, ..to };
             }
-        }
-        let is_mono = channels != 2 || self.start.mono;
-        let offset = self.position - first as f64;
-        let bent = bend != 0.0 || to.step != 1.0 || offset != 1.0;
-        let [bent_left, bent_right] = &mut scratch.bent;
-        // The block as it is played. At its own speed a sound is not
-        // resampled.
-        let (left, right): (&mut [f32; BLOCK], &mut [f32; BLOCK]) = if bent {
-            let path = Path::new(offset, from.step, bend, count);
-            path.along(left, bent_left);
-            if !is_mono {
-                path.along(right, bent_right);
-            }
-            (bent_left, bent_right)
-        } else {
-            (own_speed(left), own_speed(right))
+            return Step::Unheard;
         };
         let ramp = |start: f32, end: f32| {
             let slope = (end - start) / BLOCK as f32;
@@ -497,86 +496,12 @@ impl Voice {
         for (i, (out, sample)) in mix_right.iter_mut().zip(&*right).enumerate() {
             *out += sample * gain(i);
         }
-        self.dry = false;
         self.begun = true;
         self.now = to;
-        self.position = end;
-        if (stopping && to.fade <= 0.0) || self.at_end() {
+        if (stopping && to.fade <= 0.0) || ends {
             Step::Ended
         } else {
             Step::Mixed
         }
     }
 }
-
-/// The block's samples among those that were read for it: all but the one
-/// before it and those after.
-fn own_speed(samples: &mut [f32]) -> &mut [f32; BLOCK] {
-    samples[1..]
-        .first_chunk_mut()
-        .expect("a block and more is read")
-}
-
-/// Where in a sound's samples each frame of a block falls when it is not
-/// played at its own speed.
-struct Path {
-    /// The sample before each frame, and how far the frame is past it.
-    whole: [u32; BLOCK],
-    part: [f32; BLOCK],
-}
-
-impl Path {
-    /// From `offset` on, at `step` samples a frame that grows by `bend` each
-    /// frame, within `count` samples.
-    fn new(offset: f64, step: f64, bend: f64, count: usize) -> Self {
-        // In 32.32 fixed point, which a processor steps through faster than
-        // it turns numbers into indices, and exact to a ten-millionth here.
-        const ONE: f64 = (1u64 << 32) as f64;
-        let (mut at, mut step) = ((offset * ONE) as i64, (step * ONE) as i64);
-        let bend = (bend * ONE) as i64;
-        let last = count.saturating_sub(3) as u32;
-        let mut path = Self {
-            whole: [0; BLOCK],
-            part: [0.0; BLOCK],
-        };
-        for (whole, part) in path.whole.iter_mut().zip(&mut path.part) {
-            *whole = ((at >> 32) as u32).clamp(1, last);
-            *part = (at as u32 >> 1) as i32 as f32 * (1.0 / (1u32 << 31) as f32);
-            at += step;
-            step += bend;
-        }
-        path
-    }
-
-    /// `samples` at each frame, on the cubic (Catmull-Rom) curve through the
-    /// four around it.
-    fn along(&self, samples: &[f32], out: &mut [f32; BLOCK]) {
-        const LANES: usize = 16;
-        let frames = self
-            .whole
-            .chunks_exact(LANES)
-            .zip(self.part.chunks_exact(LANES));
-        for (out, (whole, part)) in out.chunks_exact_mut(LANES).zip(frames) {
-            // Gathered first, so that the arithmetic runs on many at a time.
-            let mut near = [[0.0f32; LANES]; 4];
-            for (lane, whole) in whole.iter().enumerate() {
-                let whole = *whole as usize;
-                if let Some([a, b, c, d]) = samples.get(whole - 1..whole + 3) {
-                    near[0][lane] = *a;
-                    near[1][lane] = *b;
-                    near[2][lane] = *c;
-                    near[3][lane] = *d;
-                }
-            }
-            let [a, b, c, d] = &near;
-            for (lane, (out, t)) in out.iter_mut().zip(part).enumerate() {
-                let (a, b, c, d) = (a[lane], b[lane], c[lane], d[lane]);
-                let one = 0.5 * (c - a);
-                let two = a - 2.5 * b + 2.0 * c - 0.5 * d;
-                let three = 0.5 * (d - a) + 1.5 * (b - c);
-                *out = ((three * t + two) * t + one) * t + b;
-            }
-        }
-    }
-}
-const _: () = assert!(BLOCK.is_multiple_of(16));

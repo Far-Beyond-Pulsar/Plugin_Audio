@@ -47,6 +47,8 @@ struct AudioSession {
     mixing: Mixing,
     live: Arc<LiveSession>,
     playing: Vec<Playing>,
+    /// What starts at the end of the tick, all of it together.
+    starting: Vec<PlayCommand>,
     last_id: u64,
     /// While the project's sounds go around walls or echo.
     space: Option<Space>,
@@ -59,6 +61,59 @@ struct AudioSession {
     changed: Vec<Entity>,
     /// Sources that ended since the last tick.
     ended: Vec<Entity>,
+}
+
+impl Playing {
+    /// Play its sound from `from` seconds into it on.
+    fn command(&self, from: f64, fade_in: f32) -> PlayCommand {
+        PlayCommand {
+            asset: self.sound.asset.clone(),
+            control: Arc::clone(&self.control),
+            start: Start {
+                looping: self.sound.looping,
+                mono: matches!(self.sound.place, Place::Point { .. }),
+                fade_in,
+                from,
+            },
+        }
+    }
+
+    /// Take the channel and the pitch of `self.sound`. What plays may not be
+    /// able to: a voice with a reading of its own plays all of the sound, and
+    /// those that share one have one pitch. It then goes on from where it is
+    /// with another reading, which is added to `starting`.
+    fn retune(
+        &mut self,
+        engine: &AudioEngine,
+        mixing: &mut Mixing,
+        starting: &mut Vec<PlayCommand>,
+    ) {
+        let (sound, control) = (&self.sound, &self.control);
+        control.set_channel(sound.channel);
+        // One that is still being read takes the channel when it starts: this
+        // is asked for after the channel is set.
+        let must_restart = !engine.is_loading(&sound.asset)
+            && match control.company() {
+                0 => sound.channel != 0,
+                1 => false,
+                _ => control.pitch() != sound.pitch,
+            };
+        if !must_restart {
+            control.set_pitch(sound.pitch);
+        } else if !control.is_stopping() && !control.is_finished() {
+            let from = control.seconds();
+            control.stop(0.0);
+            self.control = control_of(sound, mixing);
+            starting.push(self.command(from, 0.0));
+        }
+    }
+}
+
+fn control_of(sound: &Sound, mixing: &mut Mixing) -> Arc<VoiceControl> {
+    let control = VoiceControl::new(StereoGain::default(), sound.pitch, sound.priority);
+    control.set_bus(mixing.id(&sound.bus));
+    control.set_channel(sound.channel);
+    control
 }
 
 /// How loud a place echoes against its sounds, at the setting of 1: what is
@@ -161,6 +216,7 @@ impl AudioSession {
                 crate::settings::OWNER,
             ),
             playing: Vec::new(),
+            starting: Vec::new(),
             last_id: 0,
             space: None,
             fill: 0.0,
@@ -199,6 +255,10 @@ impl AudioSession {
             self.take_request(request, listener);
         }
         let ended = self.follow(world, listener, seconds);
+        let starting = std::mem::take(&mut self.starting);
+        if !starting.is_empty() {
+            self.engine.play_together(starting);
+        }
         self.tell_space(world, listener);
         crate::component::ended(world, &ended);
         if self.live.is_watched() {
@@ -216,11 +276,13 @@ impl AudioSession {
                 gain: control.gain().peak(),
                 listener,
                 is_mixed: control.is_mixed(),
-                is_loading: self.engine.is_loading(&sound.asset, sound.looping),
+                is_loading: self.engine.is_loading(&sound.asset),
+                channels: self.engine.channels(&sound.asset),
             };
             let (level, state) = live::state(&seen, mixing);
             PlayingSound {
                 asset: sound.asset.clone(),
+                channel: sound.channel,
                 object: match playing.player {
                     Player::Component(instance) => name_of(world, instance),
                     Player::Handle(_) => None,
@@ -286,8 +348,7 @@ impl AudioSession {
     }
 
     fn start(&mut self, player: Player, sound: Sound, listener: Option<&ViewPose>) {
-        let control = VoiceControl::new(StereoGain::default(), sound.pitch, sound.priority);
-        control.set_bus(self.mixing.id(&sound.bus));
+        let control = control_of(&sound, &mut self.mixing);
         self.last_id += 1;
         let mut playing = Playing {
             id: self.last_id,
@@ -305,17 +366,8 @@ impl AudioSession {
         };
         // As it is heard from its first sample on.
         ears.hear(&mut playing);
-        let sound = &playing.sound;
-        self.engine.play(PlayCommand {
-            asset: sound.asset.clone(),
-            control: Arc::clone(&playing.control),
-            start: Start {
-                looping: sound.looping,
-                mono: matches!(sound.place, Place::Point { .. }),
-                fade_in: sound.fade_in,
-                from: 0.0,
-            },
-        });
+        self.starting
+            .push(playing.command(0.0, playing.sound.fade_in));
         self.playing.push(playing);
     }
 
@@ -370,7 +422,6 @@ impl AudioSession {
                 && seen.contains(&instance)
                 && let Some((sound, _)) = source(world, instance)
             {
-                playing.control.set_pitch(sound.pitch);
                 playing.control.set_priority(sound.priority);
                 playing.control.set_bus(self.mixing.id(&sound.bus));
                 // What it plays, and how it started, stay.
@@ -380,6 +431,7 @@ impl AudioSession {
                     fade_in: playing.sound.fade_in,
                     ..sound
                 };
+                playing.retune(&self.engine, &mut self.mixing, &mut self.starting);
             }
         }
         for instance in changed {
@@ -389,7 +441,7 @@ impl AudioSession {
             if play_on_start && self.started.insert(instance) {
                 self.start(Player::Component(instance), sound, listener);
             } else {
-                self.engine.preload(&sound.asset, sound.looping);
+                self.engine.preload(&sound.asset);
             }
         }
     }
@@ -417,8 +469,10 @@ impl AudioSession {
                 }
             }
             AudioRequest::SetPitch { handle, pitch } => {
-                for playing in self.of_handle(handle) {
-                    playing.control.set_pitch(pitch);
+                let of_handle = |p: &&mut Playing| p.player == Player::Handle(handle);
+                for playing in self.playing.iter_mut().filter(of_handle) {
+                    playing.sound.pitch = pitch;
+                    playing.retune(&self.engine, &mut self.mixing, &mut self.starting);
                 }
             }
         }
@@ -588,7 +642,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::engine::tests::{tone, until};
+    use crate::engine::tests::{file, tone, until};
     use crate::live::State;
     use crate::mixer::MixerFile;
 
@@ -620,10 +674,19 @@ mod tests {
                 priority: 1.0,
                 looping,
                 fade_in: 0.0,
+                channel: 0,
                 place,
                 bus: crate::mixer::EFFECTS.to_owned(),
             };
             play(&mut self.world, sound)
+        }
+
+        /// A source that begins with the next tick, at an object of its own.
+        fn source(&mut self, entity: Entity, source: AudioSourceComponent) {
+            self.world
+                .insert(entity, attachments::ComponentOwner::new(entity, true));
+            self.world.insert(entity, source);
+            self.session.changed.push(entity);
         }
 
         /// One tick, and a little of what is heard.
@@ -808,6 +871,125 @@ mod tests {
         assert_eq!(snapshot.sounds[0].state, State::BusPaused("Effects".into()));
         want(&mut game.world, |w| w.mixes.clear());
         assert!(level(&mut game) > 0.01);
+    }
+
+    /// The bus each of three speakers in the world plays into, and the channel
+    /// of one file it plays: as the level's author sets them.
+    #[test]
+    fn speakers_play_a_channel_each_of_one_file_into_their_buses() {
+        let dir = tempfile::tempdir().unwrap();
+        let level = |channel: u32| 0.1 * (channel + 1) as f32;
+        let asset = file(dir.path(), "eight.wav", 1.0, 8, |channel, _| level(channel));
+        let mut game = Game::new();
+        play_through(
+            &mut game,
+            &dir.path().join("game.mixer"),
+            &MixerFile::default(),
+        );
+        let mut speaker = |channel, bus: &str| {
+            let entity = game.world.spawn();
+            let source = AudioSourceComponent {
+                sound_asset: asset.as_str().into(),
+                source_channel: SourceChannel(channel),
+                bus: bus.into(),
+                ..AudioSourceComponent::default()
+            };
+            game.source(entity, source);
+            entity
+        };
+        let speakers = [
+            speaker(1, "Effects"),
+            speaker(2, "Voice"),
+            speaker(3, "Interface"),
+        ];
+        let peaks = |game: &mut Game| {
+            (0..60).for_each(|_| _ = game.tick());
+            let mixing = &game.session.mixing;
+            ["Effects", "Voice", "Interface"].map(|bus| {
+                let at = mixing.file.bus(bus).unwrap();
+                mixing.bus(at).peak()[0]
+            })
+        };
+        until("they are heard", || {
+            game.tick();
+            let playing = &game.session.playing;
+            playing.len() == 3 && playing.iter().all(|p| p.control.is_mixed())
+        });
+        let heard = peaks(&mut game);
+        let each = heard[0] / level(0);
+        assert!(each > 0.1);
+        let are = |heard: [f32; 3], channels: [u32; 3]| {
+            for (heard, channel) in heard.into_iter().zip(channels) {
+                near(heard, each * level(channel - 1));
+            }
+        };
+        are(heard, [1, 2, 3]);
+        let seconds = |game: &Game| -> Vec<f64> {
+            let playing = game.session.playing.iter();
+            playing.map(|p| p.control.seconds()).collect()
+        };
+        let at = seconds(&game);
+        assert!(at.iter().all(|s| *s == at[0]), "{at:?}");
+
+        // Its author, or a script, picks another channel while it plays.
+        AudioSourceComponent::set_source_channel(&mut game.world, speakers[1], 8).unwrap();
+        game.session.changed.push(speakers[1]);
+        are(peaks(&mut game), [1, 8, 3]);
+        let at = seconds(&game);
+        assert!(at.iter().all(|s| *s == at[0]), "{at:?}");
+
+        // At another speed it goes its own way, from where it was.
+        let mut source = game
+            .world
+            .get_mut::<AudioSourceComponent>(speakers[2])
+            .unwrap();
+        source.pitch = 0.5;
+        drop(source);
+        game.session.changed.push(speakers[2]);
+        are(peaks(&mut game), [1, 8, 3]);
+        assert_eq!(game.session.playing.len(), 3);
+        let at = seconds(&game);
+        assert!(at[0] == at[1] && at[2] < at[0] && at[2] > 0.2, "{at:?}");
+
+        // A channel the file lacks is silent, and says so.
+        AudioSourceComponent::set_source_channel(&mut game.world, speakers[0], 9).unwrap();
+        game.session.changed.push(speakers[0]);
+        until("its meter has fallen", || peaks(&mut game)[0] < 1e-3);
+        let snapshot = game.session.snapshot(&game.world, Some(&game.listener));
+        assert_eq!(snapshot.sounds[0].state, State::NoChannel(8));
+        assert_eq!(snapshot.sounds[1].channel, 8);
+    }
+
+    /// All of a stereo sound needs no feed, until one of its channels is
+    /// chosen.
+    #[test]
+    fn a_playing_sound_goes_on_when_a_channel_of_it_is_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let asset = file(dir.path(), "two.wav", 2.0, 2, |channel, _| {
+            0.2 + 0.4 * channel as f32
+        });
+        let mut game = Game::new();
+        let entity = game.world.spawn();
+        let source = AudioSourceComponent {
+            sound_asset: asset.as_str().into(),
+            ..AudioSourceComponent::default()
+        };
+        game.source(entity, source);
+        until("it is heard", || {
+            game.tick();
+            game.session.playing.iter().any(|p| p.control.is_mixed())
+        });
+        let whole = level(&mut game);
+        let before = game.session.playing[0].control.seconds();
+        for (channel, share) in [(1, 0.5), (2, 1.5), (0, 1.0)] {
+            AudioSourceComponent::set_source_channel(&mut game.world, entity, channel).unwrap();
+            game.session.changed.push(entity);
+            let heard = game.tick();
+            assert!(loudest(&heard) > 0.0, "it never stops");
+            near(level(&mut game), whole * share);
+        }
+        assert_eq!(game.session.playing.len(), 1);
+        assert!(game.session.playing[0].control.seconds() > before);
     }
 
     /// Walls that stand in the scene, as a terrain or a collider gives them.

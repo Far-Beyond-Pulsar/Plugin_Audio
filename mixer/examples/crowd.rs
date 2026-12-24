@@ -1,16 +1,17 @@
 //! What a crowded scene costs the device's thread: many looping sounds, the
 //! loudest of them mixed.
 //!
-//! `cargo run --release -p audio_mixer --example crowd [playing] [mixed] [buses] [walls]`
+//! `cargo run --release -p audio_mixer --example crowd [playing] [mixed] [buses] [walls] [shared]`
 //!
 //! Every bus filters, equalises and compresses what it holds. With `walls` 1
-//! every sound comes through one, into a room.
+//! every sound comes through one, into a room. With `shared` 8, every 8 of them
+//! are speakers of one file, each with a channel of it.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use audio_mixer::{
-    Air, BLOCK, Bus, BusControl, Clip, Compressor, Desk, Mixer, RATE, Range, Sound, Start,
+    Air, BLOCK, Bus, BusControl, Clip, Compressor, Desk, Feed, Mixer, RATE, Range, Sound, Start,
     StereoGain, Tone, Voice, VoiceControl,
 };
 
@@ -46,13 +47,14 @@ fn main() {
     let mixed: usize = args.next().unwrap_or(256);
     let buses: usize = args.next().unwrap_or(0);
     let walls = args.next().unwrap_or(0) > 0;
+    let shared: usize = args.next().unwrap_or(0).min(32);
 
     // A few seconds each of 32 different sounds, as a level shares them.
     let clips: Vec<Arc<Clip>> = (0..32)
         .map(|n| {
             let hum = |i: usize| (i as f32 * (n + 5) as f32 * 0.002).sin() * 0.1;
             let wave: Vec<f32> = (0..(2 + n % 5) * RATE as usize).map(hum).collect();
-            Arc::new(Clip::new(&[&wave]))
+            Arc::new(Clip::new(&vec![&wave[..]; shared.max(1)]))
         })
         .collect();
     for (what, pitched) in [
@@ -65,10 +67,11 @@ fn main() {
             handle.set_desk(desk(buses));
         }
         let mut controls = Vec::new();
+        let mut speakers = Vec::new();
         for n in 0..playing {
             let gain = StereoGain::centred(0.01 + (n * 7919 % 1000) as f32 / 1.0e4);
             let pitch = if pitched {
-                0.8 + (n % 41) as f32 * 0.01
+                0.8 + (n / shared.max(1) % 41) as f32 * 0.01
             } else {
                 1.0
             };
@@ -87,8 +90,16 @@ fn main() {
                 mono: true,
                 ..Start::default()
             };
-            let clip = Arc::clone(&clips[n % clips.len()]);
-            handle.play(Voice::new(control, Sound::Clip(clip), start));
+            let sound = Sound::Clip(Arc::clone(&clips[n % clips.len()]));
+            if shared == 0 {
+                handle.play(Voice::new(control, sound, start));
+                continue;
+            }
+            control.set_channel(speakers.len() as u32 + 1);
+            speakers.push((control, start));
+            if speakers.len() == shared || n + 1 == playing {
+                handle.play_feed(Feed::new(sound, shared, std::mem::take(&mut speakers)));
+            }
         }
         let mut times: Vec<f64> = (0..10 * RATE as usize / BLOCK)
             .map(|block| {
@@ -109,7 +120,7 @@ fn main() {
         let mean = times.iter().sum::<f64>() / times.len() as f64;
         times.sort_by(f64::total_cmp);
         println!(
-            "{playing} sounds, {} mixed, {buses} buses, {what}: {:.1}% of a core ({:.0} us of {:.0} a block, 99th percentile {:.0} us)",
+            "{playing} sounds, {} mixed, {buses} buses, {shared} to a file, {what}: {:.1}% of a core ({:.0} us of {:.0} a block, 99th percentile {:.0} us)",
             handle.stats().mixed,
             mean / block * 100.0,
             mean * 1e6,

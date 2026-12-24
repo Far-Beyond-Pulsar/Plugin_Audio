@@ -17,7 +17,7 @@ use quasar_core::spsc::{SpscConsumer, SpscProducer, spsc_channel};
 
 use crate::SoundReader;
 use crate::decode::Playback;
-use crate::voice::READ;
+use crate::reel::READ;
 
 /// Frames of a piece. Two always cover what a block reads.
 const PIECE: usize = 2048;
@@ -33,16 +33,17 @@ struct Piece {
     run: u32,
     start: u64,
     frames: usize,
-    samples: Box<[[f32; PIECE]; 2]>,
+    /// One row per channel.
+    samples: Vec<[f32; PIECE]>,
 }
 
 impl Piece {
-    fn new() -> Self {
+    fn new(channels: usize) -> Self {
         Self {
             run: 0,
             start: 0,
             frames: 0,
-            samples: Box::new([[0.0; PIECE]; 2]),
+            samples: vec![[0.0; PIECE]; channels],
         }
     }
 
@@ -151,17 +152,16 @@ impl StreamReader {
         }
     }
 
-    /// Copy the frames from `start` into `left` and `right`; those before the
-    /// sound and after its end are silence. `false` when some are not decoded
-    /// yet.
-    pub(crate) fn read(&mut self, start: i64, left: &mut [f32], right: &mut [f32]) -> bool {
+    /// Whether the `count` frames from `start` are here for [`copy`](Self::copy)
+    /// to read. `false` when some are not decoded yet.
+    pub(crate) fn reach(&mut self, start: i64, count: usize) -> bool {
         let from = start.max(0) as u64;
         if self.suspended() {
             self.shared.from.store(from, Ordering::Relaxed);
             self.shared.run.fetch_add(1, Ordering::Release);
         }
         let run = self.shared.run.load(Ordering::Relaxed);
-        let to = (start + left.len() as i64).max(0) as u64;
+        let to = (start + count as i64).max(0) as u64;
         // Take pieces until the block is covered, passing over old ones.
         loop {
             while self.open[0].as_ref().is_some_and(|p| p.end() <= from) {
@@ -189,23 +189,28 @@ impl StreamReader {
                 self.give_back(place);
             }
         }
-        // A piece from further on: the sound has yet to get there.
-        if self.open[0].as_ref().is_some_and(|p| p.start > from) {
-            return false;
-        }
-        left.fill(0.0);
-        right.fill(0.0);
+        // Unless it is from further on: the sound has yet to get there.
+        self.open[0].as_ref().is_none_or(|p| p.start <= from)
+    }
+
+    /// Copy one channel's frames from `start` into `out`; those before the
+    /// sound and after its end are silence.
+    pub(crate) fn copy(&self, channel: usize, start: i64, out: &mut [f32]) {
+        let (from, to) = (
+            start.max(0) as u64,
+            (start + out.len() as i64).max(0) as u64,
+        );
+        out.fill(0.0);
         for piece in self.open.iter().flatten() {
             let (first, last) = (piece.start.max(from), piece.end().min(to));
-            if first >= last {
-                continue;
+            if let Some(samples) = piece.samples.get(channel)
+                && first < last
+            {
+                let source = (first - piece.start) as usize..(last - piece.start) as usize;
+                let out = &mut out[(first as i64 - start) as usize..(last as i64 - start) as usize];
+                out.copy_from_slice(&samples[source]);
             }
-            let source = (first - piece.start) as usize..(last - piece.start) as usize;
-            let out = (first as i64 - start) as usize..(last as i64 - start) as usize;
-            left[out.clone()].copy_from_slice(&piece.samples[0][source.clone()]);
-            right[out].copy_from_slice(&piece.samples[1][source]);
         }
-        true
     }
 }
 
@@ -283,23 +288,22 @@ impl StreamFeeder {
         if self.ended || self.filled.len() >= self.filled.capacity() {
             return Ok(StreamStep::Full);
         }
-        let mut piece = match self.spare.pop() {
-            Some(piece) => piece,
-            None if self.made <= AHEAD + OPEN => {
-                self.made += 1;
-                Piece::new()
-            }
-            None => return Ok(StreamStep::Full),
-        };
         let Some(playback) = self.playback.as_mut() else {
             return Ok(StreamStep::Full);
         };
-        let [left, right] = &mut *piece.samples;
-        piece.frames = if playback.channels() == 2 {
-            playback.fill(&mut [left, right])
-        } else {
-            playback.fill(&mut [left])
+        let channels = playback.channels();
+        let mut piece = match self.spare.pop() {
+            Some(piece) if piece.samples.len() == channels => piece,
+            // The file is another one by now.
+            Some(_) => Piece::new(channels),
+            None if self.made <= AHEAD + OPEN => {
+                self.made += 1;
+                Piece::new(channels)
+            }
+            None => return Ok(StreamStep::Full),
         };
+        let mut out: Vec<&mut [f32]> = piece.samples.iter_mut().map(|s| &mut s[..]).collect();
+        piece.frames = playback.fill(&mut out);
         piece.start = self.next;
         piece.run = run;
         self.next += piece.frames as u64;
@@ -356,10 +360,11 @@ mod tests {
 
     /// The frame numbers read from `start`.
     fn read(reader: &mut StreamReader, start: i64, count: usize) -> Option<Vec<i64>> {
-        let (mut left, mut right) = (vec![0.0; count], vec![0.0; count]);
-        reader
-            .read(start, &mut left, &mut right)
-            .then(|| left.iter().map(|s| (s * 32768.0).round() as i64).collect())
+        reader.reach(start, count).then(|| {
+            let mut out = vec![0.0; count];
+            reader.copy(0, start, &mut out);
+            out.iter().map(|s| (s * 32768.0).round() as i64).collect()
+        })
     }
 
     #[test]

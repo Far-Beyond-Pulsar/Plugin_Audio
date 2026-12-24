@@ -6,8 +6,8 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use audio_mixer::{
-    Bus, BusControl, Change, Clip, Compressor, Desk, Mix, MixControl, Mixer, Output, RATE, Range,
-    Sound, Start, StereoGain, Voice, VoiceControl,
+    Bus, BusControl, Change, Clip, Compressor, Desk, Feed, Mix, MixControl, Mixer, Output, RATE,
+    Range, Sound, Start, StereoGain, Voice, VoiceControl,
 };
 
 thread_local! {
@@ -42,6 +42,8 @@ fn mixing_never_calls_the_allocator() {
     let (mut mixer, handle) = Mixer::new(512);
     handle.set_most_heard(32);
     let clip = Arc::new(Clip::new(&[&vec![0.1; RATE as usize / 20]]));
+    let wave = vec![0.1; RATE as usize / 20];
+    let eight = Arc::new(Clip::new(&[&wave[..]; 8]));
     let speech = BusControl::new(1);
     let quiet = Arc::new(MixControl::default());
     let desk = || {
@@ -83,6 +85,23 @@ fn mixing_never_calls_the_allocator() {
             };
             controls.push(Arc::clone(&control));
             handle.play(Voice::new(control, Sound::Clip(Arc::clone(&clip)), start));
+        }
+        // And three that share a reading of eight channels.
+        let shared = (0..3).map(|i| {
+            let control = VoiceControl::new(StereoGain::centred(0.3), 1.0, 1.0);
+            control.set_channel(i);
+            controls.push(Arc::clone(&control));
+            let start = Start {
+                looping: round % 5 == 0,
+                mono: i > 0,
+                ..Start::default()
+            };
+            (control, start)
+        });
+        let shared = shared.collect();
+        handle.play_feed(Feed::new(Sound::Clip(Arc::clone(&eight)), 8, shared));
+        for (i, control) in controls.iter().enumerate() {
+            control.set_channel((round + i as u32) % 9);
         }
         controls
             .iter()

@@ -40,6 +40,7 @@ fn why(sound: &PlayingSound, most_heard: usize) -> String {
         State::BehindWalls => t!("Audio.Playing.BehindWalls").to_string(),
         State::Heard => t!("Audio.Playing.Heard").to_string(),
         State::Loading => t!("Audio.Playing.Loading").to_string(),
+        State::NoChannel(count) => t!("Audio.Playing.NoChannel", count = count).to_string(),
         State::NoVolume => t!("Audio.Playing.NoVolume").to_string(),
         State::OutOfRange(distance, reach) => t!(
             "Audio.Playing.OutOfRange",
@@ -132,6 +133,10 @@ impl MixerPanel {
 fn sound_row(sound: &PlayingSound, most_heard: usize, cx: &App) -> Div {
     let name = sound.asset.rsplit(['/', '\\']).next();
     let name = name.unwrap_or_default().to_owned();
+    let name = match sound.channel {
+        0 => name,
+        n => t!("Audio.Playing.Channel", sound = name, channel = n).to_string(),
+    };
     let name = if sound.looping {
         t!("Audio.Playing.Looping", sound = name).to_string()
     } else {
@@ -167,6 +172,7 @@ mod tests {
     fn what_is_not_heard_comes_first_then_the_loudest() {
         let sound = |asset: &str, level, state| PlayingSound {
             asset: asset.into(),
+            channel: 0,
             object: None,
             bus: "Effects".into(),
             looping: false,

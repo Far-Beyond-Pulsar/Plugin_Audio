@@ -14,6 +14,7 @@ use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
+use crate::clip::Seam;
 use crate::{Clip, Loudness, RATE, Reading};
 
 /// A file to read a sound from.
@@ -60,7 +61,6 @@ impl MediaSource for File {
 /// What a sound file says about itself.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SoundInfo {
-    /// Channels after mixing down to at most two.
     pub channels: usize,
     /// The file's own rate.
     pub file_rate: u32,
@@ -102,8 +102,28 @@ impl Overview {
     }
 }
 
-/// An open sound file, decoded as it is asked for. What it gives is at the
-/// file's rate; [`Playback`] and [`SoundReader::read_all`] bring it to the
+/// How loud each of a sound's `channels` is in the left and the right ear when
+/// all of it is heard: 5.1 and the like as their layout has it, and of a count
+/// with no layout the first two.
+pub(crate) fn mixdown(channels: usize) -> Vec<[f32; 2]> {
+    let layout = match channels {
+        1 => return vec![[1.0; 2]],
+        4 => Some(SpeakerLayout::Quad),
+        6 => Some(SpeakerLayout::Surround51),
+        8 => Some(SpeakerLayout::Surround714),
+        _ => None,
+    };
+    let gains = layout.and_then(|layout| downmix_gains(&layout, &SpeakerLayout::Stereo).ok());
+    (0..channels)
+        .map(|channel| match &gains {
+            Some(gains) => [gains[channel], gains[channels + channel]],
+            None => [0, 1].map(|ear| if ear == channel { 1.0 } else { 0.0 }),
+        })
+        .collect()
+}
+
+/// An open sound file, decoded as it is asked for, all its channels. What it
+/// gives is at the file's rate; [`Playback`] and [`SoundReader::read_all`] bring it to the
 /// mixer's.
 pub struct SoundReader {
     format: Box<dyn FormatReader>,
@@ -112,9 +132,6 @@ pub struct SoundReader {
     info: SoundInfo,
     /// Length in the file's own frames.
     file_frames: Option<u64>,
-    file_channels: usize,
-    /// `2 x file_channels` gains when the file has more than two channels.
-    downmix: Option<Vec<f32>>,
     buffer: Option<SampleBuffer<f32>>,
     /// Frames still to drop after a seek landed before its target.
     skip: u64,
@@ -156,50 +173,31 @@ impl SoundReader {
             .ok_or("the file holds no sound")?;
         let params = track.codec_params.clone();
         let file_rate = params.sample_rate.ok_or("the file names no sample rate")?;
-        let mut reader = Self {
+        let channels = params.channels.ok_or("the file names no channels")?;
+        Ok(Self {
             decoder: symphonia::default::get_codecs()
                 .make(&params, &DecoderOptions::default())
                 .map_err(|error| error.to_string())?,
             track: track.id,
             info: SoundInfo {
-                channels: 0,
+                channels: channels.count(),
                 file_rate,
                 frames: params.n_frames.map(|n| at_mixer_rate(n, file_rate)),
             },
             file_frames: params.n_frames,
-            file_channels: 0,
-            downmix: None,
             buffer: None,
             skip: 0,
             format,
-        };
-        if let Some(channels) = params.channels {
-            reader.set_channels(channels.count());
-        }
-        Ok(reader)
+        })
     }
 
     pub fn info(&self) -> SoundInfo {
         self.info
     }
 
-    fn set_channels(&mut self, channels: usize) {
-        self.file_channels = channels;
-        self.info.channels = channels.clamp(1, 2);
-        let layout = match channels {
-            4 => Some(SpeakerLayout::Quad),
-            6 => Some(SpeakerLayout::Surround51),
-            8 => Some(SpeakerLayout::Surround714),
-            _ => None,
-        };
-        // Other counts have no standard layout: the first two are kept.
-        self.downmix =
-            layout.and_then(|layout| downmix_gains(&layout, &SpeakerLayout::Stereo).ok());
-    }
-
     /// Append the next frames to `out`, one list per channel. `false` at the
     /// end of the file.
-    fn read(&mut self, out: &mut [Vec<f32>; 2]) -> bool {
+    fn read(&mut self, out: &mut [Vec<f32>]) -> bool {
         loop {
             // A file cut short, or one whose format says no more, ends here.
             let Ok(packet) = self.format.next_packet() else {
@@ -227,9 +225,6 @@ impl SoundReader {
                 return false;
             };
             buffer.copy_interleaved_ref(decoded);
-            if self.file_channels == 0 {
-                self.set_channels(spec.channels.count());
-            }
             let channels = spec.channels.count();
             let samples = self.buffer.as_ref().map_or(&[][..], |b| b.samples());
             let frames = samples.len() / channels;
@@ -239,22 +234,10 @@ impl SoundReader {
             if samples.is_empty() {
                 continue;
             }
-            match &self.downmix {
-                Some(gains) => {
-                    for (channel, out) in out.iter_mut().enumerate() {
-                        let gains = &gains[channel * channels..][..channels];
-                        out.extend(
-                            samples.chunks_exact(channels).map(|frame| {
-                                frame.iter().zip(gains).map(|(s, g)| s * g).sum::<f32>()
-                            }),
-                        );
-                    }
-                }
-                None => {
-                    for (channel, out) in out.iter_mut().take(self.info.channels).enumerate() {
-                        out.extend(samples.iter().skip(channel).step_by(channels));
-                    }
-                }
+            for (channel, out) in out.iter_mut().enumerate() {
+                // A piece with fewer than the file said repeats its last.
+                let channel = channel.min(channels - 1);
+                out.extend(samples.iter().skip(channel).step_by(channels));
             }
             return true;
         }
@@ -282,19 +265,28 @@ impl SoundReader {
         const FRAMES: usize = 512;
         let mut levels: Vec<[f32; 2]> = Vec::new();
         let (mut level, mut frames) = ([0.0f32; 2], 0u64);
-        let mut wave: [Vec<f32>; 2] = Default::default();
-        let mut loudness = Loudness::new(self.info.file_rate, self.info.channels).ok();
+        let mut wave = self.waves();
+        // As it is heard whole.
+        let ears = wave.len().min(2);
+        let gains = mixdown(wave.len());
+        let mut loudness = Loudness::new(self.info.file_rate, ears).ok();
         while self.read(&mut wave) {
-            let [left, right] = &wave;
+            let count = wave[0].len();
             if let Some(loudness) = &mut loudness {
-                match self.info.channels {
-                    1 => loudness.add(left.iter().copied()),
-                    _ => loudness.add(left.iter().zip(right).flat_map(|(l, r)| [*l, *r])),
-                }
+                loudness.add((0..count).flat_map(|i| {
+                    let (wave, gains) = (&wave, &gains);
+                    (0..ears).map(move |ear| {
+                        let heard = wave
+                            .iter()
+                            .zip(gains)
+                            .map(|(wave, gain)| wave[i] * gain[ear]);
+                        heard.sum::<f32>()
+                    })
+                }));
             }
-            for (i, sample) in left.iter().enumerate() {
-                for sample in [Some(sample), right.get(i)].into_iter().flatten() {
-                    level = [level[0].min(*sample), level[1].max(*sample)];
+            for i in 0..count {
+                for sample in wave.iter().map(|wave| wave[i]) {
+                    level = [level[0].min(sample), level[1].max(sample)];
                 }
                 frames += 1;
                 if frames.is_multiple_of(FRAMES as u64) {
@@ -313,24 +305,28 @@ impl SoundReader {
         }
     }
 
-    /// Decode the whole file. `looping` resamples it as the endless wave it
-    /// will be played as, so its seam is as smooth as the file's.
-    pub fn read_all(mut self, looping: bool) -> Result<Clip, String> {
-        let mut wave: [Vec<f32>; 2] = Default::default();
+    /// An empty wave for each channel.
+    fn waves(&self) -> Vec<Vec<f32>> {
+        vec![Vec::new(); self.info.channels.max(1)]
+    }
+
+    /// Decode the whole file, to be played once or as a loop.
+    pub fn read_all(mut self) -> Result<Clip, String> {
+        let mut wave = self.waves();
         while self.read(&mut wave) {}
-        let channels = self.info.channels.max(1);
         let frames = wave[0].len();
         if frames == 0 {
             return Err("the file holds no samples".to_owned());
         }
+        let mut seam = Seam::default();
         if self.info.file_rate != RATE {
             let whole = at_mixer_rate(frames as u64, self.info.file_rate).max(1) as usize;
-            for channel in &mut wave[..channels] {
-                *channel = resample(channel, whole, self.info.file_rate, looping);
+            for channel in &mut wave {
+                (*channel, seam) = resample(channel, whole);
             }
         }
-        let slices: Vec<&[f32]> = wave[..channels].iter().map(Vec::as_slice).collect();
-        Ok(Clip::new(&slices))
+        let slices: Vec<&[f32]> = wave.iter().map(Vec::as_slice).collect();
+        Ok(Clip::with_seam(&slices, seam))
     }
 }
 
@@ -338,33 +334,36 @@ fn at_mixer_rate(frames: u64, file_rate: u32) -> u64 {
     (frames as f64 * f64::from(RATE) / f64::from(file_rate.max(1))).round() as u64
 }
 
-/// `wave` as `whole` frames. A loop's rate is bent by less than a frame so
-/// that it is exactly `whole` frames round, and it is resampled with its own
-/// end before it and its own start after it.
-fn resample(wave: &[f32], whole: usize, file_rate: u32, looping: bool) -> Vec<f32> {
-    let in_rate = if looping {
-        f64::from(RATE) * wave.len() as f64 / whole as f64
-    } else {
-        f64::from(file_rate)
-    };
+/// `wave` as `whole` frames, and after them the ends a loop has instead: those
+/// are resampled with the wave's own end before its start and its start after
+/// its end, where a sound played once has silence. The rate is bent by less
+/// than a frame over the whole of it, so that a loop is exactly `whole` frames
+/// round; everything between the ends is then the same for both.
+fn resample(wave: &[f32], whole: usize) -> (Vec<f32>, Seam) {
+    let in_rate = f64::from(RATE) * wave.len() as f64 / whole as f64;
     let mut resampler = PolyphaseResampler::new(1, in_rate, f64::from(RATE));
-    let margin = resampler.taps();
+    let reach = resampler.lookahead_frames();
+    let mut run = |input: Vec<f32>, frames: usize| {
+        let mut out = vec![0.0; frames];
+        resampler.reset();
+        resampler.process(&[&input], &mut [&mut out]);
+        out
+    };
+    let silence = std::iter::repeat_n(0.0, 2 * reach);
+    let mut once = run(wave.iter().copied().chain(silence).collect(), whole);
     // Whole turns of the loop before it, so the first frame kept is its start.
-    let turns = if looping {
-        margin.div_ceil(wave.len())
-    } else {
-        0
-    };
-    let input: Vec<f32> = if looping {
-        let count = (turns + 1) * wave.len() + margin;
-        wave.iter().copied().cycle().take(count).collect()
-    } else {
-        let silence = std::iter::repeat_n(0.0, margin);
-        wave.iter().copied().chain(silence).collect()
-    };
-    let mut out = vec![0.0; (turns + 1) * whole];
-    resampler.process(&[&input], &mut [&mut out]);
-    out.split_off(turns * whole)
+    let turns = (2 * reach).div_ceil(wave.len());
+    let count = (turns + 1) * wave.len() + 2 * reach;
+    let input = wave.iter().copied().cycle().take(count).collect();
+    let round = run(input, (turns + 1) * whole);
+    let round = &round[turns * whole..];
+    // As far as the frame past either end is still heard.
+    let far = (reach as f64 * f64::from(RATE) / in_rate).ceil() as usize + 1;
+    let start = far.min(whole.div_ceil(2));
+    let end = far.min(whole - start);
+    once.extend(&round[whole - end..]);
+    once.extend(&round[..start]);
+    (once, Seam { end, start })
 }
 
 /// A sound file played from any frame on and, when it loops, without end, at
@@ -374,7 +373,7 @@ pub(crate) struct Playback {
     looping: bool,
     resampler: Option<PolyphaseResampler>,
     /// Decoded frames not yet given out, from `used` on.
-    wave: [Vec<f32>; 2],
+    wave: Vec<Vec<f32>>,
     used: usize,
     ended: bool,
     /// File frames read since the loop's start or the seek, and where that
@@ -386,9 +385,9 @@ impl Playback {
     pub(crate) fn new(reader: SoundReader, looping: bool) -> Self {
         Self {
             resampler: None,
+            wave: reader.waves(),
             reader,
             looping,
-            wave: Default::default(),
             used: 0,
             ended: false,
             read: 0,
@@ -396,7 +395,7 @@ impl Playback {
     }
 
     pub(crate) fn channels(&self) -> usize {
-        self.reader.info.channels.max(1)
+        self.wave.len()
     }
 
     /// Continue from frame `frame` of the playback; a loop's later turns
@@ -482,8 +481,7 @@ impl Playback {
         // What the resampler still looks ahead for.
         if let Some(resampler) = &self.resampler {
             let tail = resampler.lookahead_frames() + 1;
-            let channels = self.channels();
-            for channel in &mut self.wave[..channels] {
+            for channel in &mut self.wave {
                 channel.resize(channel.len() + tail, 0.0);
             }
             return true;
@@ -533,10 +531,14 @@ pub(crate) mod tests {
         SoundReader::open(Cursor::new(file), Some("wav")).unwrap()
     }
 
+    fn channel(clip: &Clip, channel: usize, looping: bool) -> Vec<f32> {
+        let mut out = vec![0.0; clip.frames()];
+        clip.read(channel, 0, looping, &mut out);
+        out
+    }
+
     fn samples(clip: &Clip) -> Vec<f32> {
-        let (mut left, mut right) = (vec![0.0; clip.frames()], vec![0.0; clip.frames()]);
-        clip.read(0, false, &mut left, &mut right);
-        left
+        channel(clip, 0, true)
     }
 
     fn worst(a: &[f32], b: &[f32]) -> f32 {
@@ -546,7 +548,7 @@ pub(crate) mod tests {
     #[test]
     fn a_file_at_another_rate_keeps_its_length_and_pitch() {
         let clip = open(wav(44_100, 1, &tone(44_100, 1000.0, 44_100)))
-            .read_all(true)
+            .read_all()
             .unwrap();
         assert_eq!(clip.frames(), 48_000);
         // 1 kHz fits the second exactly, so the loop has no seam either.
@@ -599,19 +601,67 @@ pub(crate) mod tests {
         }
     }
 
+    /// The same decoded sound plays once and as a loop: only its ends differ.
     #[test]
-    fn six_channels_are_mixed_down_to_two() {
+    fn one_clip_serves_a_loop_and_a_one_shot() {
+        // Lengths that are whole at the mixer's rate, so nothing is bent.
+        for (rate, frames) in [(24_000, 40), (44_100, 294), (44_100, 44_100)] {
+            // Loudest at both ends, one up and one down, so what is around it
+            // matters.
+            let wave: Vec<f32> = (0..frames)
+                .map(|i| 0.5 * (i as f32 / frames as f32 * 1.5 * std::f32::consts::TAU).cos())
+                .collect();
+            let clip = open(wav(rate, 1, &wave)).read_all().unwrap();
+            let (once, round) = (channel(&clip, 0, false), channel(&clip, 0, true));
+            // The ends each has when it is resampled for itself.
+            let mut alone = open(wav(rate, 1, &[wave.clone(), vec![0.0; 4410]].concat()))
+                .read_all()
+                .map(|clip| channel(&clip, 0, false))
+                .unwrap();
+            alone.truncate(once.len());
+            assert!(worst(&once, &alone) < 0.01, "{frames}");
+            let twice = open(wav(rate, 1, &wave.repeat(8))).read_all().unwrap();
+            let twice = channel(&twice, 0, true);
+            assert!(worst(&round, &twice[..round.len()]) < 0.01, "{frames}");
+            assert!(worst(&once, &round) > 0.02, "{frames}");
+            let middle = once.len() / 2;
+            assert!((once[middle] - round[middle]).abs() < 0.01, "{frames}");
+        }
+    }
+
+    #[test]
+    fn every_channel_of_a_file_is_kept() {
+        for (rate, channels) in [(48_000, 8), (44_100, 8), (48_000, 5), (48_000, 16)] {
+            let level = |channel: usize| 0.05 * (channel + 1) as f32;
+            let frame: Vec<f32> = (0..channels).map(level).collect();
+            let file = wav(rate, channels as u16, &frame.repeat(2000));
+            let clip = open(file.clone()).read_all().unwrap();
+            assert_eq!(clip.channels(), channels);
+            let mut playback = Playback::new(open(file), true);
+            let mut pieces = vec![vec![0.0; 1000]; channels];
+            let mut out: Vec<&mut [f32]> = pieces.iter_mut().map(Vec::as_mut_slice).collect();
+            playback.fill(&mut out);
+            for (n, piece) in pieces.iter().enumerate() {
+                assert!((channel(&clip, n, true)[500] - level(n)).abs() < 1e-3);
+                assert!(
+                    (piece[500] - level(n)).abs() < 1e-3,
+                    "{rate} {channels} {n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_whole_sound_is_heard_as_its_layout_has_it() {
+        assert_eq!(mixdown(1), [[1.0, 1.0]]);
+        assert_eq!(mixdown(2), [[1.0, 0.0], [0.0, 1.0]]);
         // Front left, front right, centre, bass, back left, back right.
-        let frame = [0.1, 0.2, 0.1, 0.9, 0.0, 0.0];
-        let clip = open(wav(48_000, 6, &frame.repeat(100)))
-            .read_all(false)
-            .unwrap();
-        assert_eq!(clip.channels(), 2);
-        let (mut left, mut right) = ([0.0], [0.0]);
-        clip.read(50, false, &mut left, &mut right);
-        let centre = 0.1 * std::f32::consts::FRAC_1_SQRT_2;
-        assert!((left[0] - 0.1 - centre).abs() < 1e-3, "{left:?}");
-        assert!((right[0] - 0.2 - centre).abs() < 1e-3, "{right:?}");
+        let six = mixdown(6);
+        assert_eq!((six[0], six[1]), ([1.0, 0.0], [0.0, 1.0]));
+        assert!((six[2][0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        assert_eq!(six[2][0], six[2][1]);
+        // No layout has five channels here.
+        assert_eq!(mixdown(5)[1..3], [[0.0, 1.0], [0.0, 0.0]]);
     }
 
     #[test]
@@ -636,6 +686,6 @@ pub(crate) mod tests {
     #[test]
     fn what_is_no_sound_file_is_an_error() {
         assert!(SoundReader::open(Cursor::new(b"not a sound".to_vec()), None).is_err());
-        assert!(open(wav(48_000, 1, &[])).read_all(false).is_err());
+        assert!(open(wav(48_000, 1, &[])).read_all().is_err());
     }
 }
