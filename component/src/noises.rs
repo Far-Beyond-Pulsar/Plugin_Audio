@@ -11,12 +11,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use audio_api::{Heard, Noise, Noises, Ways};
-use audio_space::{Beyond, Map, Passage, Search, Tile};
 use editor_task_queue::{ServiceDescription, ServiceHandle, TaskContext, ThreadRole};
 use glam::DVec3;
 use pulsar_scenedb::World;
 use pulsar_world_registry::SessionScope;
 use pulsar_world_registry::systems::SystemContext;
+use quasar_space::{Beyond, Map, Passage, Search, Tile};
 
 use crate::ground::{self, Source, Spot, Tiles, past, same};
 
@@ -54,7 +54,7 @@ struct Found {
     map: Arc<Map>,
     search: Search,
     /// What is behind each passage, and how it is heard at its entry.
-    beyond: Vec<(Beyond, audio_space::Heard)>,
+    beyond: Vec<(Beyond, quasar_space::Heard)>,
 }
 
 impl Found {
@@ -67,7 +67,7 @@ impl Found {
 impl Ways for Found {
     fn to(&self, ears: DVec3) -> Heard {
         let (at, ears) = (self.at.to_array(), ears.to_array());
-        let heard = |heard: audio_space::Heard, from: DVec3| {
+        let heard = |heard: quasar_space::Heard, from: DVec3| {
             let way = DVec3::from(heard.from).distance(self.at) + heard.before;
             Heard {
                 from,

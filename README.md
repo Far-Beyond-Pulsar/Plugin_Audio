@@ -99,20 +99,23 @@ What a sound does not notice: posts, trunks and furniture up to 1.25 m wide, thi
 and a door in the middle of a long corridor with no frame around it. Not yet: what voxels are made of (they count as a wall
 with no material).
 
-- **`space/` (`audio_space`)** is the method, with no engine and no thread. The open space is cut into boxes, joined at
-  their openings, and one search goes out from the listener through every opening it sees and around every corner. What a
-  sound's way is, is then read off. See its `lib.rs` for the published work it follows. `tests/ways.rs` compares it with
-  the exact shortest ways through random rooms: of 1,945 sounds none is missed, and 95% come from within half a degree of
-  where they should. `src/beyond.rs` searches on from where a portal leads, once while it stays where it is;
-  `tests/portals.rs` compares it with a doorway in the same place. `src/shut.rs` compares what moves with the openings around it, so nothing is cut again for it.
+- Quasar's **`quasar-space`** is the method, with no engine and no thread. The open space is cut into boxes, joined at
+  their openings, and one search goes out from the listener through every opening it sees and around every corner. What
+  a sound's way is, is then read off. See its `lib.rs` for the published work it follows. `tests/ways.rs` compares it
+  with the exact shortest ways through random rooms: of 1,945 sounds none is missed, and 95% come from within half a
+  degree of where they should. `src/beyond.rs` searches on from where a portal leads, once while it stays where it is;
+  `tests/portals.rs` compares it with a doorway in the same place. `src/shut.rs` compares what moves with the openings
+  around it, so nothing is cut again for it.
 - **`component/src/space.rs`** reads the level around the listener (64 m) and searches it on a thread of its own
   (`Pulsar-Audio-Space`), which rests three times as long as it works. The game takes the last answer and never waits.
-- **`mixer/src/room.rs`**: what makes a sound duller, and the one reverberation all sounds share.
-- **`space/src/stuff.rs`**: what each kind of wall lets through and takes, by the mass law and published tables.
+- Quasar's **`quasar/src/room.rs`**: what makes a sound duller, and the one reverberation all sounds share.
+- Quasar's **`quasar-space/src/stuff.rs`**: what each kind of wall lets through and takes, by the mass law and published
+  tables.
 
-`cargo run --release -p audio_space --example cost` on that machine: 2 to 3 ms to cut a tile of 16 m, 6 ms to join 100 of
-them, 13 ms for a search through 400 rooms, 0.02 to 0.07 ms for each sound, 0.5 ms for what the place echoes, and 3 ms to
-compare 4,000 things that move with the openings. A portal adds 2 ms once, and 0.012 ms for each sound.
+In Quasar, `cargo run --release -p quasar-space --example cost` on that machine: 2 to 3 ms to cut a tile of 16 m, 6 ms
+to join 100 of them, 13 ms for a search through 400 rooms, 0.02 to 0.07 ms for each sound, 0.5 ms for what the place
+echoes, and 3 ms to compare 4,000 things that move with the openings. A portal adds 2 ms once, and 0.012 ms for each
+sound.
 
 ### The walls next to one
 
@@ -122,12 +125,12 @@ rest of the echo is as loud as without them, all together.
 
 - Project settings, page **Spatial**: `Sounds with Reflections`, 8 of them by default, up to 16, or none. Which ones they
   are goes by how loud they are and their priority. `Reverb` sets how loud the walls are too.
-- **`space/src/bounce.rs`** finds them: a flat wall is a mirror to sound, so what it throws back comes from the sound's
-  image behind it. One bounce is kept of each wall, up to 7 for a sound, within 30 m of the view and 16 m of a wall. A
-  wall counts by how much of the piece of it that is needed is there, so walking past its end is not heard as a step.
-  `tests/bounces.rs` compares it with the exact images in a room.
-- **`mixer/src/thrown.rs`** plays them, from what each of these sounds was in the last eighth of a second. As one walks,
-  their ways get longer and shorter evenly; another wall fades in where one fades out.
+- Quasar's **`quasar-space/src/bounce.rs`** finds them: a flat wall is a mirror to sound, so what it throws back comes
+  from the sound's image behind it. One bounce is kept of each wall, up to 7 for a sound, within 30 m of the view and 16
+  m of a wall. A wall counts by how much of the piece of it that is needed is there, so walking past its end is not
+  heard as a step. `tests/bounces.rs` compares it with the exact images in a room.
+- Quasar's **`quasar/src/thrown.rs`** plays them, from what each of these sounds was in the last eighth of a second. As
+  one walks, their ways get longer and shorter evenly; another wall fades in where one fades out.
 - Not heard: what is thrown back twice before it arrives (the echo has it), leaning walls, closed doors, and the walls
   behind a portal.
 
@@ -145,23 +148,25 @@ all around too. Music and sounds with no place in the world are played as they w
 - **Set Listening On** (`audio::set_listening_on`) is for the settings of a player and wins over the project's.
   **Listening On** says what is chosen. A change is heard at once, with a fade of two hundredths of a second.
 - On two speakers sounds are placed between them. On 4, 5.1 or 7.1 speakers a sound comes from the ones next to where it
-  is (Quasar's panner again), and from all of them when it is overhead. Music and sounds with no place stay on the front
+  is (the panner again), and from all of them when it is overhead. Music and sounds with no place stay on the front
   two, the echo of a room comes from all but the centre, and the bass speaker is left to the system. This is on Windows,
   which says which channel is which speaker; elsewhere the front two play.
 - A headset with a surround mode of its own should have it off: sounds would be placed twice.
 
 How it works:
 
-- **`mixer/src/head.rs`**: 26 speakers stand around the head, and a sound is added to the three closest to where it comes
-  from (Quasar's panner), for each ear at its own time. One filter for each speaker and ear then makes two signals of
-  them all, so the filters cost the same for one sound or for a thousand.
-- **`mixer/src/stage.rs`** is the one place that says what a direction becomes, on speakers or around the head, and
-  what each channel of the device gets.
+- Quasar's **`quasar/src/head.rs`**: 26 speakers stand around the head, and a sound is added to the three closest to
+  where it comes from (the panner), for each ear at its own time. One filter for each speaker and ear then makes two
+  signals of them all, so the filters cost the same for one sound or for a thousand.
+- Quasar's **`quasar/src/stage.rs`** is the one place that says what a direction becomes, on speakers or around the
+  head, and what each channel of the device gets.
 - Buses hold what the speakers play until the end of the mix, so a bus's filters, compressor and volume work the same.
-- **`mixer/head/`** is the head, a measured one: where it is from, its licence, and how close this comes to it.
+- Quasar's **`quasar/head/`** is the head, a measured one: where it is from, its licence, and how close this comes to
+  it.
 
-`cargo run --release -p audio_mixer --example crowd 1000 256 0 0 0 1` measures it: 10% of one core for 256 sounds heard,
-against 3% to 4% on speakers. The filters are 0.5% of that whatever plays. A bus with every effect on costs about 1%.
+In Quasar, `cargo run --release -p quasar-audio --example crowd 1000 256 0 0 0 1` measures it: 10% of one core for 256
+sounds heard, against 3% to 4% on speakers. The filters are 0.5% of that whatever plays. A bus with every effect on
+costs about 1%.
 
 ## Characters hear as the player does
 
@@ -177,19 +182,23 @@ is heard from the portal, so whoever goes to look goes there.
   search from the noise serves everyone, and a noise from where one just was needs none. A dedicated server has it too.
 - A noise is followed around corners for up to 64 m of straight distance; further away it is heard by the straight line.
 
-`cargo run --release -p audio_space --example cost` through 400 rooms: a noise that carries 15 m takes 0.8 ms off the
-frame, and 0.02 ms for each who listens; one that carries 48 m 21 ms and 0.08 ms.
+In Quasar, `cargo run --release -p quasar-space --example cost` through 400 rooms: a noise that carries 15 m takes 0.8
+ms off the frame, and 0.02 ms for each who listens; one that carries 48 m 21 ms and 0.08 ms.
 
 ## How it plays
 
-- **`mixer/` (`audio_mixer`)**: the sounds that play and the thread that mixes them, on Quasar's processing. It allocates,
-  locks and waits for nothing while it mixes (`mixer/tests/realtime.rs`). Every sound keeps its place in time, however
-  many there are (up to 4,096). Of them the loudest by volume and priority are heard, `Sounds Heard at Once` at most;
-  the rest only advance, and come back where they would have been. A sound that is heard keeps its place until another
-  is a quarter louder, so two alike do not take turns. The buses are a `Desk` (`mixer/src/desk.rs`) that the game thread
-  makes whole and hands over; levels and filters glide from the old one to the new. The sources that share a file hear a
-  `Feed` (`mixer/src/feed.rs`): it goes through the sound once a block, reading only the channels somebody hears, and
-  Quasar's patch bay gives each its own.
+The mixing and the ways of sound are [Quasar](https://github.com/Far-Beyond-Pulsar/Quasar)'s, the audio engine this
+plugin is Pulsar's side of; its crates are under `crates/` there. What is the level's, the project's and the device's is
+here.
+
+- Quasar's **`quasar-audio`**: the sounds that play and what mixes them. It allocates, locks and waits for nothing while
+  it mixes (`quasar/tests/realtime.rs`). Every sound keeps its place in time, however many there are (up to 4,096). Of
+  them the loudest by volume and priority are heard, `Sounds Heard at Once` at most; the rest only advance, and come
+  back where they would have been. A sound that is heard keeps its place until another is a quarter louder, so two alike
+  do not take turns. The buses are a `Desk` (Quasar's `quasar/src/desk.rs`) that the game thread makes whole and hands
+  over; levels and filters glide from the old one to the new. The sources that share a file hear a `Feed` (Quasar's
+  `quasar/src/feed.rs`): it goes through the sound once a block, reading only the channels somebody hears, and the patch
+  bay gives each its own.
 - **`component/src/engine.rs`**: the output device (`Pulsar-Audio`), files up to 10 s decoded whole into a cache with a
   budget (`Pulsar-Audio-Load-n`), and longer ones a second or so ahead of what is heard (`Pulsar-Audio-Stream`), each a
   registered service. WAV, Ogg Vorbis, MP3 and FLAC, read through `virtual_fs`, so a packaged game streams from its pak.
@@ -202,9 +211,9 @@ frame, and 0.02 ms for each who listens; one that carries 48 m 21 ms and 0.08 ms
   loop, volume), and the mixer (`editor/src/mixer`): one panel, shown by the Audio Mixer window and by a `.mixer`
   file's tab, which share one document.
 
-`cargo run --release -p audio_mixer --example crowd` measures 1,000 sounds with 256 heard: 4% of one core of a 2.3 GHz
-Xeon at their own pitch, 7.5% when each has another. A third argument adds buses with every effect on: 6 of them cost
-about 1.5% more, 64 about 17%.
+In Quasar, `cargo run --release -p quasar-audio --example crowd` measures 1,000 sounds with 256 heard: 4% of one core of
+a 2.3 GHz Xeon at their own pitch, 7.5% when each has another. A third argument adds buses with every effect on: 6 of
+them cost about 1.5% more, 64 about 17%.
 
 With `shared` 8 as a fifth argument (`0 0 8` after the counts) every 8 sounds are speakers of one file, which costs about
 2.5% more for the 256 that are heard.

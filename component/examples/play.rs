@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use audio_component::engine::{AudioEngine, Listening, PlayCommand};
-use audio_mixer::{Placed, Start, VoiceControl};
+use quasar_audio::{Placed, Start, VoiceControl};
 
 fn main() {
     tracing_subscriber::fmt().init();

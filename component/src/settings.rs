@@ -5,10 +5,10 @@
 //! What a sound is (its file, volume, pitch, distances) stays on its
 //! component.
 
-use audio_mixer::MOST_WITH_WALLS;
 use engine_state::settings::{
     ConfigManager, DropdownOption, FieldType, NS_PROJECT, NamespaceSchema, SchemaEntry, Validator,
 };
+use quasar_audio::MOST_WITH_WALLS;
 
 /// The project settings owner.
 pub const OWNER: &str = "audio";

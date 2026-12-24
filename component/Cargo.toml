@@ -14,7 +14,7 @@ default = ["gpu", "playback"]
 # Playing sounds: the audio thread, its device and the decoders. A dedicated
 # server has no ears and builds without it: what asks for a sound asks nobody.
 playback = [
-    "dep:audio_mixer",
+    "dep:quasar-audio",
     "dep:cpal",
     "dep:windows",
     "dep:pulsar_component_lifecycle",
@@ -55,11 +55,11 @@ profiling = { workspace = true }
 pulsar_script_vm = { workspace = true }
 glam = { workspace = true }
 # Playback: decoding, streaming and mixing.
-audio_mixer = { workspace = true, optional = true }
+quasar-audio = { workspace = true, optional = true }
 # How noises spread, for characters that listen.
 audio_api = { workspace = true }
 # How sound gets around what is solid, and what is.
-audio_space = { workspace = true }
+quasar-space = { workspace = true }
 pulsar_solids = { workspace = true }
 # The output device.
 cpal = { version = "0.16", optional = true }

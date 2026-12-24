@@ -26,7 +26,7 @@ struct Meter {
 
 impl Meter {
     const NOTHING: Self = Self {
-        peak: [audio_mixer::desk::SILENCE_DB; 2],
+        peak: [quasar_audio::desk::SILENCE_DB; 2],
         taken: 0.0,
         paused: false,
     };
@@ -70,7 +70,7 @@ impl MixerPanel {
             .iter()
             .find(|(there, _)| audio_component::mixer::same(there, name))?;
         Some(Meter {
-            peak: bus.peak().map(audio_mixer::desk::decibels),
+            peak: bus.peak().map(quasar_audio::desk::decibels),
             taken: bus.lowered_db() + bus.squeezed_db(),
             paused: bus.is_paused(),
         })

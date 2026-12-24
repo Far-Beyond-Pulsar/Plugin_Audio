@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use audio_component::live::{self, LiveSession, Snapshot};
 use audio_component::mixer::MixerFile;
-use audio_mixer::{Loudness, RATE, Reading, SpscConsumer};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use plugin_editor_api::{Redo, Undo};
+use quasar_audio::{Loudness, RATE, Reading, SpscConsumer};
 use rust_i18n::t;
 use ui::button::{Button, ButtonVariants as _};
 use ui::confirm::{ConfirmHost, Confirmation};

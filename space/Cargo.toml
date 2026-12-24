@@ -1,9 +1,0 @@
-[package]
-name = "audio_space"
-version = "0.1.0"
-edition = "2024"
-publish = false
-description = "How sound reaches a listener (pulsar.audio): the open space as rooms and openings, and one search through them, with no engine and no thread of its own"
-
-[lints]
-workspace = true

@@ -2,7 +2,7 @@
 //!
 //! A thread of its own reads what is solid around the listener
 //! ([`pulsar_solids`]: terrain, voxels, colliders), a tile at a time, and
-//! searches it ([`audio_space`]) whenever the listener, the level or a door
+//! searches it ([`quasar_space`]) whenever the listener, the level or a door
 //! moved.
 //! The game's thread tells it where everything is and takes the last answer;
 //! it never waits. Between two answers a sound goes on coming from the same
@@ -12,11 +12,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use audio_mixer::{Air, MOST_THROWN};
-use audio_space::{Beyond, Bounce, Heard, MOST_BOUNCES, Map, Passage, Place, Search, TILE};
 use editor_task_queue::{ServiceDescription, ServiceHandle, TaskContext, ThreadRole};
 use glam::DVec3;
 use pulsar_scenedb::World;
+use quasar_audio::{Air, MOST_THROWN};
+use quasar_space::{Beyond, Bounce, Heard, MOST_BOUNCES, Map, Passage, Place, Search, TILE};
 
 use crate::ground::{self, Source, Spot, Tiles, past, same};
 

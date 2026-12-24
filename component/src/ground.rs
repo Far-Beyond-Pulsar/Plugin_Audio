@@ -4,11 +4,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use audio_space::{
-    COLUMN, COLUMNS, Map, Mover, Panel, Passage, Shut, Solid, Stuff, TILE, Tile, tile_at,
-};
 use glam::DVec3;
 use pulsar_solids::{ColumnArea, PlacedSource, Region, SolidColumns, SolidSource};
+use quasar_space::{
+    COLUMN, COLUMNS, Map, Mover, Panel, Passage, Shut, Solid, Stuff, TILE, Tile, tile_at,
+};
 
 /// One source, as [`pulsar_solids::sources`] gives it.
 pub type Source = (&'static str, PlacedSource);
@@ -47,8 +47,8 @@ pub fn same(a: &[Source], b: &[Source]) -> bool {
 }
 
 /// One side of a passage, as the search takes it.
-fn opening(opening: &pulsar_solids::Opening) -> audio_space::Opening {
-    audio_space::Opening {
+fn opening(opening: &pulsar_solids::Opening) -> quasar_space::Opening {
+    quasar_space::Opening {
         centre: opening.centre.to_array(),
         axes: [DVec3::X, DVec3::Y, DVec3::Z].map(|axis| (opening.turn * axis).to_array()),
         half: opening.half.to_array(),

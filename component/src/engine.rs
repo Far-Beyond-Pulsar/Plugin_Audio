@@ -22,12 +22,12 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
-use audio_mixer::{
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use editor_task_queue::{ServiceDescription, ServiceHandle, TaskContext, ThreadRole};
+use quasar_audio::{
     BLOCK, Clip, Desk, Feed, Mixer, MixerHandle, MixerStats, Output, RATE, Sound, SoundReader,
     Stage, Start, StreamFeeder, StreamStep, Voice, VoiceControl, stream,
 };
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use editor_task_queue::{ServiceDescription, ServiceHandle, TaskContext, ThreadRole};
 
 use crate::settings::HeardOn;
 use crate::worn;
@@ -839,7 +839,7 @@ impl Silence {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use audio_mixer::Placed;
+    use quasar_audio::Placed;
 
     use super::*;
 
