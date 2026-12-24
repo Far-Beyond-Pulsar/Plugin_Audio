@@ -14,6 +14,8 @@
 //! - The editor's speaker icons ([`icons`]), one image per kind of source.
 //! - The hearing model ([`spatial`]), and what walls and the place around
 //!   the listener do to a sound (`space`, found by the `audio_space` crate).
+//! - How noises spread, for characters that listen ([`noises`]). A server
+//!   that plays nothing has it too.
 //!
 //! Playback itself is the `audio_mixer` crate's. The plugin's root crate
 //! (`audio_plugin`) submits the classes, the functions and the system.
@@ -21,6 +23,7 @@
 pub mod component;
 #[cfg(feature = "playback")]
 pub mod engine;
+mod ground;
 #[cfg(feature = "gpu")]
 pub mod icons;
 #[cfg(feature = "playback")]
@@ -29,6 +32,7 @@ pub mod mixer;
 #[cfg(feature = "playback")]
 mod mixing;
 pub mod natives;
+pub mod noises;
 pub mod settings;
 #[cfg(feature = "playback")]
 mod space;

@@ -536,6 +536,10 @@ impl Search {
         Some(best.arrival(map, place))
     }
 
+    /// The share of its reach within which a search knows what is heard.
+    /// Further away it guesses, by the straight line.
+    pub const KNOWN: f32 = 0.75;
+
     /// What is heard of a sound at `place`, however far away it is.
     pub fn hear(&self, map: &Map, place: [f64; 3]) -> Heard {
         let clear = Heard::clear(place);
@@ -544,7 +548,7 @@ impl Search {
         let far = away[0].hypot(away[2]);
         // What is further than the search went arrives as it would from where
         // the straight line to it leaves the part that is known.
-        let edge = self.reach * 0.75;
+        let edge = self.reach * Self::KNOWN;
         let inside = (edge / far.max(1e-3)).min(1.0);
         let near = [0, 1, 2].map(|i| self.listener[i] + away[i] * inside);
         let rest = f64::from(distance(near, there));

@@ -4,16 +4,21 @@ use audio_component::{AmbientSoundComponent, AudioSourceComponent, SoundEffectCo
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use pulsar_component_lifecycle::ActorTable;
 use pulsar_world_registry::System;
-#[cfg(feature = "playback")]
 use pulsar_world_registry::systems::COMPONENTS;
 
+/// How noises spread, for characters that listen: a server that plays nothing
+/// has them too.
+const NOISES: System =
+    System::new("pulsar.audio.noises", audio_component::noises::update).after(&[COMPONENTS]);
 /// Starts and mixes sounds, once a tick, after the component lifecycles.
 #[cfg(feature = "playback")]
-const SYSTEMS: &[System] =
-    &[System::new("pulsar.audio.update", audio_component::system::update).after(&[COMPONENTS])];
+const SYSTEMS: &[System] = &[
+    System::new("pulsar.audio.update", audio_component::system::update).after(&[COMPONENTS]),
+    NOISES,
+];
 /// A dedicated server plays nothing.
 #[cfg(not(feature = "playback"))]
-const SYSTEMS: &[System] = &[];
+const SYSTEMS: &[System] = &[NOISES];
 
 /// What a sound component's class does as an instance begins, changes and
 /// ends. What plays is followed by the system, so an instance has no tick.
@@ -52,6 +57,11 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: "audio.level",
         level_ended: audio_component::system::level_ended,
+    });
+    p.add(engine_backend::scene::game_hooks::LevelEndRegistration {
+        origin: p.origin(),
+        name: "audio.noises",
+        level_ended: audio_component::noises::level_ended,
     });
     // A paused game is silent at once.
     #[cfg(feature = "playback")]

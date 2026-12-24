@@ -8,6 +8,8 @@ description = "Sound: positional sources, ambient beds and zones, and sound effe
 enabled_by_default = true
 provides = [
   { id = "pulsar.audio.classes", kind = "class", members = ["AudioSourceComponent", "AmbientSoundComponent", "SoundEffectComponent"], version = 1 },
+  # How noises spread, for characters that listen.
+  { id = "pulsar.audio.api", kind = "api", members = ["audio_api"], version = 1 },
 ]
 # Draws the speaker icons in the editor; without it sound still plays.
 requires = [

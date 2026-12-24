@@ -136,6 +136,23 @@ fn main() {
         ms(began)
     );
     hear(&map, &search, middle, "a sound");
+    // What someone may hear, by how far it carries.
+    for reach in [15.0, 30.0, 48.0] {
+        let far = reach / f64::from(Search::KNOWN);
+        let began = Instant::now();
+        let search = Search::new(&map, Shut::default(), [middle, 0.5, middle], far as f32);
+        let found = ms(began);
+        let began = Instant::now();
+        for n in 0..1000 {
+            let (turn, away) = (f64::from(n) * 2.4, reach * (f64::from(n) / 1000.0).sqrt());
+            let ears = [middle + away * turn.cos(), 1.6, middle + away * turn.sin()];
+            std::hint::black_box(search.hear(&map, ears));
+        }
+        println!(
+            "a noise that carries {reach} m: {found:.2} ms, and {:.1} us for each who listens",
+            ms(began)
+        );
+    }
     // A portal 6 m away that leads 40 m further.
     let opening = |x: f64, out: f64| Opening {
         centre: [x, 1.5, middle],

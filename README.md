@@ -114,6 +114,23 @@ with no material).
 them, 13 ms for a search through 400 rooms, 0.02 to 0.07 ms for each sound, 0.5 ms for what the place echoes, and 3 ms to
 compare 4,000 things that move with the openings. A portal adds 2 ms once, and 0.012 ms for each sound.
 
+## Characters hear as the player does
+
+What an NPC hears comes the same ways: around corners, through doorways, doors and portals, and through walls by what
+they are made of. A noise that carries 20 m is heard where it sounds as loud as it would 20 m away with nothing in
+between: corners and walls that make it half as loud (10 dB) make it carry half as far. One that comes through a portal
+is heard from the portal, so whoever goes to look goes there.
+
+- **`api/` (`audio_api`)** is what a plugin with characters asks: it keeps a `Noises` in the world, asks there with a
+  place and how far the noise carries, and gets its `Ways` some frames later, to read from any thread. Without the audio
+  plugin nobody answers, and `Noises::is_answered` says so.
+- **`component/src/noises.rs`** answers, on a thread of its own (`Pulsar-Audio-Noises`) that the first noise starts. One
+  search from the noise serves everyone, and a noise from where one just was needs none. A dedicated server has it too.
+- A noise is followed around corners for up to 64 m of straight distance; further away it is heard by the straight line.
+
+`cargo run --release -p audio_space --example cost` through 400 rooms: a noise that carries 15 m takes 0.8 ms off the
+frame, and 0.02 ms for each who listens; one that carries 48 m 21 ms and 0.08 ms.
+
 ## How it plays
 
 - **`mixer/` (`audio_mixer`)**: the sounds that play and the thread that mixes them, on Quasar's processing. It allocates,
@@ -130,7 +147,7 @@ compare 4,000 things that move with the openings. A portal adds 2 ms once, and 0
 - **The device**: when it fails, is unplugged, or the system's default changes, the sounds move to the new one. While
   there is none they go on in silence. A headless session opens no device.
 - **A dedicated server** builds without the feature `playback`: the components and the `audio::` nodes are there, and
-  what asks for a sound asks nobody.
+  what asks for a sound asks nobody. Characters there hear as they do everywhere.
 - **Pause**: sounds are held as the game is paused, and half a second after its ticks stop for another reason.
 - **`editor/` (`audio_editor`, feature `editor`)**: the tab a sound file opens in (its wave, loudness, play, seek,
   loop, volume), and the mixer (`editor/src/mixer`): one panel, shown by the Audio Mixer window and by a `.mixer`
