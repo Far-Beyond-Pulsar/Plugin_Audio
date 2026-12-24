@@ -9,10 +9,9 @@ use std::collections::HashSet;
 
 use crate::map::{Door, Map};
 use crate::shut::Shut;
+use crate::stuff::Stuff;
+use crate::tile::COLUMN;
 
-/// Share of a sound that a wall takes each time it meets one, by band
-/// ([`BANDS`](crate::BANDS)): plaster, wood and some furniture.
-const WALLS: [f32; 3] = [0.10, 0.13, 0.18];
 /// Share the air takes each metre: only of the highest band is it much.
 const AIR: [f32; 3] = [0.0003, 0.001, 0.007];
 /// Under the sky this much height counts.
@@ -34,6 +33,43 @@ pub struct Place {
     pub open: f32,
     /// The share of its floor under the sky.
     pub sky: f32,
+    /// Square metres of its walls that take all of a sound for what they take
+    /// together ([`Stuff::taken`]), by band.
+    pub taken: [f32; 3],
+}
+
+/// Metres between the places where a wall is asked what it is made of, and
+/// how many there are along one at most.
+const ASKED: f32 = 1.0;
+const MOST_ASKED: usize = 8;
+/// How far into a floor or a ceiling that is, in metres.
+const UNDER: f32 = 0.005;
+/// The height over the floor at which the walls are asked, in metres, or half
+/// way up a low room.
+const EARS: f32 = 1.5;
+
+/// What the walls of a box take.
+#[derive(Default)]
+struct Taken {
+    sum: [f32; 3],
+    asked: f32,
+}
+
+impl Taken {
+    fn add(&mut self, stuff: Option<&Stuff>) {
+        let taken = stuff.unwrap_or(&Stuff::UNKNOWN).taken;
+        self.sum = [0, 1, 2].map(|band| self.sum[band] + taken[band]);
+        self.asked += 1.0;
+    }
+
+    /// A share of the sound, by band.
+    fn mean(&self) -> [f32; 3] {
+        if self.asked > 0.0 {
+            self.sum.map(|sum| sum / self.asked)
+        } else {
+            Stuff::UNKNOWN.taken
+        }
+    }
 }
 
 impl Place {
@@ -44,7 +80,7 @@ impl Place {
             return [0.1; 3];
         }
         [0, 1, 2].map(|band| {
-            let taken = (self.walls * WALLS[band] + self.open) / surface;
+            let taken = (self.taken[band] + self.open) / surface;
             let walls = -surface * (1.0 - taken.min(0.99)).ln();
             0.161 * self.volume / (walls + 4.0 * AIR[band] * self.volume)
         })
@@ -58,7 +94,7 @@ impl Place {
         if surface <= 0.0 {
             return 0.0;
         }
-        let taken = (self.walls * WALLS[1] + self.open) / surface;
+        let taken = (self.taken[1] + self.open) / surface;
         let room = surface * taken / (1.0 - taken).max(0.01);
         let under_roof = (1.0 - self.sky).powi(2);
         (16.0 * std::f32::consts::PI / room).sqrt() * under_roof
@@ -126,23 +162,73 @@ impl Map {
                     place.open += open;
                 }
             }
-            place.walls += walls.max(0.0);
             let floor = width * length;
             floors += floor;
             place.volume += floor * tall;
+            let [below, above, around] = self.made_of(id, bottom + (tall * 0.5).min(EARS));
+            let mut wall = |area: f32, taken: Taken| {
+                let share = taken.mean();
+                place.walls += area;
+                place.taken = [0, 1, 2].map(|band| place.taken[band] + area * share[band]);
+            };
+            wall(walls.max(0.0), around);
             if has_floor {
-                place.walls += floor;
-            } else {
-                place.open += floor;
+                wall(floor, below);
             }
             if room.high.is_finite() {
-                place.walls += floor;
-            } else {
+                wall(floor, above);
+            }
+            if !has_floor {
+                place.open += floor;
+            }
+            if !room.high.is_finite() {
                 place.open += floor;
                 sky += floor;
             }
         }
         place.sky = sky / floors.max(1e-3);
         Some(place)
+    }
+    /// What a box's floor, its ceiling and its walls at the height `y` take.
+    fn made_of(&self, id: u32, y: f32) -> [Taken; 3] {
+        let room = &self.rooms[id as usize];
+        let mut found = [Taken::default(), Taken::default(), Taken::default()];
+        let [below, above, around] = &mut found;
+        let first = room.corner;
+        let size = room
+            .size
+            .map(|metres| (metres / COLUMN as f32).round() as i32);
+        // Evenly along each side, in columns.
+        let asked = |i: usize| {
+            let count = ((room.size[i] / ASKED) as usize).clamp(1, MOST_ASKED) as i32;
+            (0..count).map(move |n| (2 * n + 1) * size[i] / (2 * count))
+        };
+        for x in asked(0) {
+            for z in asked(1) {
+                let column = [first[0] + x, first[1] + z];
+                if let Some(span) = self.spans(column).iter().find(|span| {
+                    let middle = (room.low.max(-1e6) + room.high.min(1e6)) * 0.5;
+                    span.low <= middle && middle <= span.high
+                }) {
+                    below.add(self.stuff_at(column, span.low - UNDER));
+                    above.add(self.stuff_at(column, span.high + UNDER));
+                }
+            }
+        }
+        for i in 0..2 {
+            for along in asked(i) {
+                for across in [-1, size[1 - i]] {
+                    let mut column = first;
+                    column[i] += along;
+                    column[1 - i] += across;
+                    let mut spans = self.spans(column).iter();
+                    let is_open = spans.any(|span| span.low <= y && y <= span.high);
+                    if !is_open {
+                        around.add(self.stuff_at(column, y));
+                    }
+                }
+            }
+        }
+        found
     }
 }

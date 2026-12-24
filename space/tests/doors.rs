@@ -2,7 +2,7 @@
 
 mod level;
 
-use audio_space::{Heard, Map, Mover, Search, Shut};
+use audio_space::{Heard, Map, Mover, Search, Shut, Stuff};
 use level::{Block, block, map};
 
 /// Two rooms 3 m high beside a wall at x = 16, 20 cm thick, with a doorway 1 m
@@ -25,6 +25,7 @@ fn door(z: f64, open: f64) -> Mover {
     let (sin, cos) = open.to_radians().sin_cos();
     let half = 0.48;
     Mover {
+        stuff: Stuff::WOOD,
         centre: [16.125 + half * sin, 1.03, z - 0.49 + half * cos],
         half: [
             [(half * sin) as f32, 0.0, (half * cos) as f32],
@@ -89,6 +90,7 @@ fn two_leaves_shut_one_doorway_and_things_do_not() {
     let map = rooms(&[10.0]);
     let sound = [20.0, 1.5, 10.0];
     let leaf = |z: f64| Mover {
+        stuff: Stuff::WOOD,
         centre: [16.05, 1.03, z],
         half: [[0.0, 0.0, 0.25], [0.0, 1.02, 0.0], [0.02, 0.0, 0.0]],
     };
@@ -101,10 +103,12 @@ fn two_leaves_shut_one_doorway_and_things_do_not() {
     // A crate in the doorway, and a door that stands in the room.
     let half = [[0.35, 0.0, 0.0], [0.0, 0.35, 0.0], [0.0, 0.0, 0.35]];
     let thing = Mover {
+        stuff: Stuff::WOOD,
         centre: [16.1, 0.35, 10.0],
         half,
     };
     let away = Mover {
+        stuff: Stuff::WOOD,
         centre: [14.0, 1.03, 10.0],
         ..door(10.0, 0.0)
     };
@@ -121,6 +125,7 @@ fn a_room_rings_longer_with_its_door_shut() {
     ];
     let map = map(&walls, 3.0, 1);
     let leaf = Mover {
+        stuff: Stuff::WOOD,
         centre: [3.125, 1.03, 1.5],
         half: [[0.0, 0.0, 0.48], [0.0, 1.02, 0.0], [0.02, 0.0, 0.0]],
     };

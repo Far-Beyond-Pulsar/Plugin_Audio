@@ -7,8 +7,8 @@
 
 use std::collections::HashMap;
 
-use crate::loss;
-use crate::map::{Door, Map};
+use crate::map::{Door, Map, cells_of};
+use crate::stuff::Stuff;
 
 /// Metres from one side of a wall to the other for a doorway through it to be
 /// one opening and not two.
@@ -34,6 +34,7 @@ pub struct Mover {
     pub centre: [f64; 3],
     /// From the centre to the middle of a face, for each of its directions.
     pub half: [[f32; 3]; 3],
+    pub stuff: Stuff,
 }
 
 /// A [`Mover`] that can shut something, in the map's own frame.
@@ -88,7 +89,7 @@ impl Leaf {
                 centre[i] + along(0) + along(1) + along(2)
             })
         });
-        let leaf = loss::through_wall(2.0 * thin);
+        let leaf = mover.stuff.through(2.0 * thin);
         let through = |i: usize| -10.0 * (power(leaf[i]) + power(GAPS[i])).log10();
         Some(Self {
             centre,
@@ -279,16 +280,6 @@ fn line(door: &Door) -> (usize, f32, [f32; 2]) {
     let other = 1 - across;
     let span = [a[other].min(b[other]), a[other].max(b[other])];
     (across, a[across], span)
-}
-
-/// The cells of a grid that a rectangle, `more` larger on every side, meets.
-fn cells_of(ends: [[f32; 2]; 2], more: f32) -> impl Iterator<Item = [i32; 2]> {
-    const CELL: f32 = 2.0;
-    let [xs, zs] = ends.map(|[low, high]| {
-        let cell = |at: f32| (at / CELL).floor() as i32;
-        cell(low - more)..=cell(high + more)
-    });
-    zs.flat_map(move |z| xs.clone().map(move |x| [x, z]))
 }
 
 /// How much of `door` the leaves that are `near` cover. Those that do are
