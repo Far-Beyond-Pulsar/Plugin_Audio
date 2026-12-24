@@ -147,6 +147,11 @@ jobs:
           # shellcheck disable=SC2086 # one -p per word
           cargo clippy $PACKAGES $ROOT_FEATURES --all-targets -- "${allowed[@]}" -A clippy::disallowed-methods
 
+      # A dedicated server has the components and not the playing of them.
+      - name: The build of a server
+        working-directory: pulsar
+        run: cargo check -p audio_plugin --no-default-features
+
       - name: Install nextest
         uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
         with:
