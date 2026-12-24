@@ -9,7 +9,7 @@
 //! The components' lifecycle says which sources began, changed or ended, so a
 //! tick costs what is playing, not what the level holds.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -20,12 +20,12 @@ use pulsar_scenedb::{Entity, World};
 use pulsar_settings::project::Watch;
 use pulsar_world_registry::{SessionKind, SessionScope, SystemContext, ViewPose};
 use quasar_audio::mixer::INAUDIBLE;
-use quasar_audio::{
-    Air, LATEST, MOST_THROWN, MixerStats, Placed, Stage, Start, Thrown, VoiceControl,
-};
+use quasar_audio::{Air, LATEST, MOST_THROWN, MixerStats, Placed, Stage, Thrown};
 
 use crate::component::*;
+use crate::cue::{self, Cue, roll};
 use crate::engine::{AudioEngine, Listening, PlayCommand};
+use crate::graph::{self, Parameters, Value};
 use crate::live::{self, LiveSession, PlayingSound, Snapshot};
 use crate::mixing::Mixing;
 use crate::settings::{AudioConfig, HeardOn};
@@ -39,8 +39,11 @@ struct Playing {
     /// Unlike any other's of the session.
     id: u64,
     player: Player,
-    control: Arc<VoiceControl>,
+    /// The recordings it is made of.
+    cue: Cue,
     sound: Sound,
+    /// Its bus as voices know it.
+    bus: u32,
     way: Way,
     walls: Walls,
 }
@@ -76,70 +79,52 @@ struct AudioSession {
     /// Hits since the last tick.
     struck: Vec<Struck>,
     walkers: Walkers,
+    /// What scripts told all sounds.
+    parameters: Parameters,
+    /// What they told the sounds of a component, also those it has yet to
+    /// play.
+    told: HashMap<Entity, Parameters>,
+    /// [`graph::changes`] when the sound graphs were read.
+    graphs: u64,
     /// What [`roll`] rolls.
     dice: u64,
 }
 
-/// Numbers that look random (SplitMix64).
-fn roll(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut bits = *state;
-    bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    bits ^ (bits >> 31)
-}
-
 impl Playing {
-    /// Play its sound from `from` seconds into it on.
-    fn command(&self, from: f64, fade_in: f32) -> PlayCommand {
-        PlayCommand {
-            asset: self.sound.asset.clone(),
-            control: Arc::clone(&self.control),
-            start: Start {
-                looping: self.sound.looping,
-                mono: matches!(self.sound.place, Place::Point { .. }),
-                fade_in,
-                from,
-            },
-        }
-    }
-
-    /// Take the channel and the pitch of `self.sound`. What plays may not be
-    /// able to: a voice with a reading of its own plays all of the sound, and
-    /// those that share one have one pitch. It then goes on from where it is
-    /// with another reading, which is added to `starting`.
-    fn retune(
-        &mut self,
-        engine: &AudioEngine,
-        mixing: &mut Mixing,
-        starting: &mut Vec<PlayCommand>,
-    ) {
-        let (sound, control) = (&self.sound, &self.control);
-        control.set_channel(sound.channel);
-        // One that is still being read takes the channel when it starts: this
-        // is asked for after the channel is set.
-        let must_restart = !engine.is_loading(&sound.asset)
-            && match control.company() {
-                0 => sound.channel != 0,
-                1 => false,
-                _ => control.pitch() != sound.pitch,
-            };
-        if !must_restart {
-            control.set_pitch(sound.pitch);
-        } else if !control.is_stopping() && !control.is_finished() {
-            let from = control.seconds();
-            control.stop(0.0);
-            self.control = control_of(sound, mixing);
-            starting.push(self.command(from, 0.0));
-        }
+    /// Go on for a tick ([`Cue::tick`]). What starts is added to `starting`.
+    fn go_on(&mut self, ears: &Ears<'_>, with: &mut With<'_>) -> bool {
+        let (sound, all) = (&self.sound, with.parameters);
+        let far = match (ears.listener, sound.place) {
+            (Some(listener), Place::Point { position, .. } | Place::Zone { position, .. }) => {
+                distance(listener, position)
+            }
+            _ => 0.0,
+        };
+        let parameter = |name: &str| match name {
+            graph::DISTANCE => Some(Value::Number(far)),
+            _ => cue::parameter(name, &sound.parameters, all),
+        };
+        self.cue.tick(&mut cue::Playing {
+            engine: with.engine,
+            dice: with.dice,
+            starting: with.starting,
+            seconds: ears.seconds,
+            parameter: &parameter,
+            pitch: sound.pitch,
+            priority: sound.priority,
+            bus: self.bus,
+            channel: sound.channel,
+            mono: matches!(sound.place, Place::Point { .. }),
+        })
     }
 }
 
-fn control_of(sound: &Sound, mixing: &mut Mixing) -> Arc<VoiceControl> {
-    let control = VoiceControl::new(Placed::default(), sound.pitch, sound.priority);
-    control.set_bus(mixing.id(&sound.bus));
-    control.set_channel(sound.channel);
-    control
+/// What a tick has for every sound.
+struct With<'a> {
+    engine: &'a AudioEngine,
+    parameters: &'a Parameters,
+    starting: &'a mut Vec<PlayCommand>,
+    dice: &'a mut u64,
 }
 
 /// How loud a place echoes against its sounds, at the setting of 1: what is
@@ -167,9 +152,14 @@ struct Ears<'a> {
 }
 
 impl Ears<'_> {
-    /// Set how `playing` is heard, before its bus.
+    /// Set how `playing` is heard, before its bus: all its recordings from the
+    /// same place.
     fn hear(&mut self, playing: &mut Playing) {
         let volume = playing.sound.volume;
+        let loudest = {
+            let parts = playing.cue.parts();
+            parts.iter().fold(0.0f32, |most, part| most.max(part.gain))
+        };
         let mut thrown = [Thrown::NOTHING; MOST_THROWN];
         let (gain, air) = match playing.sound.place {
             Place::Screen => (Placed::centred(volume), Air::CLEAR),
@@ -213,8 +203,7 @@ impl Ears<'_> {
                         let (level, mut air) = space::air(heard.loss, room);
                         let placed = gain(from, volume * level);
                         if self.config.reflections > 0 && !ignores_walls {
-                            let control = &playing.control;
-                            let score = placed.level * control.priority();
+                            let score = placed.level * loudest * playing.sound.priority;
                             let is_important = score > self.important;
                             let found = space.bounces(playing.id, position, is_important);
                             let near = distance(listener, position);
@@ -248,10 +237,20 @@ impl Ears<'_> {
                 }
             }
         };
-        playing.control.place(gain);
-        playing.control.set_air(air);
-        for (at, thrown) in thrown.into_iter().enumerate() {
-            playing.control.set_thrown(at, thrown);
+        for part in playing.cue.parts() {
+            let with = |placed: Placed| Placed {
+                level: placed.level * part.gain,
+                ..placed
+            };
+            part.control.place(with(gain));
+            part.control.set_air(Air {
+                room: air.room * part.gain,
+                ..air
+            });
+            for (at, thrown) in thrown.iter().enumerate() {
+                let placed = with(thrown.placed);
+                part.control.set_thrown(at, Thrown { placed, ..*thrown });
+            }
         }
     }
 }
@@ -299,6 +298,9 @@ impl AudioSession {
             ended: Vec::new(),
             struck: Vec::new(),
             walkers: Walkers::default(),
+            parameters: Parameters::new(),
+            told: HashMap::new(),
+            graphs: graph::changes(),
             dice: 0,
         }
     }
@@ -322,6 +324,7 @@ impl AudioSession {
         self.apply_settings(engine_state::settings::global_config());
         if let Some(wanted) = take_wanted(world) {
             self.heard_on = wanted.heard_on;
+            self.parameters.clone_from(&wanted.parameters);
             self.mixing.want(wanted);
         }
         let heard_on = self.heard_on.unwrap_or(self.config.heard_on);
@@ -352,18 +355,22 @@ impl AudioSession {
     fn snapshot(&self, world: &World, listener: Option<&ViewPose>) -> Snapshot {
         let mixing = &self.mixing;
         let sounds = self.playing.iter().map(|playing| {
-            let (sound, control) = (&playing.sound, &playing.control);
+            let sound = &playing.sound;
+            let parts = playing.cue.parts();
+            let gains = parts.iter().map(|part| part.control.placed().level);
             let seen = live::Seen {
                 sound,
-                gain: control.placed().level,
+                gain: gains.fold(0.0, f32::max),
                 listener,
-                is_mixed: control.is_mixed(),
-                is_loading: self.engine.is_loading(&sound.asset),
+                is_mixed: parts.iter().any(|part| part.control.is_mixed()),
+                is_loading: playing.cue.is_loading(&self.engine),
                 channels: self.engine.channels(&sound.asset),
             };
             let (level, state) = live::state(&seen, mixing);
+            let made_of = parts.iter().filter(|_| playing.cue.is_graph());
             PlayingSound {
                 asset: sound.asset.to_string(),
+                made_of: made_of.map(|part| part.asset.to_string()).collect(),
                 channel: sound.channel,
                 object: match playing.player {
                     Player::Component(instance) => name_of(world, instance),
@@ -371,7 +378,7 @@ impl AudioSession {
                 },
                 bus: sound.bus.clone(),
                 looping: sound.looping,
-                seconds: control.seconds(),
+                seconds: parts.first().map_or(0.0, |part| part.control.seconds()),
                 level,
                 behind: playing.way.behind(),
                 state,
@@ -443,8 +450,10 @@ impl AudioSession {
                 else {
                     return None;
                 };
-                let score = playing.control.score();
-                let is_heard = score > INAUDIBLE && !playing.control.is_finished();
+                let parts = playing.cue.parts();
+                let parts = parts.iter().filter(|part| !part.control.is_finished());
+                let score = parts.map(|part| part.control.score()).fold(0.0, f32::max);
+                let is_heard = score > INAUDIBLE;
                 let more = if playing.walls.are_any() {
                     MORE_IMPORTANT
                 } else {
@@ -465,30 +474,49 @@ impl AudioSession {
         space.tell(world, listener.position, sounds, important);
     }
 
-    fn start(&mut self, player: Player, sound: Sound, listener: Option<&ViewPose>) {
-        let control = control_of(&sound, &mut self.mixing);
+    fn start(&mut self, player: Player, mut sound: Sound, listener: Option<&ViewPose>) {
+        if let Player::Component(instance) = player
+            && let Some(told) = self.told.get(&instance)
+        {
+            sound.parameters.clone_from(told);
+        }
         self.last_id += 1;
-        let mut playing = Playing {
+        let playing = Playing {
             id: self.last_id,
             player,
-            control,
+            cue: Cue::new(sound.asset.clone(), sound.looping, sound.fade_in),
+            bus: self.mixing.id(&sound.bus),
             sound,
             way: Way::default(),
             walls: Walls::default(),
         };
+        self.playing.push(playing);
+        // As it is heard from its first sample on.
+        let last = self.playing.len() - 1;
+        self.go_on(last..last + 1, listener, 0.0);
+    }
+
+    /// Go on with those of `playing` that `which` has.
+    fn go_on(&mut self, which: std::ops::Range<usize>, listener: Option<&ViewPose>, seconds: f32) {
         let mut ears = Ears {
             config: &self.config,
             listener,
             space: self.space.as_mut(),
             fill: self.fill,
             important: self.important,
-            seconds: 0.0,
+            seconds,
         };
-        // As it is heard from its first sample on.
-        ears.hear(&mut playing);
-        self.starting
-            .push(playing.command(0.0, playing.sound.fade_in));
-        self.playing.push(playing);
+        let mut with = With {
+            engine: &self.engine,
+            parameters: &self.parameters,
+            starting: &mut self.starting,
+            dice: &mut self.dice,
+        };
+        for playing in &mut self.playing[which] {
+            if playing.go_on(&ears, &mut with) {
+                ears.hear(playing);
+            }
+        }
     }
 
     /// Start what is heard of the hits and the steps since the last tick.
@@ -508,8 +536,8 @@ impl AudioSession {
     }
 
     fn stop(&mut self, player: Player, fade: f32) {
-        for playing in self.playing.iter().filter(|p| p.player == player) {
-            playing.control.stop(fade);
+        for playing in self.playing.iter_mut().filter(|p| p.player == player) {
+            playing.cue.stop(fade);
         }
     }
 
@@ -523,6 +551,10 @@ impl AudioSession {
         if let Some(desk) = self.mixing.follow(&self.config.mixer) {
             self.engine.set_desk(desk);
         }
+        let graphs = graph::changes();
+        if std::mem::replace(&mut self.graphs, graphs) != graphs {
+            self.engine.forget_graphs();
+        }
     }
 
     /// A source that went away: its loop ends with it, a one-shot plays out
@@ -532,14 +564,15 @@ impl AudioSession {
             return;
         }
         let ended: HashSet<Entity> = self.ended.drain(..).collect();
-        for playing in &self.playing {
+        for playing in &mut self.playing {
             if let Player::Component(instance) = playing.player
                 && playing.sound.looping
                 && ended.contains(&instance)
             {
-                playing.control.stop(0.0);
+                playing.cue.stop(0.0);
             }
         }
+        self.told.retain(|instance, _| !ended.contains(instance));
         self.started.retain(|instance| !ended.contains(instance));
     }
 
@@ -558,16 +591,15 @@ impl AudioSession {
                 && seen.contains(&instance)
                 && let Some((sound, _)) = source(world, instance)
             {
-                playing.control.set_priority(sound.priority);
-                playing.control.set_bus(self.mixing.id(&sound.bus));
-                // What it plays, and how it started, stay.
+                playing.bus = self.mixing.id(&sound.bus);
+                // What it plays, how it started and what it was told stay.
                 playing.sound = Sound {
                     asset: playing.sound.asset.clone(),
                     looping: playing.sound.looping,
                     fade_in: playing.sound.fade_in,
+                    parameters: std::mem::take(&mut playing.sound.parameters),
                     ..sound
                 };
-                playing.retune(&self.engine, &mut self.mixing, &mut self.starting);
             }
         }
         for instance in changed {
@@ -600,15 +632,27 @@ impl AudioSession {
             AudioRequest::SetBus { handle, bus } => {
                 let id = self.mixing.id(&bus);
                 for playing in self.of_handle(handle) {
-                    playing.control.set_bus(id);
+                    playing.bus = id;
                     playing.sound.bus.clone_from(&bus);
                 }
             }
             AudioRequest::SetPitch { handle, pitch } => {
-                let of_handle = |p: &&mut Playing| p.player == Player::Handle(handle);
-                for playing in self.playing.iter_mut().filter(of_handle) {
+                for playing in self.of_handle(handle) {
                     playing.sound.pitch = pitch;
-                    playing.retune(&self.engine, &mut self.mixing, &mut self.starting);
+                }
+            }
+            AudioRequest::SetParameter {
+                player,
+                name,
+                value,
+            } => {
+                if let Player::Component(instance) = player {
+                    let told = self.told.entry(instance).or_default();
+                    told.insert(name.clone(), value.clone());
+                }
+                for playing in self.playing.iter_mut().filter(|p| p.player == player) {
+                    let parameters = &mut playing.sound.parameters;
+                    parameters.insert(name.clone(), value.clone());
                 }
             }
         }
@@ -623,22 +667,7 @@ impl AudioSession {
     /// Every playing sound from where its object and the view are now.
     /// Returns the handles whose sounds have ended.
     fn follow(&mut self, world: &World, listener: Option<&ViewPose>, seconds: f32) -> Vec<i64> {
-        let mut ended = Vec::new();
-        let mut ears = Ears {
-            config: &self.config,
-            listener,
-            space: self.space.as_mut(),
-            fill: self.fill,
-            important: self.important,
-            seconds,
-        };
-        self.playing.retain_mut(|playing| {
-            if playing.control.is_finished() {
-                if let Player::Handle(handle) = playing.player {
-                    ended.push(handle);
-                }
-                return false;
-            }
+        for playing in &mut self.playing {
             if let Player::Component(instance) = playing.player
                 && let Place::Point { position, .. } | Place::Zone { position, .. } =
                     &mut playing.sound.place
@@ -646,10 +675,14 @@ impl AudioSession {
             {
                 *position = position_of(world, instance);
             }
-            ears.hear(playing);
-            true
-        });
-        ended
+        }
+        self.go_on(0..self.playing.len(), listener, seconds);
+        let over = self.playing.extract_if(.., |playing| playing.cue.is_over());
+        over.filter_map(|playing| match playing.player {
+            Player::Handle(handle) => Some(handle),
+            Player::Component(_) | Player::Nobody => None,
+        })
+        .collect()
     }
 }
 
@@ -774,9 +807,9 @@ pub fn level_ended(world: &mut World, scope: &mut SessionScope) {
         return;
     };
     session.take_ended();
-    for playing in &session.playing {
+    for playing in &mut session.playing {
         if gone(world, playing.player) {
-            playing.control.stop(0.0);
+            playing.cue.stop(0.0);
         }
     }
 }
@@ -865,6 +898,7 @@ mod tests {
                 channel: 0,
                 place,
                 bus: crate::mixer::EFFECTS.to_owned(),
+                parameters: Parameters::new(),
             };
             play(&mut self.world, sound)
         }
@@ -891,8 +925,18 @@ mod tests {
             self.session
                 .playing
                 .iter()
-                .any(|p| p.player == Player::Handle(handle) && p.control.is_mixed())
+                .any(|p| p.player == Player::Handle(handle) && is_mixed(p))
         }
+    }
+
+    /// Of a sound that is one recording.
+    fn control(playing: &Playing) -> &quasar_audio::VoiceControl {
+        &playing.cue.parts()[0].control
+    }
+
+    fn is_mixed(playing: &Playing) -> bool {
+        let parts = playing.cue.parts();
+        parts.iter().any(|part| part.control.is_mixed())
     }
 
     /// The bug of a level with more loops than voices: the last ones were
@@ -1150,7 +1194,7 @@ mod tests {
         until("they are heard", || {
             game.tick();
             let playing = &game.session.playing;
-            playing.len() == 3 && playing.iter().all(|p| p.control.is_mixed())
+            playing.len() == 3 && playing.iter().all(|p| is_mixed(p))
         });
         let heard = peaks(&mut game);
         let each = heard[0] / level(0);
@@ -1163,7 +1207,7 @@ mod tests {
         are(heard, [1, 2, 3]);
         let seconds = |game: &Game| -> Vec<f64> {
             let playing = game.session.playing.iter();
-            playing.map(|p| p.control.seconds()).collect()
+            playing.map(|p| control(p).seconds()).collect()
         };
         let at = seconds(&game);
         assert!(at.iter().all(|s| *s == at[0]), "{at:?}");
@@ -1214,10 +1258,10 @@ mod tests {
         game.source(entity, source);
         until("it is heard", || {
             game.tick();
-            game.session.playing.iter().any(|p| p.control.is_mixed())
+            game.session.playing.iter().any(|p| is_mixed(p))
         });
         let whole = level(&mut game);
-        let before = game.session.playing[0].control.seconds();
+        let before = control(&game.session.playing[0]).seconds();
         for (channel, share) in [(1, 0.5), (2, 1.5), (0, 1.0)] {
             AudioSourceComponent::set_source_channel(&mut game.world, entity, channel).unwrap();
             game.session.changed.push(entity);
@@ -1226,7 +1270,7 @@ mod tests {
             near(level(&mut game), whole * share);
         }
         assert_eq!(game.session.playing.len(), 1);
-        assert!(game.session.playing[0].control.seconds() > before);
+        assert!(control(&game.session.playing[0]).seconds() > before);
     }
 
     /// The level, whole: what goes on in the background is waited for.
@@ -1337,7 +1381,7 @@ mod tests {
         let gain = |game: &Game| {
             let mut playing = game.session.playing.iter();
             let one = playing.find(|p| p.player == Player::Handle(music));
-            one.unwrap().control.placed()
+            control(one.unwrap()).placed()
         };
         let before = gain(&game);
         game.listener.position = [200.0, 1.6, 8.9];
@@ -1448,7 +1492,7 @@ mod tests {
     fn thrown(game: &Game, handle: i64) -> Vec<Thrown> {
         let mut playing = game.session.playing.iter();
         let one = playing.find(|p| p.player == Player::Handle(handle));
-        let control = &one.unwrap().control;
+        let control = control(one.unwrap());
         let walls = (0..MOST_THROWN).map(|at| control.thrown(at));
         walls.filter(|wall| wall.placed.level > 0.0).collect()
     }
@@ -1491,7 +1535,7 @@ mod tests {
         let further = 32.0f32.sqrt() - 4.0;
         assert!((wall.late - further / SPEED).abs() < 1e-4, "{wall:?}");
         assert!((wall.placed.to[0] - 0.5f32.sqrt()).abs() < 0.01);
-        let straight = game.session.playing[0].control.placed().level;
+        let straight = control(&game.session.playing[0]).placed().level;
         assert!((0.5..0.75).contains(&(wall.placed.level / straight)));
         assert!(thrown(&game, quiet).is_empty(), "only the loudest");
 
@@ -1576,6 +1620,7 @@ mod tests {
                 ignores_walls: false,
             },
             bus: crate::mixer::EFFECTS.to_owned(),
+            parameters: Parameters::new(),
         };
         let listener = game.listener;
         game.session.start(Player::Nobody, sound, Some(&listener));

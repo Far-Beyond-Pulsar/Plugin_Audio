@@ -37,13 +37,58 @@ recordings are played: 16 surfaces to walk on, and 9 kinds of thing that hit or 
 - **Footstep** goes on a character. A step is due each `Stride` it has walked, longer in a run, and when it lands.
   Steps are louder the faster it goes. One that is carried, by a lift or a train, or put elsewhere makes none.
 - No recording is played twice in a row by one character, and each time the pitch is a little different.
-- `Sound Asset` on either plays a file of the game's instead, whatever the surface is.
+- `Sound Asset` on either plays a file of the game's instead, whatever the surface is, or a sound graph, which is told
+  the surface.
 - Of all that hits something in one tick, the 8 that are heard best are played: `Min Speed` and the distance decide
   first.
 
 The recordings come with the plugin (`component/sounds`, 1 MB, public domain): `component/sounds/SOURCES.md` says where
 each is from and how to replace one. What an object is made of comes from `physics_api`: the `Hit` event says how fast
 two things met and their surfaces, `Physics::bulk` how large an object is, and a ray what a character stands on.
+
+## Sound graphs
+
+A `.sound` file (JSON, `component/src/graph.rs`) says which recordings a sound is made of, anew each time it is played.
+It can be chosen wherever a sound file can: on every component above and in the play nodes. The file manager creates one,
+and it opens in an editor of its own.
+
+| Node | What it plays |
+|---|---|
+| Sound file | a file of the project, once or in a loop |
+| Recording | one of the recordings that come with the engine, another take each time |
+| Random | one of its branches by chance, each as often as it says, and not the same twice in a row. An empty branch is silence |
+| Take turns | the next of its branches each time |
+| Switch | the branch that a text names as it starts: a step by its surface |
+| Layers | all its branches at once |
+| In a row | one after the other, without a gap: each begins at the exact sample at which the one before it ends |
+| Blend | all at once, each as loud as a number says at any time: an engine by its speed |
+| Vary | its input a little quieter, higher or lower each time |
+| Follow | its input, whose volume and pitch follow a number at any time |
+| Delay, Repeat | its input later, or again and again with a pause between |
+
+**Parameters** are the values of the game that a graph goes by, known by their names in any case. These the engine sets
+by itself, and a graph only has to name them:
+
+| Parameter | Of | What |
+|---|---|---|
+| `Distance` | every sound with a place | metres to the view |
+| `Surface`, `Speed` | impacts, footsteps | what the thing or the ground is made of, as physics materials name it, and metres a second |
+| `Other Surface`, `Size` | impacts | what it met, and how large it is in metres |
+
+A game sets any other, or the same ones: `Set Parameter` and `Set Text Parameter` on a component, `Set Sound Parameter`
+and `Set Sound Text Parameter` by the handle of a play node, `Set Audio Parameter` and `Set Audio Text Parameter` for
+every graph. The nearest one wins: what the sound was told, then what all were told, then the graph's own value. One
+that is told as the sound starts also holds for what it picks first.
+
+- **The editor** (`editor/src/graph/`) plays a graph without a game (Space), as the game would: it is the same `Cue`. The
+  parameters on the left are for trying out and are not saved. What is heard lights up. A double click plays one node
+  alone. Recordings can be dropped on the canvas, and a wire that is let go over nothing offers what fits.
+- **What is wrong** is marked on its node: nothing connected, no file chosen, a parameter that does not exist. Such a
+  part is silent and the rest plays.
+- **`component/src/cue.rs`** plays it: what starts next is chosen 0.25 s ahead and handed to Quasar to begin at an exact
+  sample, so a slow frame is not heard in it. Several that start together do so in one block.
+- **Packaging** takes the files a graph names with it.
+- A graph plays recordings, not another graph. All of one sound comes from one place and into one bus.
 
 ## Playing a sound without a component
 
@@ -55,6 +100,8 @@ two things met and their surfaces, `Physics::bulk` how large an object is, and a
 | `set_sound_volume`, `set_sound_pitch` | change it, also before it is first heard |
 | `is_sound_playing` | whether it has yet to end |
 | `set_sound_bus` | the bus it plays into; it fades out before it changes, so nothing clicks |
+| `set_sound_parameter`, `set_sound_text_parameter` | tells its sound graph a value of the game |
+| `set_parameter`, `set_text_parameter` | tells every sound graph a value of the game, until the game ends |
 
 An input a Blueprint leaves empty is 0, so the play nodes take only what means something at 0.
 
@@ -229,8 +276,9 @@ here.
   what asks for a sound asks nobody. Characters there hear as they do everywhere.
 - **Pause**: sounds are held as the game is paused, and half a second after its ticks stop for another reason.
 - **`editor/` (`audio_editor`, feature `editor`)**: the tab a sound file opens in (its wave, loudness, play, seek,
-  loop, volume), and the mixer (`editor/src/mixer`): one panel, shown by the Audio Mixer window and by a `.mixer`
-  file's tab, which share one document.
+  loop, volume), the sound graph editor (`editor/src/graph`), and the mixer (`editor/src/mixer`): one panel, shown by
+  the Audio Mixer window and by a `.mixer` file's tab. All who show one file share its document
+  (`editor/src/document.rs`), which keeps what can be undone and what a shared session edits.
 
 In Quasar, `cargo run --release -p quasar-audio --example crowd` measures 1,000 sounds with 256 heard: 4% of one core of
 a 2.3 GHz Xeon at their own pitch, 7.5% when each has another. A third argument adds buses with every effect on: 6 of
@@ -242,4 +290,4 @@ With `shared` 8 as a fifth argument (`0 0 8` after the counts) every 8 sounds ar
 With `walls` as a fourth argument every sound is muffled and echoes: about 0.03% more for each, and 2.5% for the echo
 itself.
 
-Not yet: sound cues.
+Not yet: music that changes on its beat.

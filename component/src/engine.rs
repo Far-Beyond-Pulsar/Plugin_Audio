@@ -25,11 +25,13 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use editor_task_queue::{ServiceDescription, ServiceHandle, TaskContext, ThreadRole};
 use quasar_audio::{
-    BLOCK, Clip, Desk, Feed, Mixer, MixerHandle, MixerStats, Output, RATE, Sound, SoundReader,
-    Stage, Start, StreamFeeder, StreamStep, Voice, VoiceControl, stream,
+    BLOCK, Batch, Clip, Desk, Feed, Mixer, MixerHandle, MixerStats, Output, RATE, Sound,
+    SoundReader, Stage, Start, StreamFeeder, StreamStep, Voice, VoiceControl, stream,
 };
 
 use crate::asset::Asset;
+use crate::cue::{self, Graph, Loading};
+use crate::graph::{self, SoundGraph};
 use crate::settings::HeardOn;
 use crate::worn;
 
@@ -67,13 +69,22 @@ pub struct PlayCommand {
     pub asset: Asset,
     pub control: Arc<VoiceControl>,
     pub start: Start,
+    /// Start when this voice is so many seconds into its sound
+    /// ([`Voice::after`]).
+    pub after: Option<(Arc<VoiceControl>, f64)>,
 }
 
 impl PlayCommand {
     /// Whether both go through the same file alike, so that started together
     /// they can share a reading of it.
     fn is_like(&self, other: &Self) -> bool {
+        let same_after = match (&self.after, &other.after) {
+            (None, None) => true,
+            (Some((one, at)), Some((other, then))) => Arc::ptr_eq(one, other) && at == then,
+            _ => false,
+        };
         self.asset == other.asset
+            && same_after
             && self.start.looping == other.start.looping
             && self.start.from == other.start.from
             && self.control.pitch() == other.control.pitch()
@@ -106,8 +117,10 @@ enum Loaded {
     /// A loader has it; these play once it is done.
     Loading(Vec<PlayCommand>),
     Whole(Arc<Clip>),
-    /// Too long to keep: decoded while it plays. It has this many channels.
-    Long(usize),
+    /// Too long to keep: decoded while it plays. It has this many channels,
+    /// and frames, when its header says so.
+    Long(usize, Option<u64>),
+    Graph(Arc<Graph>),
     /// Not heard (there is no output): only its length in frames matters.
     Unheard(u64),
     /// It cannot be read or decoded. That was logged, once.
@@ -188,6 +201,8 @@ struct Shared {
     started: Instant,
     listening: Listening,
     hearing: Mutex<Hearing>,
+    /// To the loaders. `None` once closing: they end.
+    files: Mutex<Option<Sender<Asset>>>,
     closing: AtomicBool,
 }
 
@@ -230,10 +245,16 @@ impl Shared {
 
     /// Play `commands`, which are alike ([`PlayCommand::is_like`]), now that
     /// their file is known.
-    fn start(&self, loaded: &Loaded, commands: Vec<PlayCommand>, streams: Option<&Streams>) {
+    fn start(
+        &self,
+        batch: &mut Batch<'_>,
+        loaded: &Loaded,
+        commands: Vec<PlayCommand>,
+        streams: Option<&Streams>,
+    ) {
         let channels = match loaded {
             Loaded::Whole(clip) => clip.channels(),
-            Loaded::Long(channels) => *channels,
+            Loaded::Long(channels, _) => *channels,
             _ => 1,
         };
         // All of a mono or stereo sound needs nobody to pick its channels.
@@ -241,22 +262,22 @@ impl Shared {
         let sound = match loaded {
             Loaded::Whole(clip) if is_plain => {
                 for command in commands {
-                    self.voice(command, Sound::Clip(Arc::clone(clip)));
+                    voice(batch, command, Sound::Clip(Arc::clone(clip)));
                 }
                 return;
             }
             Loaded::Unheard(frames) => {
                 for command in commands {
-                    self.voice(command, Sound::Silence(*frames));
+                    voice(batch, command, Sound::Silence(*frames));
                 }
                 return;
             }
             Loaded::Whole(clip) => Some(Sound::Clip(Arc::clone(clip))),
-            Loaded::Long(_) => commands
+            Loaded::Long(..) => commands
                 .first()
                 .zip(streams)
                 .and_then(|(first, streams)| open_stream(first, streams)),
-            Loaded::Loading(_) | Loaded::Failed => None,
+            Loaded::Loading(_) | Loaded::Graph(_) | Loaded::Failed => None,
         };
         let Some(sound) = sound else {
             for command in commands {
@@ -264,15 +285,38 @@ impl Shared {
             }
             return;
         };
+        let after = commands.first().and_then(|first| first.after.clone());
         let voices = commands.into_iter().map(|c| (c.control, c.start));
-        self.handle
-            .play_feed(Feed::new(sound, channels, voices.collect()));
+        let mut feed = Feed::new(sound, channels, voices.collect());
+        if let Some((leader, at)) = after {
+            feed = feed.after(leader, at);
+        }
+        batch.play_feed(feed);
     }
 
-    fn voice(&self, command: PlayCommand, sound: Sound) {
-        self.handle
-            .play(Voice::new(command.control, sound, command.start));
+    fn load(&self, sounds: &mut Sounds, asset: Asset, waiting: Vec<PlayCommand>) {
+        sounds.insert(asset.clone(), Loaded::Loading(waiting));
+        if let Some(files) = &*lock(&self.files) {
+            // The loaders end only after this sender is gone.
+            let _ = files.send(asset);
+        }
     }
+
+    /// Read `asset` ahead of its first use, while there is room to keep it.
+    fn preload(&self, sounds: &mut Sounds, asset: &Asset) {
+        let room = sounds.bytes < self.clip_budget.load(Ordering::Relaxed);
+        if self.listening != Listening::Nobody && room && sounds.get(asset).is_none() {
+            self.load(sounds, asset.clone(), Vec::new());
+        }
+    }
+}
+
+fn voice(batch: &mut Batch<'_>, command: PlayCommand, sound: Sound) {
+    let mut voice = Voice::new(command.control, sound, command.start);
+    if let Some((leader, at)) = command.after {
+        voice = voice.after(leader, at);
+    }
+    batch.play(voice);
 }
 
 /// What wakes the device's thread.
@@ -284,8 +328,7 @@ enum DeviceEvent {
 /// A handle to a session's audio. Dropping it stops every sound.
 pub struct AudioEngine {
     shared: Arc<Shared>,
-    /// `None` once closing: the loaders and the streaming thread end.
-    files: Option<Sender<Asset>>,
+    /// `None` once closing: the streaming thread ends.
     streams: Option<Streams>,
     device: Sender<DeviceEvent>,
     services: Vec<ServiceHandle<()>>,
@@ -295,6 +338,7 @@ impl AudioEngine {
     /// Start the audio threads.
     pub fn start(listening: Listening) -> Self {
         let (mixer, handle) = Mixer::new(MOST_PLAYING);
+        let (files, wanted) = channel();
         let shared = Arc::new(Shared {
             mixer: Mutex::new(mixer),
             handle,
@@ -304,14 +348,13 @@ impl AudioEngine {
             started: Instant::now(),
             listening,
             hearing: Mutex::default(),
+            files: Mutex::new(Some(files)),
             closing: AtomicBool::new(false),
         });
-        let (files, wanted) = channel();
         let (streams, new_streams) = channel();
         let (device, events) = channel();
         let mut engine = Self {
             shared,
-            files: Some(files),
             streams: Some(streams),
             device,
             services: Vec::new(),
@@ -368,33 +411,59 @@ impl AudioEngine {
 
     /// Start `commands`. Those that go through the same file alike do so
     /// together, each with its own channel of it ([`VoiceControl::channel`]).
+    /// What is read already starts on the same sample.
     pub fn play_together(&self, commands: Vec<PlayCommand>) {
         let mut sounds = lock(&self.shared.sounds);
+        let mut batch = self.shared.handle.batch();
         for group in alike(commands) {
             let asset = &group[0].asset;
             match sounds.get(asset) {
                 Some(Loaded::Loading(waiting)) => waiting.extend(group),
-                Some(loaded) => self.shared.start(loaded, group, self.streams.as_ref()),
-                None => self.load(&mut sounds, asset.clone(), group),
+                Some(loaded) => {
+                    let streams = self.streams.as_ref();
+                    self.shared.start(&mut batch, loaded, group, streams);
+                }
+                None => self.shared.load(&mut sounds, asset.clone(), group),
             }
         }
     }
 
-    /// Decode a sound ahead of its first use, while there is room to keep it.
+    /// Read a sound ahead of its first use, and with a sound graph all it may
+    /// play, while there is room to keep it.
     pub fn preload(&self, asset: &Asset) {
+        self.shared.preload(&mut lock(&self.shared.sounds), asset);
+    }
+
+    /// Whether `asset` was read, so that it starts at once. It is asked for
+    /// if nobody did yet. One that cannot be read ends at once.
+    pub fn is_ready(&self, asset: &Asset) -> bool {
         let mut sounds = lock(&self.shared.sounds);
-        let room = sounds.bytes < self.shared.clip_budget.load(Ordering::Relaxed);
-        if self.shared.listening != Listening::Nobody && room && sounds.get(asset).is_none() {
-            self.load(&mut sounds, asset.clone(), Vec::new());
+        match sounds.get(asset) {
+            Some(loaded) => !matches!(loaded, Loaded::Loading(_)),
+            None => {
+                self.shared.load(&mut sounds, asset.clone(), Vec::new());
+                false
+            }
         }
     }
 
-    fn load(&self, sounds: &mut Sounds, asset: Asset, waiting: Vec<PlayCommand>) {
-        sounds.insert(asset.clone(), Loaded::Loading(waiting));
-        if let Some(files) = &self.files {
-            // The loaders end only after this sender is gone.
-            let _ = files.send(asset);
+    /// The sound graph that `asset` names. It is asked for if nobody did yet.
+    pub fn graph(&self, asset: &Asset) -> Loading<Arc<Graph>> {
+        if !self.is_ready(asset) {
+            return Loading::Yet;
         }
+        match lock(&self.shared.sounds).get(asset) {
+            Some(Loaded::Graph(graph)) => Loading::Done(Arc::clone(graph)),
+            Some(Loaded::Loading(_)) | None => Loading::Yet,
+            Some(_) => Loading::Failed,
+        }
+    }
+
+    /// Read the sound graphs again that are asked for from now on.
+    pub fn forget_graphs(&self) {
+        let mut sounds = lock(&self.shared.sounds);
+        let is_graph = |loaded: &Loaded| matches!(loaded, Loaded::Graph(_));
+        sounds.entries.retain(|_, entry| !is_graph(&entry.loaded));
     }
 
     /// Keep decoded sounds up to `bytes`.
@@ -410,11 +479,22 @@ impl AudioEngine {
         entry.is_some_and(|entry| matches!(entry.loaded, Loaded::Loading(_)))
     }
 
+    /// How long the file is in seconds, once that is known.
+    pub fn seconds(&self, asset: &Asset) -> Option<f64> {
+        let frames = match &lock(&self.shared.sounds).entries.get(asset)?.loaded {
+            Loaded::Whole(clip) => clip.frames() as u64,
+            Loaded::Long(_, frames) => (*frames)?,
+            Loaded::Unheard(frames) => *frames,
+            _ => return None,
+        };
+        Some(frames as f64 / f64::from(RATE))
+    }
+
     /// How many channels the file has, once that is known.
     pub fn channels(&self, asset: &Asset) -> Option<usize> {
         match &lock(&self.shared.sounds).entries.get(asset)?.loaded {
             Loaded::Whole(clip) => Some(clip.channels()),
-            Loaded::Long(channels) => Some(*channels),
+            Loaded::Long(channels, _) => Some(*channels),
             _ => None,
         }
     }
@@ -482,7 +562,7 @@ impl AudioEngine {
 impl Drop for AudioEngine {
     fn drop(&mut self) {
         self.shared.closing.store(true, Ordering::Release);
-        self.files = None;
+        *lock(&self.shared.files) = None;
         self.streams = None;
         let _ = self.device.send(DeviceEvent::Close);
         for service in self.services.drain(..) {
@@ -555,8 +635,16 @@ fn load_thread(
             Some(Loaded::Loading(waiting)) => std::mem::take(waiting),
             _ => Vec::new(),
         };
-        for group in alike(waiting) {
-            shared.start(&loaded, group, streams);
+        if let Loaded::Graph(graph) = &loaded {
+            for file in graph.files() {
+                shared.preload(&mut sounds, file);
+            }
+        }
+        if !waiting.is_empty() {
+            let mut batch = shared.handle.batch();
+            for group in alike(waiting) {
+                shared.start(&mut batch, &loaded, group, streams);
+            }
         }
         sounds.insert(asset, loaded);
         sounds.trim(shared.clip_budget.load(Ordering::Relaxed));
@@ -565,6 +653,12 @@ fn load_thread(
 
 fn load(asset: &Asset, listening: Listening) -> Result<Loaded, String> {
     let reader = match asset {
+        Asset::File(file) if graph::is_graph(file) => {
+            let named = |error: String| format!("'{file}': {error}");
+            let read = SoundGraph::read(&resolve(file)).map_err(named)?;
+            cue::warn(file, &read);
+            return Ok(Loaded::Graph(Arc::new(Graph::new(&read))));
+        }
         Asset::File(file) => open(file)?,
         Asset::Own(recording) => recording.open()?,
     };
@@ -574,7 +668,7 @@ fn load(asset: &Asset, listening: Listening) -> Result<Loaded, String> {
         return Ok(Loaded::Unheard(info.frames.unwrap_or(RATE.into())));
     }
     if info.seconds().is_none_or(|seconds| seconds > WHOLE_SECONDS) {
-        return Ok(Loaded::Long(info.channels));
+        return Ok(Loaded::Long(info.channels, info.frames));
     }
     let clip = reader
         .read_all()
@@ -903,6 +997,7 @@ pub(crate) mod tests {
                 looping,
                 ..Start::default()
             },
+            after: None,
         });
         control
     }
@@ -910,7 +1005,7 @@ pub(crate) mod tests {
     fn is_loaded(engine: &AudioEngine, asset: &str) -> bool {
         matches!(
             lock(&engine.shared.sounds).get(&asset.into()),
-            Some(Loaded::Whole(_) | Loaded::Long(_) | Loaded::Failed)
+            Some(Loaded::Whole(_) | Loaded::Long(..) | Loaded::Failed)
         )
     }
 
@@ -968,6 +1063,7 @@ pub(crate) mod tests {
                 asset: asset.as_str().into(),
                 control: Arc::clone(control),
                 start,
+                after: None,
             };
             engine.play_together(speakers[..2].iter().map(command).collect());
             engine.play(command(&speakers[2]));

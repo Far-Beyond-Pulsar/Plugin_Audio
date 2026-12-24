@@ -10,6 +10,7 @@ use glam::Vec3;
 use pulsar_script_vm::{Host, NativeBuilder, NativeFn, Obj, ScriptError};
 
 use crate::component::{self, AudioRequest, AudioSourceComponent, Place, Player, Sound};
+use crate::graph::{Parameters, Value, key};
 use crate::mixer::{EFFECTS, INTERFACE};
 use crate::settings::{AudioConfig, HeardOn};
 
@@ -23,6 +24,10 @@ pub fn all() -> Vec<NativeFn> {
         set_sound_pitch(),
         set_sound_bus(),
         is_sound_playing(),
+        set_sound_parameter(),
+        set_sound_text_parameter(),
+        set_parameter(),
+        set_text_parameter(),
         set_bus_volume(),
         bus_volume(),
         start_mix(),
@@ -38,11 +43,6 @@ fn node(name: &str, title: &str, doc: &str) -> NativeBuilder {
         .doc(doc)
         .attr("category", "Audio")
         .attr("display_name", title)
-}
-
-/// How [`component::Wanted`] knows a bus or a mix.
-fn key(name: &str) -> String {
-    name.trim().to_lowercase()
 }
 
 /// Queue `request` for the audio system.
@@ -73,6 +73,7 @@ fn play(
         fade_in: 0.0,
         place,
         bus: bus.to_owned(),
+        parameters: Parameters::new(),
     };
     Ok(component::play(host.world_mut()?, sound))
 }
@@ -174,6 +175,80 @@ fn set_sound_bus() -> NativeFn {
     .build(|host: &mut Host, handle: i64, bus: String| {
         ask(host, AudioRequest::SetBus { handle, bus })
     })
+}
+
+fn tell_sound(host: &mut Host, handle: i64, name: &str, value: Value) -> Result<(), ScriptError> {
+    let (player, name) = (Player::Handle(handle), key(name));
+    ask(
+        host,
+        AudioRequest::SetParameter {
+            player,
+            name,
+            value,
+        },
+    )
+}
+
+fn set_sound_parameter() -> NativeFn {
+    node(
+        "audio::set_sound_parameter",
+        "Set Sound Parameter",
+        "Tell a playing sound graph a number of the game, by the sound's handle and the \
+         parameter's name: the speed of an engine, how near a fight is.",
+    )
+    .params(["handle", "name", "value"])
+    .build(|host: &mut Host, handle: i64, name: String, value: f64| {
+        tell_sound(host, handle, &name, Value::Number(value as f32))
+    })
+}
+
+fn set_sound_text_parameter() -> NativeFn {
+    node(
+        "audio::set_sound_text_parameter",
+        "Set Sound Text Parameter",
+        "Tell a playing sound graph a text of the game, by the sound's handle and the \
+         parameter's name: what something is made of. Called right after the play function it \
+         holds as the sound starts.",
+    )
+    .params(["handle", "name", "value"])
+    .build(
+        |host: &mut Host, handle: i64, name: String, value: String| {
+            tell_sound(host, handle, &name, Value::Text(value))
+        },
+    )
+}
+
+fn tell_all(host: &mut Host, name: &str, value: Value) -> Result<(), ScriptError> {
+    component::want(host.world_mut()?, |wanted| {
+        wanted.parameters.insert(key(name), value);
+    });
+    Ok(())
+}
+
+fn set_parameter() -> NativeFn {
+    node(
+        "audio::set_parameter",
+        "Set Audio Parameter",
+        "Tell every sound graph a number of the game, by the parameter's name: the time of \
+         day, the health of the player. A sound that was told its own keeps that. It holds \
+         until the game ends.",
+    )
+    .params(["name", "value"])
+    .build(|host: &mut Host, name: String, value: f64| {
+        tell_all(host, &name, Value::Number(value as f32))
+    })
+}
+
+fn set_text_parameter() -> NativeFn {
+    node(
+        "audio::set_text_parameter",
+        "Set Audio Text Parameter",
+        "Tell every sound graph a text of the game, by the parameter's name: the weather, the \
+         kind of place the player is in. A sound that was told its own keeps that. It holds \
+         until the game ends.",
+    )
+    .params(["name", "value"])
+    .build(|host: &mut Host, name: String, value: String| tell_all(host, &name, Value::Text(value)))
 }
 
 fn set_bus_volume() -> NativeFn {

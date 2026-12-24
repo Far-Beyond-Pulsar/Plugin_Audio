@@ -11,8 +11,9 @@ use ui::{
     h_flex, v_flex,
 };
 
-use super::fields::{self, Range, fader_place};
-use super::panel::{MixerPanel, choice, decibels, group, row};
+use super::panel::MixerPanel;
+use crate::document::Document;
+use crate::fields::{self, Range, choice, decibels, fader_place, group, row};
 
 /// What a bus puts out at this moment.
 #[derive(Clone, Copy)]
@@ -38,7 +39,7 @@ impl MixerPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mixer = self.document.read(cx).mixer().clone();
+        let mixer = self.document.read(cx).content().clone();
         let can_edit = self.document.read(cx).can_edit();
         let strips: Vec<_> = mixer
             .in_order()
@@ -89,7 +90,15 @@ impl MixerPanel {
             let document = document.read(cx);
             (document.can_edit(), document.is_solo(&bus.name))
         };
-        let fader = self.fields.fader(&document, at, bus.volume, window, cx);
+        let what = format!("bus.{at}.volume");
+        let set = Document::on_number(&document, what.clone(), move |mixer, level| {
+            if let Some(bus) = mixer.buses.get_mut(at) {
+                bus.volume = level;
+            }
+        });
+        let fader = self
+            .fields
+            .fader(what, bus.volume, can_edit, set, window, cx);
         let meter = self.meter(&bus.name).unwrap_or(Meter::NOTHING);
         let theme = cx.theme();
         let (quiet, chosen) = (theme.muted_foreground, self.bus == at);
@@ -216,21 +225,21 @@ impl MixerPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let document = self.document.clone();
-        let set = move |mixer: &mut MixerFile, value| {
+        let enabled = self.document.read(cx).can_edit();
+        let what = format!("bus.{at}.{label}");
+        let set = Document::on_number(&self.document, what.clone(), move |mixer, value| {
             if let Some(bus) = mixer.buses.get_mut(at) {
                 set(bus, value);
             }
-        };
-        let what = format!("bus.{at}.{label}");
+        });
         let number = self
             .fields
-            .number(&document, what, range, value, set, window, cx);
+            .number(what, range, value, enabled, set, window, cx);
         row(t!(label).to_string(), number, cx)
     }
 
     pub(super) fn bus_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let mixer = self.document.read(cx).mixer().clone();
+        let mixer = self.document.read(cx).content().clone();
         let can_edit = self.document.read(cx).can_edit();
         let at = self.bus;
         let Some(bus) = mixer.buses.get(at) else {
@@ -243,14 +252,11 @@ impl MixerPanel {
                 mixer.rename_bus(at, name);
             }
         };
-        let name = self.fields.name(
-            &document,
-            format!("bus.{at}.name"),
-            &bus.name,
-            rename,
-            window,
-            cx,
-        );
+        let what = format!("bus.{at}.name");
+        let rename = Document::on_text(&document, what.clone(), rename);
+        let name = self
+            .fields
+            .name(what, &bus.name, can_edit, rename, window, cx);
         let into = mixer.parent(at).map(|parent| {
             let document = document.clone();
             let picker = choice(

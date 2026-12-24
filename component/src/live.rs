@@ -60,6 +60,8 @@ pub struct Snapshot {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayingSound {
     pub asset: String,
+    /// Of a sound graph: the recordings that play now.
+    pub made_of: Vec<String>,
     /// The channel of it that plays, from 1 on; 0 for all.
     pub channel: u32,
     /// The name of the object it belongs to; `None` for a script's own.

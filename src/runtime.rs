@@ -96,6 +96,15 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         paused: audio_component::system::paused,
     });
 
+    // Sessions play a sound graph as it was saved last.
+    #[cfg(feature = "playback")]
+    p.add(
+        engine_backend::scene::game_hooks::AssetChangedRegistration {
+            origin: p.origin(),
+            name: "audio.graph",
+            on_changed: |_, path| usize::from(audio_component::graph::file_changed(path)),
+        },
+    );
     // Sessions play through a mixer file as it is saved.
     #[cfg(feature = "playback")]
     p.add(

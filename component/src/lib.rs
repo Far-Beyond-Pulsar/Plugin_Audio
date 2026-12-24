@@ -10,6 +10,8 @@
 //! - Impacts and footsteps (`strikes`, `steps`): which are heard, and the
 //!   engine's own recordings of them (`recorded`), by what things are of
 //!   ([`surface`]).
+//! - Sound graphs ([`graph`]): files that say which recordings make up a
+//!   sound, and how one plays ([`cue`]).
 //! - The engine ([`engine`]): the output device, loading and streaming.
 //! - The project's mixer ([`mixer`]): its buses, saved mixes and ducking, a
 //!   file. What a running session makes of it is `mixing`'s.
@@ -27,7 +29,10 @@
 pub mod asset;
 pub mod component;
 #[cfg(feature = "playback")]
+pub mod cue;
+#[cfg(feature = "playback")]
 pub mod engine;
+pub mod graph;
 mod ground;
 #[cfg(feature = "gpu")]
 pub mod icons;

@@ -18,7 +18,7 @@ use ui::{
 };
 use ui_common::in_task::InTask as _;
 
-use crate::mixer::decibels;
+use crate::fields::decibels;
 
 /// How often the playhead moves.
 const FRAME: Duration = Duration::from_millis(33);
@@ -139,6 +139,7 @@ impl SoundPanel {
                 from: self.at,
                 ..Start::default()
             },
+            after: None,
         });
         let follow = cx.spawn(async move |this, cx| {
             loop {
