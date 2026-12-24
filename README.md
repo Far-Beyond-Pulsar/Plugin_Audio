@@ -9,7 +9,7 @@
 | `ImpactSoundComponent` | what its object sounds like when it hits something | none |
 | `FootstepComponent` | the steps of a character | none |
 
-Each of the first three has `play` and `stop` Blueprint methods (the first also `set_source_channel`), a `priority` (default 1) and the `bus` of the mixer it plays into. A call queues a request in the world, which
+Each of the first four has `play` and `stop` Blueprint methods (the first also `set_source_channel`), a `priority` (default 1, music 20) and the `bus` of the mixer it plays into. A call queues a request in the world, which
 the `pulsar.audio.update` system takes on the next tick, so a sound outlives an object destroyed by the same script.
 The listener is the session's `ViewPose`. The editor's own, unplayed world is silent.
 
