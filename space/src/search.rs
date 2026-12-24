@@ -197,6 +197,10 @@ pub struct Heard {
     pub before: f64,
     /// Decibels less than with nothing in between, by band.
     pub loss: [f32; 3],
+    /// How much of what it echoes the listener's place echoes, as an
+    /// amplitude: all, 1, for a sound that is not in another place
+    /// ([`Beyond`](crate::Beyond)).
+    pub echo: f32,
 }
 
 impl Heard {
@@ -206,6 +210,50 @@ impl Heard {
             from: place,
             before: 0.0,
             loss: [0.0; 3],
+            echo: 1.0,
+        }
+    }
+
+    /// Both ways at once, as one: their powers add up, and each pulls the
+    /// place the sound seems to come from to itself.
+    pub fn and(&self, other: &Self, listener: [f64; 3]) -> Self {
+        let away = |way: &Self| [0, 1, 2].map(|i| (way.from[i] - listener[i]) as f32);
+        let near = [self, other].map(|way| distance(away(way), [0.0; 3]));
+        let whole = [0, 1].map(|i| near[i] + [self, other][i].before as f32);
+        let power = |loss: f32, length: f32| 10f32.powf(-loss / 10.0) / length.max(1.0).powi(2);
+        let powers = |band: usize| {
+            [
+                power(self.loss[band], whole[0]),
+                power(other.loss[band], whole[1]),
+            ]
+        };
+        let [one, two] = powers(1);
+        let share = one / (one + two).max(f32::MIN_POSITIVE);
+        let mix = |[one, two]: [f32; 2]| one * share + two * (1.0 - share);
+        let echo = mix([self.echo.powi(2), other.echo.powi(2)]).sqrt();
+        let length = mix(whole);
+        let from = if share > 0.99 {
+            self.from
+        } else if share < 0.01 {
+            other.from
+        } else {
+            let [one, two] = [0, 1].map(|i| {
+                let way = away([self, other][i]);
+                way.map(|v| v / near[i].max(1e-3))
+            });
+            let blend = [0, 1, 2].map(|i| mix([one[i], two[i]]));
+            let size = distance(blend, [0.0; 3]).max(1e-3);
+            [0, 1, 2].map(|i| listener[i] + f64::from(blend[i] / size * mix(near)))
+        };
+        let to_it = distance([0, 1, 2].map(|i| (from[i] - listener[i]) as f32), [0.0; 3]);
+        Self {
+            from,
+            before: f64::from((length - to_it).max(0.0)),
+            loss: [0, 1, 2].map(|band| {
+                let both: f32 = powers(band).iter().sum();
+                (-10.0 * (both * length.max(1.0).powi(2)).log10()).max(0.0)
+            }),
+            echo,
         }
     }
 }
@@ -507,7 +555,6 @@ impl Search {
         let walls = between.loss();
         let doors = self.shut.between(self.listener, near);
         let through = [0, 1, 2].map(|band| walls[band] + doors[band]);
-        let far = distance(self.listener, there);
         let Some(around) = self.arrival(map, map.world(near)) else {
             return Heard {
                 loss: through,
@@ -521,37 +568,17 @@ impl Search {
                 ..clear
             };
         }
-        // Both ways at once: their powers add up, and each pulls the place it
-        // seems to come from to itself.
-        let first = distance(self.listener, map.local(around.from));
-        let whole = first + (around.before + rest) as f32;
-        let power = |loss: f32, length: f32| 10f32.powf(-loss / 10.0) / length.max(1.0).powi(2);
-        let share = {
-            let around = power(around.loss[1], whole);
-            around / (around + power(through[1], far))
+        let around = Heard {
+            from: around.from,
+            before: around.before + rest,
+            loss: around.loss,
+            echo: 1.0,
         };
-        let length = whole * share + far * (1.0 - share);
-        let to = |place: [f32; 3], length: f32| {
-            [0, 1, 2].map(|i| (place[i] - self.listener[i]) / length.max(1e-3))
+        let through = Heard {
+            loss: through,
+            ..clear
         };
-        let (bent, straight) = (to(map.local(around.from), first), to(there, far));
-        let from = if share > 0.99 {
-            around.from
-        } else {
-            let blend = [0, 1, 2].map(|i| bent[i] * share + straight[i] * (1.0 - share));
-            let size = blend.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-3);
-            let near = first * share + far * (1.0 - share);
-            map.world([0, 1, 2].map(|i| self.listener[i] + blend[i] / size * near))
-        };
-        let near = distance(self.listener, map.local(from));
-        Heard {
-            from,
-            before: f64::from((length - near).max(0.0)),
-            loss: [0, 1, 2].map(|band| {
-                let both = power(around.loss[band], whole) + power(through[band], far);
-                (-10.0 * (both * length.max(1.0).powi(2)).log10()).max(0.0)
-            }),
-        }
+        around.and(&through, map.world(self.listener))
     }
 
     /// The way from the listener along `beam` to `end`, taut: the openings
@@ -876,7 +903,7 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 /// The angle a way turns by at `b`.
-fn bend(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+pub(crate) fn bend(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
     let (u, v) = (
         [0, 1, 2].map(|i| b[i] - a[i]),
         [0, 1, 2].map(|i| c[i] - b[i]),

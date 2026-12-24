@@ -159,21 +159,23 @@ impl Ears<'_> {
                 };
                 match (&mut self.space, self.listener) {
                     (Some(space), Some(listener))
-                        if distance(listener, position) < max_distance =>
+                        if space.distance(listener.position, position)
+                            < f64::from(max_distance) =>
                     {
+                        let way = &mut playing.way;
                         let heard = if self.config.walls && !ignores_walls {
-                            space.heard(playing.id, position)
+                            space.heard(playing.id, position, way)
                         } else {
                             audio_space::Heard::clear(position)
                         };
-                        let way = &mut playing.way;
-                        let (from, loss) = way.follow(heard, listener.position, self.seconds);
+                        let heard = way.follow(heard, listener.position, self.seconds);
+                        let from = heard.from;
                         // The echo is as loud all through a place, up to
                         // where the sound itself ends.
                         let far = distance(listener, from) / max_distance.max(0.01);
                         let echo = (self.fill * min_distance).min(1.0) * (1.0 - far * far).max(0.0);
-                        let room = volume * echo * ECHO * self.config.reverb;
-                        let (level, air) = space::air(loss, room);
+                        let room = volume * heard.echo * echo * ECHO * self.config.reverb;
+                        let (level, air) = space::air(heard.loss, room);
                         (gain(from, volume * level), air)
                     }
                     _ => (gain(position, volume), Air::CLEAR),
@@ -248,7 +250,7 @@ impl AudioSession {
         self.engine.tick();
         let seconds = self.last_tick.elapsed().as_secs_f32();
         self.last_tick = Instant::now();
-        self.enter_place(seconds);
+        self.enter_place(seconds, listener);
         self.take_ended();
         self.take_changed(world, listener);
         for request in requests {
@@ -310,7 +312,7 @@ impl AudioSession {
     }
 
     /// Take what was found of the space around the listener.
-    fn enter_place(&mut self, seconds: f32) {
+    fn enter_place(&mut self, seconds: f32, listener: Option<&ViewPose>) {
         let is_wanted = self.config.walls || self.config.reverb > 0.0;
         if !is_wanted || self.listening == Listening::Nobody {
             self.space = None;
@@ -318,7 +320,7 @@ impl AudioSession {
             return;
         }
         let space = self.space.get_or_insert_with(Space::start);
-        space.take();
+        space.take(listener.map(|listener| listener.position));
         let place = space.place();
         self.fill += (place.fill() - self.fill) * (1.0 - (-seconds / NEXT_PLACE).exp());
         self.engine.mixer().set_room(place.decay());
@@ -330,6 +332,8 @@ impl AudioSession {
             return;
         };
         let walls = self.config.walls;
+        let is_near =
+            |position, reach: f32| space.distance(listener.position, position) < f64::from(reach);
         let sounds = self
             .playing
             .iter()
@@ -339,12 +343,11 @@ impl AudioSession {
                     max_distance,
                     ignores_walls: false,
                     ..
-                } if walls && distance(listener, position) < max_distance => {
-                    Some((playing.id, position))
-                }
+                } if walls && is_near(position, max_distance) => Some((playing.id, position)),
                 _ => None,
             });
-        space.tell(world, listener.position, sounds.collect());
+        let sounds = sounds.collect();
+        space.tell(world, listener.position, sounds);
     }
 
     fn start(&mut self, player: Player, sound: Sound, listener: Option<&ViewPose>) {
@@ -1121,6 +1124,70 @@ mod tests {
         settled(&mut game, "the wall is gone", |l, r| {
             (l - open.0).abs() < 0.01 && (r - open.1).abs() < 0.01
         });
+    }
+
+    struct Leads([pulsar_solids::Passage; 2]);
+
+    inventory::submit! {
+        pulsar_solids::PassagesRegistration {
+            origin: env!("CARGO_PKG_NAME"),
+            name: "test.leads",
+            passages: |world, out| {
+                out.extend(world.query::<&Leads>().flat_map(|(_, leads)| leads.0));
+            },
+        }
+    }
+
+    #[test]
+    fn a_sound_goes_on_as_one_walks_through_a_portal() {
+        let dir = tempfile::tempdir().unwrap();
+        let asset = tone(dir.path(), "hum.wav", 0.5);
+        let mut game = Game::new();
+        game.session.config.reverb = 0.0;
+        game.session.settings.take();
+        // In at z = -4 and out 200 m to the right, at z = 9, where what was
+        // ahead still is.
+        let opening = |x: f64, z: f64, turn: f64| pulsar_solids::Opening {
+            centre: [x, 1.4, z].into(),
+            turn: glam::DQuat::from_rotation_y(turn),
+            half: [1.0, 1.3].into(),
+        };
+        let (entry, exit) = (
+            opening(0.0, -4.0, 0.0),
+            opening(200.0, 9.0, std::f64::consts::PI),
+        );
+        let back = pulsar_solids::Passage {
+            entry: exit,
+            exit: entry,
+        };
+        let leads = game.world.spawn();
+        let there = pulsar_solids::Passage { entry, exit };
+        game.world.insert(leads, Leads([there, back]));
+        game.listener.position = [0.0, 1.6, -3.9];
+        let beyond = Place::Point {
+            position: [201.0, 1.6, 5.0],
+            min_distance: 2.0,
+            max_distance: 60.0,
+            ignores_walls: false,
+        };
+        let music = game.play(&asset, 1.0, true, beyond);
+        settled(&mut game, "it is heard", |l, r| r > 1.1 * l && l > 0.1);
+        (0..80).for_each(|_| _ = settled(&mut game, "it goes on", |_, _| true));
+
+        let gain = |game: &Game| {
+            let mut playing = game.session.playing.iter();
+            let one = playing.find(|p| p.player == Player::Handle(music));
+            one.unwrap().control.gain()
+        };
+        let before = gain(&game);
+        game.listener.position = [200.0, 1.6, 8.9];
+        for tick in 0..60 {
+            let _ = game.tick();
+            let now = gain(&game);
+            let off = (now.peak() - before.peak()).abs() / before.peak();
+            assert!(off < 0.1, "{tick}: {now:?}, {before:?} before");
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
     }
 
     /// The same thin wall of one stuff after the other, all the way across.
