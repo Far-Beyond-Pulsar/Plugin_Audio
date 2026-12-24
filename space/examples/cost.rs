@@ -5,7 +5,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use audio_space::{COLUMN, COLUMNS, Map, Mover, Panel, Search, Shut, Solid, Stuff, TILE, Tile};
+use audio_space::{
+    Beyond, COLUMN, COLUMNS, Map, Mover, Opening, Panel, Passage, Search, Shut, Solid, Stuff, TILE,
+    Tile,
+};
 
 /// Rooms 8 m wide with a doorway in every wall, under a ceiling.
 fn open_at([x, z]: [f64; 2]) -> &'static [[f64; 2]] {
@@ -133,6 +136,28 @@ fn main() {
         ms(began)
     );
     hear(&map, &search, middle, "a sound");
+    // A portal 6 m away that leads 40 m further.
+    let opening = |x: f64, out: f64| Opening {
+        centre: [x, 1.5, middle],
+        axes: [[0.0, 0.0, -out], [0.0, 1.0, 0.0], [out, 0.0, 0.0]],
+        half: [1.0, 1.3],
+    };
+    let passage = Passage {
+        entry: opening(middle + 6.0, -1.0),
+        exit: opening(middle + 46.0, 1.0),
+    };
+    let began = Instant::now();
+    let beyond = Beyond::new(&map, Shut::default(), passage, 32.0);
+    println!("a search from where a portal leads: {:.1} ms", ms(began));
+    let listener = [middle, 1.6, middle];
+    let way = search.hear(&map, passage.entry.front());
+    let began = Instant::now();
+    for n in 0..1000 {
+        let off = f64::from(n % 32);
+        let place = [middle + 47.0 + off * 0.5, 1.5, middle + off - 16.0];
+        std::hint::black_box(beyond.hear(&map, listener, &way, place));
+    }
+    println!("a sound through it, on top: {:.1} us", ms(began));
     let thin = Map::new(thin);
     let began = Instant::now();
     let search = Search::new(&thin, Shut::default(), [middle, 1.6, middle], 64.0);

@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use audio_mixer::Air;
 use audio_space::{
-    COLUMN, COLUMNS, Heard, Map, Mover, Panel, Place, Search, Shut, Solid, Stuff, TILE, Tile,
-    tile_at,
+    Beyond, COLUMN, COLUMNS, Heard, Map, Mover, Panel, Passage, Place, Search, Shut, Solid, Stuff,
+    TILE, Tile, tile_at,
 };
 use editor_task_queue::{ServiceDescription, ServiceHandle, TaskContext, ThreadRole};
 use glam::DVec3;
@@ -24,8 +24,12 @@ use pulsar_solids::{ColumnArea, PlacedSource, Region, SolidColumns, SolidSource}
 
 /// Metres of way a sound is followed around corners.
 const REACH: f64 = 64.0;
-/// The level further than this from the listener is forgotten.
-const FORGET: f64 = REACH + 2.0 * TILE;
+/// The same, from where a passage leads to.
+const BEYOND: f64 = 32.0;
+/// The closest passages that sounds come through.
+const PASSAGES: usize = 6;
+/// The level that is this much further away than is read is forgotten.
+const FORGET: f64 = 2.0 * TILE;
 /// Metres the listener moves before it is worth searching again.
 const MOVED: f64 = 0.05;
 /// How long tiles are read before what is known is searched.
@@ -79,6 +83,8 @@ struct Told {
     listener: [f64; 3],
     /// Every sound with a place, by its number.
     sounds: Vec<(u64, [f64; 3])>,
+    /// Those that sounds come through, closest first.
+    passages: Vec<Passage>,
     /// The level's solid things, when they are others than before.
     sources: Option<Vec<Source>>,
     is_new: bool,
@@ -96,6 +102,40 @@ struct Answer {
 struct Solved {
     map: Arc<Map>,
     search: Search,
+    listener: [f64; 3],
+    /// What is behind each passage, and how what is at it is heard.
+    beyond: Vec<(Arc<Beyond>, Heard)>,
+}
+
+impl Solved {
+    fn hear(&self, place: [f64; 3]) -> Heard {
+        let straight = self.search.hear(&self.map, place);
+        self.beyond.iter().fold(straight, |heard, (beyond, way)| {
+            let through = beyond.hear(&self.map, self.listener, way, place);
+            heard.and(&through, self.listener)
+        })
+    }
+}
+
+fn opening(opening: &pulsar_solids::Opening) -> audio_space::Opening {
+    audio_space::Opening {
+        centre: opening.centre.to_array(),
+        axes: [DVec3::X, DVec3::Y, DVec3::Z].map(|axis| (opening.turn * axis).to_array()),
+        half: opening.half.to_array(),
+    }
+}
+
+/// The passages closest to `listener`.
+fn closest(mut passages: Vec<pulsar_solids::Passage>, listener: DVec3) -> Vec<Passage> {
+    let far = |passage: &pulsar_solids::Passage| passage.entry.centre.distance(listener);
+    passages.retain(|passage| far(passage) < REACH);
+    passages.sort_by(|a, b| far(a).total_cmp(&far(b)));
+    passages.truncate(PASSAGES);
+    let sides = |passage: &pulsar_solids::Passage| Passage {
+        entry: opening(&passage.entry),
+        exit: opening(&passage.exit),
+    };
+    passages.iter().map(sides).collect()
 }
 
 #[derive(Default)]
@@ -114,7 +154,14 @@ pub struct Space {
     shared: Arc<Shared>,
     service: Option<ServiceHandle<()>>,
     sources: Vec<Source>,
+    passages: Vec<Passage>,
+    /// Where the listener was when the game last said.
+    listener: Option<[f64; 3]>,
+    /// The passage the listener went through since then.
+    crossed: Option<Passage>,
     answer: Answer,
+    /// The passage the listener went through since the answer was looked for.
+    after: Option<Passage>,
     /// Sounds placed since the last tick.
     placed: usize,
 }
@@ -146,20 +193,37 @@ impl Space {
             shared,
             service,
             sources: Vec::new(),
+            passages: Vec::new(),
+            listener: None,
+            crossed: None,
             answer: Answer::default(),
+            after: None,
             placed: 0,
         }
     }
 
-    /// Take the last answer.
-    pub fn take(&mut self) {
+    /// Take the last answer, for a listener who is at `listener` now.
+    pub fn take(&mut self, listener: Option<[f64; 3]>) {
         self.placed = 0;
         self.answer = lock(&self.shared.answer).clone();
+        let (Some(from), Some(to)) = (self.listener, listener) else {
+            (self.crossed, self.after) = (None, None);
+            return;
+        };
+        let mut passages = self.passages.iter();
+        self.crossed = passages.find(|p| p.is_way(from, to)).copied();
+        // Those that were near then: they need not be any more.
+        self.after = self.answer.solved.as_ref().and_then(|solved| {
+            let mut passages = solved.beyond.iter().map(|(beyond, _)| beyond.passage());
+            passages.find(|p| p.is_way(solved.listener, to)).copied()
+        });
     }
 
     /// Say where everything is now.
     pub fn tell(&mut self, world: &World, listener: [f64; 3], sounds: Vec<(u64, [f64; 3])>) {
         let sources = pulsar_solids::sources(world);
+        self.passages = closest(pulsar_solids::passages(world), listener.into());
+        self.listener = Some(listener);
         let mut told = lock(&self.shared.told);
         if !same(&sources, &self.sources) {
             self.sources.clone_from(&sources);
@@ -167,25 +231,43 @@ impl Space {
         }
         told.listener = listener;
         told.sounds = sounds;
+        told.passages.clone_from(&self.passages);
         told.is_new = true;
         drop(told);
         self.shared.wake.notify_one();
     }
 
-    /// How the sound `id` at `place` is heard. One that is not known yet is
-    /// worked out here, which takes microseconds.
-    pub fn heard(&mut self, id: u64, place: [f64; 3]) -> Heard {
-        if let Some(heard) = self.answer.heard.get(&id) {
-            return *heard;
+    /// Metres to `place` by the shortest way there is, walls or not: straight,
+    /// or through a passage.
+    pub fn distance(&self, listener: [f64; 3], place: [f64; 3]) -> f64 {
+        let (listener, place) = (DVec3::from(listener), DVec3::from(place));
+        let through = self.passages.iter().map(|Passage { entry, exit }| {
+            let (to_it, on) = (DVec3::from(entry.centre), DVec3::from(exit.centre));
+            let ways = listener.distance(to_it) + on.distance(place);
+            (ways - 2.0 * entry.half[0].hypot(entry.half[1])).max(0.0)
+        });
+        through.fold(listener.distance(place), f64::min)
+    }
+
+    /// How the sound `id` at `place` is heard, and has been so far on its
+    /// `way`. One that is not known yet is worked out here, which takes
+    /// microseconds.
+    pub fn heard(&mut self, id: u64, place: [f64; 3], way: &mut Way) -> Heard {
+        if let Some(passage) = &self.crossed {
+            way.carry(passage);
         }
-        let Some(solved) = &self.answer.solved else {
-            return Heard::clear(place);
+        let heard = match (self.answer.heard.get(&id), &self.answer.solved) {
+            (Some(heard), _) => *heard,
+            (None, Some(solved)) if self.placed < AT_ONCE => {
+                self.placed += 1;
+                solved.hear(place)
+            }
+            _ => return Heard::clear(place),
         };
-        if self.placed >= AT_ONCE {
-            return Heard::clear(place);
+        match &self.after {
+            Some(passage) => passage.carried(&heard),
+            None => heard,
         }
-        self.placed += 1;
-        solved.search.hear(&solved.map, place)
     }
 
     /// The place the listener is in.
@@ -208,7 +290,7 @@ impl Drop for Space {
 
 fn run(shared: &Shared, ctx: &TaskContext) {
     let mut ground = Ground::default();
-    let mut solved: Option<(Arc<Solved>, [f64; 3])> = None;
+    let mut solved: Option<Arc<Solved>> = None;
     let mut rest = Instant::now();
     let mut is_read = true;
     loop {
@@ -233,32 +315,56 @@ fn run(shared: &Shared, ctx: &TaskContext) {
         let began = Instant::now();
         told.is_new = false;
         let (listener, sounds) = (told.listener, told.sounds.clone());
+        let passages = told.passages.clone();
         if let Some(sources) = told.sources.take() {
             ground.set_sources(sources);
         }
         drop(told);
 
         profiling::profile_scope!("Audio::Space");
-        let map = ground.around(listener);
+        let exits = passages
+            .iter()
+            .map(|passage| (passage.exit.centre.into(), BEYOND));
+        let spots: Vec<Spot> = [(listener.into(), REACH)]
+            .into_iter()
+            .chain(exits)
+            .collect();
+        let map = ground.around(&spots);
         is_read = ground.is_read;
-        let shut = ground.shut(&map, listener);
+        let shut = ground.shut(&map, &spots);
         let is_near = |at: &[f64; 3]| (0..3).all(|i| (at[i] - listener[i]).abs() < MOVED);
-        let found = match &solved {
-            Some((solved, at))
-                if Arc::ptr_eq(&solved.map, &map)
-                    && is_near(at)
-                    && solved.search.shut().is_like(&shut) =>
-            {
-                Arc::clone(solved)
-            }
-            _ => {
-                let search = Search::new(&map, shut, listener, REACH as f32);
-                let found = Arc::new(Solved { map, search });
-                solved = Some((Arc::clone(&found), listener));
-                found
+        let last = solved
+            .take()
+            .filter(|last| Arc::ptr_eq(&last.map, &map) && last.search.shut().is_like(&shut));
+        let is_same = |last: &Solved| {
+            let known = last.beyond.iter().map(|(beyond, _)| beyond.passage());
+            is_near(&last.listener) && known.eq(&passages)
+        };
+        let found = match last {
+            Some(last) if is_same(&last) => last,
+            last => {
+                let search = Search::new(&map, shut.clone(), listener, REACH as f32);
+                let known = last.as_ref().map_or(&[][..], |last| &last.beyond);
+                let beyond = passages.iter().map(|passage| {
+                    let known = known.iter().find(|(beyond, _)| beyond.passage() == passage);
+                    let beyond = known.map(|(beyond, _)| Arc::clone(beyond));
+                    let beyond = beyond.unwrap_or_else(|| {
+                        let shut = shut.clone();
+                        Arc::new(Beyond::new(&map, shut, *passage, BEYOND as f32))
+                    });
+                    (beyond, search.hear(&map, passage.entry.front()))
+                });
+                let beyond = beyond.collect();
+                Arc::new(Solved {
+                    map,
+                    search,
+                    listener,
+                    beyond,
+                })
             }
         };
-        let heard = |(id, place): &(u64, [f64; 3])| (*id, found.search.hear(&found.map, *place));
+        solved = Some(Arc::clone(&found));
+        let heard = |(id, place): &(u64, [f64; 3])| (*id, found.hear(*place));
         let answer = Answer {
             heard: Arc::new(sounds.iter().map(heard).collect()),
             place: found
@@ -270,6 +376,18 @@ fn run(shared: &Shared, ctx: &TaskContext) {
         *lock(&shared.answer) = answer;
         rest = Instant::now() + REST.max(began.elapsed() * 3);
     }
+}
+
+/// A place, and how many metres around it matter.
+type Spot = (DVec3, f64);
+
+/// Metres from `spot` to the tile at `place`, from above, past what matters.
+fn past((at, reach): &Spot, place: [i32; 2]) -> f64 {
+    let off = [(0, at.x), (1, at.z)].map(|(i, at)| {
+        let low = f64::from(place[i]) * TILE;
+        (low - at).max(at - low - TILE).max(0.0)
+    });
+    off[0].hypot(off[1]) - reach
 }
 
 /// What is solid around the listener, as tiles of open space.
@@ -315,33 +433,32 @@ impl Ground {
         }));
     }
 
-    /// The open space around `listener`, as far as it is read by now: the
-    /// closest is read first.
-    fn around(&mut self, listener: [f64; 3]) -> Arc<Map> {
+    /// The open space around `spots`, as far as it is read by now: the first
+    /// one's first, and the closest first.
+    fn around(&mut self, spots: &[Spot]) -> Arc<Map> {
         let began = Instant::now();
         self.take_changes();
-        let at = [listener[0], listener[2]];
-        let far = |place: &[i32; 2]| {
-            let off = [0, 1].map(|i| {
-                let low = f64::from(place[i]) * TILE;
-                (low - at[i]).max(at[i] - low - TILE).max(0.0)
-            });
-            off[0].hypot(off[1])
-        };
         let known = self.tiles.len();
-        self.tiles.retain(|place, _| far(place) <= FORGET);
+        self.tiles
+            .retain(|place, _| spots.iter().any(|spot| past(spot, *place) <= FORGET));
         self.old.retain(|place| self.tiles.contains_key(place));
         let mut changed = self.tiles.len() != known;
-        let (min, max) = (
-            tile_at(at[0] - REACH, at[1] - REACH),
-            tile_at(at[0] + REACH, at[1] + REACH),
-        );
-        let mut missing: Vec<[i32; 2]> = (min[1]..=max[1])
-            .flat_map(|z| (min[0]..=max[0]).map(move |x| [x, z]))
-            .filter(|place| far(place) <= REACH)
-            .filter(|place| !self.tiles.contains_key(place) || self.old.contains(place))
-            .collect();
-        missing.sort_by(|a, b| far(a).total_cmp(&far(b)));
+        let mut missing: Vec<[i32; 2]> = Vec::new();
+        for spot in spots {
+            let (at, reach) = spot;
+            let (min, max) = (
+                tile_at(at.x - reach, at.z - reach),
+                tile_at(at.x + reach, at.z + reach),
+            );
+            let first = missing.len();
+            for place in (min[1]..=max[1]).flat_map(|z| (min[0]..=max[0]).map(move |x| [x, z])) {
+                let is_known = self.tiles.contains_key(&place) && !self.old.contains(&place);
+                if past(spot, place) <= 0.0 && !is_known && !missing.contains(&place) {
+                    missing.push(place);
+                }
+            }
+            missing[first..].sort_by(|a, b| past(spot, *a).total_cmp(&past(spot, *b)));
+        }
         self.is_read = true;
         for place in missing {
             if began.elapsed() > READING {
@@ -362,12 +479,23 @@ impl Ground {
         Arc::clone(&self.map)
     }
 
-    /// What the doors around `listener` shut now.
-    fn shut(&self, map: &Map, listener: [f64; 3]) -> Shut {
-        let around = Region::around(listener.into(), DVec3::splat(REACH));
-        let mut movers = Vec::new();
-        for (source, _) in &self.sources {
-            source.movers(&around, &mut movers);
+    /// What the doors around `spots` shut now.
+    fn shut(&self, map: &Map, spots: &[Spot]) -> Shut {
+        let mut movers: Vec<pulsar_solids::Mover> = Vec::new();
+        let mut before: Vec<Region> = Vec::new();
+        for (at, reach) in spots {
+            let around = Region::around(*at, DVec3::splat(*reach));
+            let first = movers.len();
+            for (source, _) in &self.sources {
+                source.movers(&around, &mut movers);
+            }
+            // What is near two of them is one door.
+            let new = movers.split_off(first);
+            let is_new = |mover: &pulsar_solids::Mover| {
+                !before.iter().any(|region| mover.bounds().meets(region))
+            };
+            movers.extend(new.into_iter().filter(is_new));
+            before.push(around);
         }
         map.shut(movers.into_iter().map(|mover| Mover {
             centre: mover.centre.to_array(),
@@ -429,6 +557,7 @@ pub struct Way {
     /// What is left of the way from where it was heard before.
     place: [f32; 3],
     loss: [f32; 3],
+    echo: f32,
 }
 
 /// From the listener to where `heard` seems to be, all of its way long.
@@ -444,14 +573,16 @@ impl Way {
         self.last.map_or(0.0, |heard| heard.loss[1])
     }
 
-    /// Where the sound seems to be, and the decibels it lost by band,
-    /// `seconds` after the last call.
-    pub fn follow(
-        &mut self,
-        heard: Heard,
-        listener: [f64; 3],
-        seconds: f32,
-    ) -> ([f64; 3], [f32; 3]) {
+    /// The listener went through `passage`: what they hear is around them as
+    /// before.
+    fn carry(&mut self, passage: &Passage) {
+        self.last = self.last.map(|heard| passage.carried(&heard));
+        self.place = passage.turned(self.place);
+    }
+
+    /// How the sound is heard, `seconds` after the last call: `from` is as far
+    /// away as all of its way is long.
+    pub fn follow(&mut self, heard: Heard, listener: [f64; 3], seconds: f32) -> Heard {
         let now = towards(&heard, listener);
         let is_clear = |heard: &Heard| heard.before == 0.0 && heard.loss == [0.0; 3];
         if let Some(last) = self.last
@@ -462,15 +593,19 @@ impl Way {
                 self.place[i] += before[i] - now[i];
                 self.loss[i] += last.loss[i] - heard.loss[i];
             }
+            self.echo += last.echo - heard.echo;
         }
         self.last = Some(heard);
         let left = (-seconds.max(0.0) / GLIDE).exp();
         self.place = self.place.map(|v| v * left);
         self.loss = self.loss.map(|v| v * left);
-        (
-            [0, 1, 2].map(|i| listener[i] + f64::from(now[i] + self.place[i])),
-            [0, 1, 2].map(|i| (heard.loss[i] + self.loss[i]).max(0.0)),
-        )
+        self.echo *= left;
+        Heard {
+            from: [0, 1, 2].map(|i| listener[i] + f64::from(now[i] + self.place[i])),
+            before: 0.0,
+            loss: [0, 1, 2].map(|i| (heard.loss[i] + self.loss[i]).max(0.0)),
+            echo: heard.echo + self.echo,
+        }
     }
 }
 

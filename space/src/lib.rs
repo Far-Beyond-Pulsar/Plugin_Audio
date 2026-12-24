@@ -13,6 +13,9 @@
 //! What comes through a wall is as its [`Stuff`] and how thick it is say. One
 //! too thin for the boxes to see stands in them as a [`Panel`].
 //!
+//! A portal is heard through as well: a search of its own goes on where it
+//! leads to ([`Beyond`]).
+//!
 //! What the place around the listener does to every sound in it is a
 //! [`Place`]'s to say.
 //!
@@ -25,6 +28,7 @@
 //!
 //! Lengths are metres, +Y is up.
 
+mod beyond;
 mod loss;
 mod map;
 mod place;
@@ -33,6 +37,7 @@ mod shut;
 mod stuff;
 mod tile;
 
+pub use beyond::{Beyond, Opening, Passage};
 pub use loss::BANDS;
 pub use map::Map;
 pub use place::Place;

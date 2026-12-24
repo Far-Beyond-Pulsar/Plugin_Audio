@@ -83,6 +83,11 @@ A door shuts its opening bit by bit as it swings or slides, and the sound goes b
 thing on a body that moves is a door: a gate, a shutter, a wall that slides away. One that is a collider with no body is
 a wall that is built somewhere else each time, which is heard just as well and costs more.
 
+A portal (or anything else that registers a `pulsar_solids::Passage`) is a doorway to where it leads: what is seen through
+it is heard from where it is seen, and what is around the corner from it comes from its edge. The view's own place echoes
+only the part of the sound that comes in, and nothing breaks off as one walks through. Sounds come by the 6 closest
+portals within 64 m, from up to 32 m behind each, through one portal and not through a second one after it.
+
 - Project settings, page **Spatial**: `Walls Block Sound` and `Reverb` (0 is none, 1 is natural).
 - `Ignores Walls` on an Audio Source: it is heard as if nothing were in between.
 - **Playing now** says how much quieter the walls make each sound, and when nothing of one gets through.
@@ -92,13 +97,14 @@ with its doorways left open.
 
 What a sound does not notice: posts, trunks and furniture up to 1.25 m wide, thin things that lean more than 20 degrees,
 and a door in the middle of a long corridor with no frame around it. Not yet: what voxels are made of (they count as a wall
-with no material), portals.
+with no material).
 
 - **`space/` (`audio_space`)** is the method, with no engine and no thread. The open space is cut into boxes, joined at
   their openings, and one search goes out from the listener through every opening it sees and around every corner. What a
   sound's way is, is then read off. See its `lib.rs` for the published work it follows. `tests/ways.rs` compares it with
   the exact shortest ways through random rooms: of 1,945 sounds none is missed, and 95% come from within half a degree of
-  where they should. `src/shut.rs` compares what moves with the openings around it, so nothing is cut again for it.
+  where they should. `src/beyond.rs` searches on from where a portal leads, once while it stays where it is;
+  `tests/portals.rs` compares it with a doorway in the same place. `src/shut.rs` compares what moves with the openings around it, so nothing is cut again for it.
 - **`component/src/space.rs`** reads the level around the listener (64 m) and searches it on a thread of its own
   (`Pulsar-Audio-Space`), which rests three times as long as it works. The game takes the last answer and never waits.
 - **`mixer/src/room.rs`**: what makes a sound duller, and the one reverberation all sounds share.
@@ -106,7 +112,7 @@ with no material), portals.
 
 `cargo run --release -p audio_space --example cost` on that machine: 2 to 3 ms to cut a tile of 16 m, 6 ms to join 100 of
 them, 13 ms for a search through 400 rooms, 0.02 to 0.07 ms for each sound, 0.5 ms for what the place echoes, and 3 ms to
-compare 4,000 things that move with the openings.
+compare 4,000 things that move with the openings. A portal adds 2 ms once, and 0.012 ms for each sound.
 
 ## How it plays
 
