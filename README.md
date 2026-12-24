@@ -202,8 +202,8 @@ Thin walls count however thin they are and wherever they stand: a pane, a plank 
 with its doorways left open.
 
 What a sound does not notice: posts, trunks and furniture up to 1.25 m wide, thin things that lean more than 20 degrees,
-and a door in the middle of a long corridor with no frame around it. Not yet: what voxels are made of (they count as a wall
-with no material).
+and a door in the middle of a long corridor with no frame around it. Voxels sound of what they are made of; a voxel world's
+own materials count as a wall with no material.
 
 - Quasar's **`quasar-space`** is the method, with no engine and no thread. The open space is cut into boxes, joined at
   their openings, and one search goes out from the listener through every opening it sees and around every corner. What
@@ -327,5 +327,3 @@ With `shared` 8 as a fifth argument (`0 0 8` after the counts) every 8 sounds ar
 
 With `walls` as a fourth argument every sound is muffled and echoes: about 0.03% more for each, and 2.5% for the echo
 itself.
-
-Not yet: music that changes on its beat.

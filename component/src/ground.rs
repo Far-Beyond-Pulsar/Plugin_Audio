@@ -272,6 +272,7 @@ pub mod tests {
             sources: |world, out| {
                 out.extend(world.query::<&Walls>().map(|(entity, walls)| PlacedSource {
                     id: entity.bits(),
+                    of: None,
                     source: walls.0.clone(),
                 }));
             },
