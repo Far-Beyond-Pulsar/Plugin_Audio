@@ -187,7 +187,9 @@ that is dug away or built is heard within a fraction of a second.
 
 A door shuts its opening bit by bit as it swings or slides, and the sound goes by another one if that is near. Any thin
 thing on a body that moves is a door: a gate, a shutter, a wall that slides away. One that is a collider with no body is
-a wall that is built somewhere else each time, which is heard just as well and costs more.
+a wall that is built somewhere else each time, which is heard just as well and costs more. A door across a corridor needs no
+frame around it: how much of the way from wall to wall it fills says how far it is shut. One that stands alone in a room
+shuts nothing.
 
 A portal (or anything else that registers a `pulsar_solids::Passage`) is a doorway to where it leads: what is seen through
 it is heard from where it is seen, and what is around the corner from it comes from its edge. The view's own place echoes
@@ -201,9 +203,8 @@ portals within 64 m, from up to 32 m behind each, through one portal and not thr
 Thin walls count however thin they are and wherever they stand: a pane, a plank fence, a curtain, or the walls of one mesh
 with its doorways left open.
 
-What a sound does not notice: posts, trunks and furniture up to 1.25 m wide, thin things that lean more than 20 degrees,
-and a door in the middle of a long corridor with no frame around it. Voxels sound of what they are made of; a voxel world's
-own materials count as a wall with no material.
+What a sound does not notice: posts, trunks and furniture up to 1.25 m wide, and thin things that lean more than 20
+degrees. Voxels sound of what they are made of; a voxel world's own materials count as a wall with no material.
 
 - Quasar's **`quasar-space`** is the method, with no engine and no thread. The open space is cut into boxes, joined at
   their openings, and one search goes out from the listener through every opening it sees and around every corner. What
