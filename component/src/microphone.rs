@@ -23,12 +23,11 @@ use crate::microphones;
 /// still that long has nothing to say.
 const MOST_WAITING: usize = 25;
 /// How often it is looked whether the one the player chose is there, while
-/// another is used for it. Some systems open every device to tell.
-const CHOSEN_CHECK: Duration = Duration::from_secs(10);
+/// another is used for it, and the longest wait before trying again to open
+/// one. Some systems open every device to tell.
+const LONG_CHECK: Duration = Duration::from_secs(10);
 /// How often it is looked whether another device is to be used.
 const DEVICE_CHECK: Duration = Duration::from_secs(2);
-/// The longest wait before trying again to open a device.
-const DEVICE_RETRY: Duration = Duration::from_secs(30);
 /// How long a change to whether it is open may take to be seen.
 const LOOK: Duration = Duration::from_millis(100);
 
@@ -422,14 +421,14 @@ fn device_thread(
                         if retry == DEVICE_CHECK {
                             tracing::warn!("audio: no microphone, others hear nothing: {error}");
                         }
-                        retry = (retry * 2).min(DEVICE_RETRY);
+                        retry = (retry * 2).min(LONG_CHECK);
                     }
                 }
             }
             let chosen = read(&shared.chosen);
             let wait = match &device {
                 Some(open) if chosen.is_empty() || chosen == open.name => DEVICE_CHECK,
-                Some(_) => CHOSEN_CHECK,
+                Some(_) => LONG_CHECK,
                 None => retry,
             };
             check = Instant::now() + wait;
