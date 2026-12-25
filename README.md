@@ -281,9 +281,23 @@ they are made of. A noise that carries 20 m is heard where it sounds as loud as 
 between: corners and walls that make it half as loud (10 dB) make it carry half as far. One that comes through a portal
 is heard from the portal, so whoever goes to look goes there.
 
+They hear the level by themselves, with nothing to call. **Noise Reach** says how many metres each thing carries, and 0
+that nobody minds it:
+
+| Component | Noise Reach | What is heard |
+|---|---|---|
+| Footstep | 12 | each step and landing: that far in a fast run, half as far in a walk, less for one who creeps |
+| Impact Sound | 20 | each hit from `Min Speed` on: that far from 5 m/s, less for softer ones; the 32 loudest in a tick |
+| Audio Source | 0 | as it starts, and each second while it loops: an alarm, a dropped radio |
+
+Whose noises an NPC minds is up to the NPC plugin: those of its own team it does not.
+
+- **`component/src/moves.rs`** follows all that for those who play it and for those who listen, on a dedicated server too.
+  Steps that only characters may hear are followed for 256 of the walking at a time, in turns, and not at all in a level
+  where nobody listens.
 - **`api/` (`audio_api`)** is what a plugin with characters asks: it keeps a `Noises` in the world, asks there with a
   place and how far the noise carries, and gets its `Ways` some frames later, to read from any thread. Without the audio
-  plugin nobody answers, and `Noises::is_answered` says so.
+  plugin nobody answers, and `Noises::is_answered` says so. `Noises::take_made` gives what the level's sounds made.
 - **`component/src/noises.rs`** answers, on a thread of its own (`Pulsar-Audio-Noises`) that the first noise starts. One
   search from the noise serves everyone, and a noise from where one just was needs none. A dedicated server has it too.
 - A noise is followed around corners for up to 64 m of straight distance; further away it is heard by the straight line.

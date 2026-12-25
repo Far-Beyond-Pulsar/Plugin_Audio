@@ -122,6 +122,10 @@ pub struct AudioSourceComponent {
     /// Heard as if no wall were in between.
     #[property(category = "Falloff")]
     pub ignores_walls: bool,
+    /// Metres it carries to NPCs that listen, each time it starts and all the
+    /// while it loops. 0 is not noticed.
+    #[property(min = 0.0, max = 1000.0, step = 0.5, category = "Falloff")]
+    pub noise_reach: f32,
 }
 
 impl Default for AudioSourceComponent {
@@ -139,6 +143,7 @@ impl Default for AudioSourceComponent {
             min_distance: 2.0,
             max_distance: 30.0,
             ignores_walls: false,
+            noise_reach: 0.0,
         }
     }
 }
@@ -321,6 +326,10 @@ pub struct ImpactSoundComponent {
     /// Silent from this distance on (metres).
     #[property(min = 0.02, max = 100000.0, step = 0.5, category = "Falloff")]
     pub max_distance: f32,
+    /// Metres a hard hit carries to NPCs that listen, and a soft one less. 0 is
+    /// not noticed.
+    #[property(min = 0.0, max = 1000.0, step = 0.5, category = "Falloff")]
+    pub noise_reach: f32,
 }
 
 impl Default for ImpactSoundComponent {
@@ -335,6 +344,7 @@ impl Default for ImpactSoundComponent {
             priority: 1.0,
             min_distance: 2.0,
             max_distance: 40.0,
+            noise_reach: 20.0,
         }
     }
 }
@@ -371,6 +381,10 @@ pub struct FootstepComponent {
     /// Silent from this distance on (metres).
     #[property(min = 0.02, max = 100000.0, step = 0.5, category = "Falloff")]
     pub max_distance: f32,
+    /// Metres a step in a fast run carries to NPCs of other teams that listen:
+    /// half as far in a walk. 0 is not noticed.
+    #[property(min = 0.0, max = 1000.0, step = 0.5, category = "Falloff")]
+    pub noise_reach: f32,
 }
 
 impl Default for FootstepComponent {
@@ -384,6 +398,7 @@ impl Default for FootstepComponent {
             priority: 1.0,
             min_distance: 2.0,
             max_distance: 25.0,
+            noise_reach: 12.0,
         }
     }
 }
@@ -520,12 +535,7 @@ fn requests_entity(world: &World) -> Option<Entity> {
     world.query::<&AudioRequests>().next().map(|(e, _)| e)
 }
 
-/// Change the queue. A build without playback has none: nothing would ever
-/// take what is asked for.
 fn with_requests<R>(world: &mut World, change: impl FnOnce(&mut AudioRequests) -> R) -> Option<R> {
-    if cfg!(not(feature = "playback")) {
-        return None;
-    }
     let entity = requests_entity(world).unwrap_or_else(|| {
         let entity = world.spawn();
         world.insert(entity, AudioRequests::default());
@@ -588,8 +598,11 @@ pub fn wanted(world: &World) -> Option<&Wanted> {
         .map(|requests| &requests.wanted)
 }
 
-/// Change what scripts want of the mixer.
+/// Change what scripts want of the mixer. A build without playback has none.
 pub fn want(world: &mut World, change: impl FnOnce(&mut Wanted)) {
+    if cfg!(not(feature = "playback")) {
+        return;
+    }
     with_requests(world, |requests| {
         change(&mut requests.wanted);
         requests.wants = true;
@@ -611,14 +624,31 @@ pub(crate) fn take_wanted(world: &mut World) -> Option<Wanted> {
     })
 }
 
-/// Queue `request` for the audio system.
+/// Queue `request` for the audio system. A build without playback takes only
+/// what a component begins and ends, for the noise it makes.
 pub fn request(world: &mut World, request: AudioRequest) {
+    let is_noise = matches!(
+        request,
+        AudioRequest::Play {
+            player: Player::Component(_),
+            ..
+        } | AudioRequest::Stop {
+            player: Player::Component(_),
+            ..
+        }
+    );
+    if cfg!(not(feature = "playback")) && !is_noise {
+        return;
+    }
     with_requests(world, |requests| requests.push(request));
 }
 
 /// Play `sound` for a script: the handle it can be changed by until it ends.
 /// 0, which names no sound, in a build without playback.
 pub fn play(world: &mut World, sound: Sound) -> i64 {
+    if cfg!(not(feature = "playback")) {
+        return 0;
+    }
     with_requests(world, |requests| {
         requests.last_handle += 1;
         let handle = requests.last_handle;
@@ -940,6 +970,7 @@ mod tests {
         assert!(take_requests(&mut world).is_empty());
     }
 
+    #[cfg(feature = "playback")]
     #[test]
     fn a_change_to_a_sound_still_to_be_started_is_part_of_it() {
         let mut world = World::new();

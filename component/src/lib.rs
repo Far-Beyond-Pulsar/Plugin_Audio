@@ -10,6 +10,8 @@
 //! - Impacts and footsteps (`strikes`, `steps`): which are heard, and the
 //!   engine's own recordings of them (`recorded`), by what things are of
 //!   ([`surface`]).
+//! - What characters hear of all that ([`moves`]). A server that plays nothing
+//!   has it too.
 //! - Sound graphs ([`graph`]): files that say which recordings make up a
 //!   sound, and how one plays ([`cue`]).
 //! - Music ([`music`]): files that say how a piece follows the game, and how
@@ -43,6 +45,7 @@ pub mod live;
 pub mod mixer;
 #[cfg(feature = "playback")]
 mod mixing;
+pub mod moves;
 pub mod music;
 pub mod natives;
 pub mod noises;
@@ -55,9 +58,7 @@ pub mod settings;
 mod space;
 #[cfg(feature = "playback")]
 pub mod spatial;
-#[cfg(feature = "playback")]
 mod steps;
-#[cfg(feature = "playback")]
 mod strikes;
 pub mod surface;
 #[cfg(feature = "playback")]

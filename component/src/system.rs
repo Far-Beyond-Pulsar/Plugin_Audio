@@ -13,7 +13,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use pulsar_component_lifecycle::{ActorCx, WorldActor};
+use glam::DVec3;
+use pulsar_component_lifecycle::ActorCx;
 use pulsar_events::gamma::DynValue;
 use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Entity, World};
@@ -30,13 +31,13 @@ use crate::engine::{AudioEngine, Listening, PlayCommand};
 use crate::graph::{self, Parameters, Value};
 use crate::live::{self, LiveSession, PlayingSound, Snapshot};
 use crate::mixing::Mixing;
+use crate::moves::{Moved, Moves};
 use crate::music::Time;
+use crate::recorded::Recording;
 use crate::settings::{AudioConfig, HeardOn};
 use crate::space::{self, Space, Walls, Way};
 use crate::spatial::{distance, placed, zone_level};
-use crate::steps::Walkers;
-pub use crate::strikes::HIT;
-use crate::strikes::{self, Struck};
+use crate::{steps, strikes};
 
 struct Playing {
     /// Unlike any other's of the session.
@@ -80,9 +81,8 @@ struct AudioSession {
     changed: Vec<Entity>,
     /// Sources that ended since the last tick.
     ended: Vec<Entity>,
-    /// Hits since the last tick.
-    struck: Vec<Struck>,
-    walkers: Walkers,
+    /// The last step of each Footstep component.
+    trod: HashMap<Entity, Recording>,
     /// What scripts told all sounds.
     parameters: Parameters,
     /// What they told the sounds of a component, also those it has yet to
@@ -324,8 +324,7 @@ impl AudioSession {
             started: HashSet::new(),
             changed: Vec::new(),
             ended: Vec::new(),
-            struck: Vec::new(),
-            walkers: Walkers::default(),
+            trod: HashMap::new(),
             parameters: Parameters::new(),
             told: HashMap::new(),
             graphs: graph::changes(),
@@ -341,13 +340,12 @@ impl AudioSession {
         scope.get_or_insert_with(|| Self::new(listening))
     }
 
-    /// `game` seconds passed in the world since the last tick.
     fn tick(
         &mut self,
         world: &mut World,
         requests: Vec<AudioRequest>,
+        moved: Moved,
         listener: Option<&ViewPose>,
-        game: f32,
     ) {
         self.apply_settings(engine_state::settings::global_config());
         if let Some(wanted) = take_wanted(world) {
@@ -367,7 +365,7 @@ impl AudioSession {
         for request in requests {
             self.take_request(request, listener);
         }
-        self.take_moves(world, listener, game);
+        self.take_moves(world, moved, listener);
         let ended = self.follow(world, listener, seconds);
         self.tell_beats(world);
         let starting = std::mem::take(&mut self.starting);
@@ -576,17 +574,13 @@ impl AudioSession {
         }
     }
 
-    /// Start what is heard of the hits and the steps since the last tick.
-    fn take_moves(&mut self, world: &World, listener: Option<&ViewPose>, seconds: f32) {
+    /// Start what the player hears of the hits and the steps since the last
+    /// tick.
+    fn take_moves(&mut self, world: &World, moved: Moved, listener: Option<&ViewPose>) {
         let mut dice = || roll(&mut self.dice);
-        let mut sounds = Vec::new();
-        if !self.struck.is_empty() {
-            let struck = std::mem::take(&mut self.struck);
-            sounds = strikes::sounds(world, struck, listener, &mut dice);
-        }
-        if !self.walkers.is_empty() {
-            sounds.extend(self.walkers.sounds(world, seconds, listener, &mut dice));
-        }
+        let mut sounds = strikes::played::sounds(world, moved.struck, listener, &mut dice);
+        let steps = steps::played::sounds(world, &moved.steps, &mut self.trod, &mut dice);
+        sounds.extend(steps);
         for sound in sounds {
             self.start(Player::Nobody, sound, listener);
         }
@@ -630,6 +624,7 @@ impl AudioSession {
             }
         }
         self.told.retain(|instance, _| !ended.contains(instance));
+        self.trod.retain(|instance, _| !ended.contains(instance));
         self.started.retain(|instance| !ended.contains(instance));
     }
 
@@ -746,88 +741,23 @@ impl AudioSession {
 
 // ── The components' lifecycle ───────────────────────────────────────────────
 
+/// Have the output open for what is to be heard at once.
+pub(crate) fn opened(cx: &mut ActorCx<'_>) {
+    if cx.kind().is_playing() {
+        AudioSession::of(cx.session());
+    }
+}
+
 /// `instance` began or was written, in a session that is played.
-fn changed(cx: &mut ActorCx<'_>, instance: Entity) {
+pub(crate) fn changed(cx: &mut ActorCx<'_>, instance: Entity) {
     if cx.kind().is_playing() {
         AudioSession::of(cx.session()).changed.push(instance);
     }
 }
 
-fn ended(cx: &mut ActorCx<'_>) {
-    let instance = cx.instance;
+pub(crate) fn ended(cx: &mut ActorCx<'_>, instance: Entity) {
     if let Some(session) = cx.session().resource_mut::<AudioSession>() {
-        session.ended.extend(instance);
-    }
-}
-
-macro_rules! lifecycle {
-    ($component:ident) => {
-        impl WorldActor for $component {
-            fn enabled(&self) -> bool {
-                self.enabled
-            }
-
-            fn construct(_: &mut World, cx: &mut ActorCx<'_>, instance: Entity) {
-                changed(cx, instance);
-            }
-
-            fn begin_play(_: &mut World, cx: &mut ActorCx<'_>, instance: Entity) {
-                changed(cx, instance);
-            }
-
-            fn end_play(_: &mut World, cx: &mut ActorCx<'_>) {
-                ended(cx);
-            }
-        }
-    };
-}
-
-lifecycle!(AudioSourceComponent);
-lifecycle!(AmbientSoundComponent);
-lifecycle!(SoundEffectComponent);
-lifecycle!(MusicComponent);
-
-impl WorldActor for ImpactSoundComponent {
-    fn enabled(&self) -> bool {
-        self.enabled
-    }
-}
-
-/// The [`strikes::HIT`]s of an Impact Sound component's object.
-pub fn struck(
-    _: &mut World,
-    cx: &mut ActorCx<'_>,
-    instance: Entity,
-    name: &str,
-    fields: &[DynValue],
-) {
-    if !cx.kind().is_playing() {
-        return;
-    }
-    match Struck::read(instance, cx, fields) {
-        Some(struck) => AudioSession::of(cx.session()).struck.push(struck),
-        None => tracing::warn!(event = name, "audio: a hit with unexpected fields"),
-    }
-}
-
-impl WorldActor for FootstepComponent {
-    fn enabled(&self) -> bool {
-        self.enabled
-    }
-
-    fn begin_play(_: &mut World, cx: &mut ActorCx<'_>, instance: Entity) {
-        if cx.kind().is_playing() {
-            AudioSession::of(cx.session()).walkers.add(instance);
-        }
-    }
-
-    fn end_play(_: &mut World, cx: &mut ActorCx<'_>) {
-        let instance = cx.instance;
-        if let (Some(session), Some(instance)) =
-            (cx.session().resource_mut::<AudioSession>(), instance)
-        {
-            session.walkers.remove(instance);
-        }
+        session.ended.push(instance);
     }
 }
 
@@ -901,13 +831,20 @@ pub fn update(ctx: &mut SystemContext<'_>) {
     }
     let requests = take_requests(ctx.world);
     let scope = ctx.runtime.scope_mut();
-    if scope.resource::<AudioSession>().is_none() && requests.is_empty() {
+    let listener = scope.resource::<ViewPose>().copied();
+    let listener = listener.as_ref();
+    let is_near = |at: DVec3, within: f32| {
+        listener.is_none_or(|listener| distance(listener, at.to_array()) <= within)
+    };
+    let moves = scope.resource_mut::<Moves>();
+    let moved = moves.map(|moves| moves.take(ctx.world, &requests, ctx.delta_seconds, is_near));
+    let moved = moved.unwrap_or_default();
+    let is_quiet = requests.is_empty() && moved.is_empty();
+    if scope.resource::<AudioSession>().is_none() && is_quiet {
         return;
     }
     profiling::profile_scope!("Audio::Update");
-    let listener = scope.resource::<ViewPose>().copied();
-    let listener = listener.as_ref();
-    AudioSession::of(scope).tick(ctx.world, requests, listener, ctx.delta_seconds);
+    AudioSession::of(scope).tick(ctx.world, requests, moved, listener);
 }
 
 #[cfg(test)]
@@ -923,9 +860,6 @@ mod tests {
     use crate::live::State;
     use crate::mixer::MixerFile;
     use crate::recorded::Bank;
-
-    /// Seconds of the game in a tick.
-    const TICK: f32 = 1.0 / 60.0;
 
     /// A world and its session, heard by the test.
     struct Game {
@@ -975,8 +909,12 @@ mod tests {
         /// One tick, and a little of what is heard.
         fn tick(&mut self) -> Vec<[f32; 2]> {
             let requests = take_requests(&mut self.world);
-            self.session
-                .tick(&mut self.world, requests, Some(&self.listener), TICK);
+            self.session.tick(
+                &mut self.world,
+                requests,
+                Moved::default(),
+                Some(&self.listener),
+            );
             let mut heard = vec![[0.0; 2]; 4 * BLOCK];
             self.session.engine.render(&mut heard);
             heard

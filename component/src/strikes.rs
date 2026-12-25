@@ -1,47 +1,29 @@
 //! What is heard when things hit each other: the hits that the objects of
-//! Impact Sound components heard, and which of them are played.
+//! Impact Sound components heard, how far each carries, and which of them are
+//! played.
 
 use glam::DVec3;
-use physics_api::world::Physics;
 use pulsar_component_lifecycle::ActorCx;
 use pulsar_events::gamma::DynValue;
 use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Entity, World};
-use pulsar_world_registry::ViewPose;
 
-use crate::asset::Asset;
-use crate::component::{ImpactSoundComponent, Place, Sound};
-use crate::graph::{self, Parameters, Value};
-use crate::music::Time;
-use crate::recorded::Bank;
-use crate::spatial::distance;
+use crate::component::ImpactSoundComponent;
 use crate::surface::Surface;
 
 /// The event it listens to.
 pub const HIT: &str = "Hit";
-/// Hits that are played in one tick: those that are heard best. When a wall
-/// falls over nobody counts its bricks.
-const MOST: usize = 8;
-/// Metres a second at which a recording is as loud as it is.
+/// Metres a second at which a hit is as loud as they get.
 const FULL: f32 = 5.0;
-/// Each time it is played so much higher or lower, at most.
-const PITCH: f32 = 0.05;
-/// Metres from side to side of what the recordings are of, about. What is
-/// larger sounds lower.
-const SIZE: f32 = 0.4;
-/// How loud the other thing is next to the one that has the component, and how
-/// much lower than it was recorded: hard ground, and ground that gives way.
-const HARD: (f32, f32) = (0.45, 1.0);
-const LOOSE: (f32, f32) = (0.8, 0.85);
 
 /// One object that hit another.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Struck {
     /// The Impact Sound component.
-    instance: Entity,
+    pub instance: Entity,
     /// Its object and the other one.
-    objects: [Entity; 2],
-    point: DVec3,
+    pub objects: [Entity; 2],
+    pub point: DVec3,
     /// Metres a second.
     speed: f32,
     /// What their physics materials say.
@@ -77,119 +59,167 @@ impl Struck {
             surfaces: [surface, other_surface].map(|name| Surface::named(name)),
         })
     }
-}
 
-/// What `object` is made of: what its Impact Sound component says, or else
-/// its physics material.
-pub fn surface_of(world: &World, object: Entity, material: Surface) -> Surface {
-    let said = attachments::enabled_components_of::<ImpactSoundComponent>(world, object);
-    let said = said.into_iter().map(|(_, impact)| impact.surface);
-    let mut said = said.filter(|surface| *surface != Surface::Default);
-    said.next().unwrap_or(material)
-}
-
-/// Metres from side to side of `object`, on average. Where no simulation
-/// tells, it is as large as what was recorded.
-fn size(physics: Option<&dyn Physics>, object: Entity) -> f32 {
-    let bulk = physics.and_then(|physics| physics.bulk(object));
-    bulk.map_or(SIZE, |bulk| bulk.size.abs().element_product().cbrt())
-}
-
-/// How much higher or lower a thing of `size` sounds than what was recorded.
-fn pitch(size: f32) -> f32 {
-    (SIZE / size.max(0.01)).powf(0.35).clamp(0.6, 1.6)
-}
-
-/// The sounds of those of `struck` that are heard best from `listener`.
-///
-/// Each component plays its own object. What that hits is heard too: from its
-/// own component when it has one, or else from here.
-pub fn sounds(
-    world: &World,
-    struck: Vec<Struck>,
-    listener: Option<&ViewPose>,
-    dice: &mut impl FnMut() -> u64,
-) -> Vec<Sound> {
-    let mut heard: Vec<(f32, Struck, &ImpactSoundComponent)> = struck
-        .into_iter()
-        .filter_map(|struck| {
-            let impact = world.get::<ImpactSoundComponent>(struck.instance)?;
-            let far = listener.map_or(0.0, |l| distance(l, struck.point.to_array()));
-            let is_heard = impact.enabled
-                && struck.speed >= impact.min_speed
-                && far < impact.max_distance
-                && attachments::is_enabled(world, struck.instance);
-            let near = impact.min_distance.max(0.01) / far.max(impact.min_distance.max(0.01));
-            is_heard.then_some((struck.speed * impact.volume * near, struck, impact))
-        })
-        .collect();
-    heard.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let physics = physics_api::world::of(world);
-    let mut sounds = Vec::new();
-    for (_, struck, impact) in heard.into_iter().take(MOST) {
-        let volume = impact.volume * (struck.speed / FULL).powf(0.7).min(1.0);
-        let [object, other] = struck.objects;
-        let surface = |n: usize| surface_of(world, struck.objects[n], struck.surfaces[n]);
-        let mut parameters = Parameters::new();
-        // What is played: how loud, and how much higher or lower.
-        let mut parts: Vec<(Asset, f32, f32)> = Vec::new();
-        if impact.sound_asset.is_empty() {
-            let [own, met] = [0, 1].map(|n| Bank::hit(surface(n)));
-            let pitch = pitch(size(physics, object));
-            parts.push((Asset::Own(own.take(None, dice())), volume, pitch));
-            let speaks = attachments::enabled_components_of::<ImpactSoundComponent>(world, other);
-            let speaks = speaks.into_iter().any(|(_, impact)| impact.enabled);
-            if met != own && !speaks {
-                // The ground sounds lower the larger what falls on it is.
-                let (part, lower) = if met.is_hit() { HARD } else { LOOSE };
-                let asset = Asset::Own(met.take(None, dice()));
-                parts.push((asset, volume * part, pitch.sqrt() * lower));
-            }
-        } else {
-            let text = |n: usize| Value::Text(surface(n).name().to_owned());
-            parameters.extend([
-                (graph::SURFACE.to_owned(), text(0)),
-                (graph::OTHER_SURFACE.to_owned(), text(1)),
-                (graph::SPEED.to_owned(), Value::Number(struck.speed)),
-                (graph::SIZE.to_owned(), Value::Number(size(physics, object))),
-            ]);
-            parts.push((impact.sound_asset.0.as_str().into(), volume, 1.0));
-        }
-        for (asset, volume, pitch) in parts {
-            let off = (dice() % 1000) as f32 / 500.0 - 1.0;
-            sounds.push(Sound {
-                asset,
-                channel: 0,
-                volume,
-                pitch: pitch * (1.0 + PITCH * off),
-                priority: impact.priority,
-                looping: false,
-                fade_in: 0.0,
-                place: Place::Point {
-                    position: struck.point.to_array(),
-                    min_distance: impact.min_distance,
-                    max_distance: impact.max_distance,
-                    ignores_walls: false,
-                },
-                bus: impact.bus.0.clone(),
-                parameters: parameters.clone(),
-                on: Time::Now,
-            });
-        }
+    /// Its component, while a hit so hard is heard at all.
+    pub fn heard<'w>(&self, world: &'w World) -> Option<&'w ImpactSoundComponent> {
+        let impact = world.get::<ImpactSoundComponent>(self.instance)?;
+        let is_heard = impact.enabled
+            && self.speed >= impact.min_speed
+            && attachments::is_enabled(world, self.instance);
+        is_heard.then_some(impact)
     }
-    sounds
+
+    /// How loud it is, of 1.
+    pub fn force(&self) -> f32 {
+        (self.speed / FULL).powf(0.7).min(1.0)
+    }
 }
 
-#[cfg(test)]
+/// How the hits that the player hears are played.
+#[cfg(feature = "playback")]
+pub mod played {
+    use physics_api::world::Physics;
+    use pulsar_scene_model::attachments;
+    use pulsar_scenedb::{Entity, World};
+    use pulsar_world_registry::ViewPose;
+
+    use super::Struck;
+    use crate::asset::Asset;
+    use crate::component::{ImpactSoundComponent, Place, Sound};
+    use crate::graph::{self, Parameters, Value};
+    use crate::music::Time;
+    use crate::recorded::Bank;
+    use crate::spatial::distance;
+    use crate::surface::Surface;
+
+    /// Hits that are played in one tick: those that are heard best. When a wall
+    /// falls over nobody counts its bricks.
+    pub const MOST: usize = 8;
+    /// Each time it is played so much higher or lower, at most.
+    const PITCH: f32 = 0.05;
+    /// Metres from side to side of what the recordings are of, about. What is
+    /// larger sounds lower.
+    pub const SIZE: f32 = 0.4;
+    /// How loud the other thing is next to the one that has the component, and
+    /// how much lower than it was recorded: hard ground, and ground that gives
+    /// way.
+    const HARD: (f32, f32) = (0.45, 1.0);
+    const LOOSE: (f32, f32) = (0.8, 0.85);
+
+    /// What `object` is made of: what its Impact Sound component says, or else
+    /// its physics material.
+    pub fn surface_of(world: &World, object: Entity, material: Surface) -> Surface {
+        let said = attachments::enabled_components_of::<ImpactSoundComponent>(world, object);
+        let said = said.into_iter().map(|(_, impact)| impact.surface);
+        let mut said = said.filter(|surface| *surface != Surface::Default);
+        said.next().unwrap_or(material)
+    }
+
+    /// Metres from side to side of `object`, on average. Where no simulation
+    /// tells, it is as large as what was recorded.
+    fn size(physics: Option<&dyn Physics>, object: Entity) -> f32 {
+        let bulk = physics.and_then(|physics| physics.bulk(object));
+        bulk.map_or(SIZE, |bulk| bulk.size.abs().element_product().cbrt())
+    }
+
+    /// How much higher or lower a thing of `size` sounds than what was recorded.
+    pub fn pitch(size: f32) -> f32 {
+        (SIZE / size.max(0.01)).powf(0.35).clamp(0.6, 1.6)
+    }
+
+    /// The sounds of those of `struck` that are heard best from `listener`.
+    ///
+    /// Each component plays its own object. What that hits is heard too: from its
+    /// own component when it has one, or else from here.
+    pub fn sounds(
+        world: &World,
+        struck: Vec<Struck>,
+        listener: Option<&ViewPose>,
+        dice: &mut impl FnMut() -> u64,
+    ) -> Vec<Sound> {
+        let mut heard: Vec<(f32, Struck, &ImpactSoundComponent)> = struck
+            .into_iter()
+            .filter_map(|struck| {
+                let impact = struck.heard(world)?;
+                let far = listener.map_or(0.0, |l| distance(l, struck.point.to_array()));
+                let near = impact.min_distance.max(0.01) / far.max(impact.min_distance.max(0.01));
+                let loud = struck.speed * impact.volume * near;
+                (far < impact.max_distance).then_some((loud, struck, impact))
+            })
+            .collect();
+        heard.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let physics = physics_api::world::of(world);
+        let mut sounds = Vec::new();
+        for (_, struck, impact) in heard.into_iter().take(MOST) {
+            let volume = impact.volume * struck.force();
+            let [object, other] = struck.objects;
+            let surface = |n: usize| surface_of(world, struck.objects[n], struck.surfaces[n]);
+            let mut parameters = Parameters::new();
+            // What is played: how loud, and how much higher or lower.
+            let mut parts: Vec<(Asset, f32, f32)> = Vec::new();
+            if impact.sound_asset.is_empty() {
+                let [own, met] = [0, 1].map(|n| Bank::hit(surface(n)));
+                let pitch = pitch(size(physics, object));
+                parts.push((Asset::Own(own.take(None, dice())), volume, pitch));
+                let speaks =
+                    attachments::enabled_components_of::<ImpactSoundComponent>(world, other);
+                let speaks = speaks.into_iter().any(|(_, impact)| impact.enabled);
+                if met != own && !speaks {
+                    // The ground sounds lower the larger what falls on it is.
+                    let (part, lower) = if met.is_hit() { HARD } else { LOOSE };
+                    let asset = Asset::Own(met.take(None, dice()));
+                    parts.push((asset, volume * part, pitch.sqrt() * lower));
+                }
+            } else {
+                let text = |n: usize| Value::Text(surface(n).name().to_owned());
+                parameters.extend([
+                    (graph::SURFACE.to_owned(), text(0)),
+                    (graph::OTHER_SURFACE.to_owned(), text(1)),
+                    (graph::SPEED.to_owned(), Value::Number(struck.speed)),
+                    (graph::SIZE.to_owned(), Value::Number(size(physics, object))),
+                ]);
+                parts.push((impact.sound_asset.0.as_str().into(), volume, 1.0));
+            }
+            for (asset, volume, pitch) in parts {
+                let off = (dice() % 1000) as f32 / 500.0 - 1.0;
+                sounds.push(Sound {
+                    asset,
+                    channel: 0,
+                    volume,
+                    pitch: pitch * (1.0 + PITCH * off),
+                    priority: impact.priority,
+                    looping: false,
+                    fade_in: 0.0,
+                    place: Place::Point {
+                        position: struck.point.to_array(),
+                        min_distance: impact.min_distance,
+                        max_distance: impact.max_distance,
+                        ignores_walls: false,
+                    },
+                    bus: impact.bus.0.clone(),
+                    parameters: parameters.clone(),
+                    on: Time::Now,
+                });
+            }
+        }
+        sounds
+    }
+}
+
+#[cfg(all(test, feature = "playback"))]
 mod tests {
     use std::sync::Arc;
 
     use physics_api::world::PhysicsHere;
     use pulsar_scene_model::attachments::NewInstance;
 
+    use super::played::{MOST, SIZE, pitch, sounds};
     use super::*;
+    use crate::asset::Asset;
     use crate::component::IMPACT_SOUND_CLASS_NAME;
-    use crate::steps::tests::Level;
+    use crate::component::Sound;
+    use crate::moves::tests::Level;
+    use crate::recorded::Bank;
 
     struct Yard {
         world: World,

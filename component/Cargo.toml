@@ -17,8 +17,6 @@ playback = [
     "dep:quasar-audio",
     "dep:cpal",
     "dep:windows",
-    "dep:pulsar_component_lifecycle",
-    "dep:physics_api",
 ]
 # The rendering half: the rows, the passes and their settings. A dedicated
 # server builds the components without it.
@@ -41,10 +39,10 @@ pulsar_reflection = { workspace = true }
 pulsar_scenedb = { workspace = true }
 pulsar_world_registry = { workspace = true }
 # The classes' begin, change and end.
-pulsar_component_lifecycle = { workspace = true, optional = true }
+pulsar_component_lifecycle = { workspace = true }
 pulsar_scene_model = { workspace = true }
 # What hits what, how large it is, and what a foot stands on.
-physics_api = { workspace = true, optional = true }
+physics_api = { workspace = true }
 # The events of a component's music.
 pulsar_events = { workspace = true }
 # The audio threads are services in the engine's thread registry.
