@@ -251,6 +251,9 @@ impl Drop for Microphone {
 struct Device {
     _stream: cpal::Stream,
     name: String,
+    /// Ends after the stream.
+    #[cfg(target_os = "ios")]
+    _recording: crate::phone::Recording,
 }
 
 /// The system's default input and its name.
@@ -263,6 +266,8 @@ fn default_device() -> Result<(cpal::Device, String), String> {
 }
 
 fn open_device(line: &impl Fn(u32) -> Line, failed: &Sender<Event>) -> Result<Device, String> {
+    #[cfg(target_os = "ios")]
+    let recording = crate::phone::Recording::begin();
     let (device, name) = default_device()?;
     let config = device
         .default_input_config()
@@ -292,6 +297,8 @@ fn open_device(line: &impl Fn(u32) -> Line, failed: &Sender<Event>) -> Result<De
     Ok(Device {
         _stream: stream,
         name,
+        #[cfg(target_os = "ios")]
+        _recording: recording,
     })
 }
 
@@ -335,6 +342,13 @@ fn device_thread(
     let mut device: Option<Device> = None;
     let mut retry = DEVICE_CHECK;
     let mut check = Instant::now();
+    #[cfg(target_os = "android")]
+    let mut players = crate::phone::Microphone::default();
+    #[cfg(target_os = "android")]
+    let mut is_allowed = |is_open: bool| is_open || players.is_allowed();
+    // Elsewhere the system asks, and gives silence until they agreed.
+    #[cfg(not(target_os = "android"))]
+    let is_allowed = |_: bool| true;
     loop {
         ctx.heartbeat();
         if !shared.is_wanted() {
@@ -342,6 +356,8 @@ fn device_thread(
                 tracing::info!("audio: the microphone is closed");
             }
             (retry, check) = (DEVICE_CHECK, Instant::now());
+        } else if Instant::now() >= check && !is_allowed(device.is_some()) {
+            check = Instant::now() + DEVICE_CHECK;
         } else if Instant::now() >= check {
             let gone = device
                 .as_ref()

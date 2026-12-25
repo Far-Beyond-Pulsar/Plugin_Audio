@@ -12,6 +12,8 @@ use engine_state::settings::{
 /// The project settings owner.
 pub const OWNER: &str = "audio";
 pub const MIXER: &str = "mixer";
+const MICROPHONE_REASON: &str = "microphone_reason";
+const THEY_HEAR_YOU: &str = "Other players hear what you say.";
 
 /// The most sounds that can be heard off the surfaces near them. A server
 /// has the settings and not the mixer, so the number is written here too.
@@ -53,9 +55,10 @@ crate::mixer::name_type! {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HeardOn {
     /// What the system says its output is; speakers where it does not say.
+    /// One that places sounds itself does.
     #[default]
     Automatic,
-    /// Two, or as many as the output has around the room.
+    /// Two, or as many as the output has around the room, or above.
     Speakers,
     Headphones,
 }
@@ -169,6 +172,16 @@ impl AudioConfig {
     }
 }
 
+/// Why players are asked for their microphone, as they are told.
+pub fn microphone_reason() -> String {
+    let own = engine_state::settings::global_config().get(NS_PROJECT, OWNER, MICROPHONE_REASON);
+    let own = own
+        .ok()
+        .and_then(|own| own.as_str().ok().map(str::to_owned));
+    let own = own.filter(|own| !own.trim().is_empty());
+    own.unwrap_or_else(|| THEY_HEAR_YOU.to_owned())
+}
+
 /// Play the project through the mixer file at `path`, project-relative.
 pub fn choose_mixer(config: &ConfigManager, path: &str) -> Result<(), String> {
     config
@@ -227,8 +240,10 @@ pub fn register(cfg: &'static ConfigManager) {
             SchemaEntry::new(
                 "On headphones, positional sources are heard all around: behind, above and below \
                  too. Speakers are two, or as many as the system has around the room (4, 5.1 or \
-                 7.1). Automatic goes by what the system says is plugged in, which only Windows \
-                 does; elsewhere it means two speakers. Set Listening On lets a player choose",
+                 7.1). Automatic goes by what the system says is plugged in, which Windows, \
+                 Android and iPhones do, and lets Windows place the sounds when the player \
+                 turned on Dolby Atmos, DTS:X or Windows Sonic there; elsewhere it means two \
+                 speakers. Set Listening On lets a player choose",
                 defaults.heard_on.name(),
             )
             .label("Listening On")
@@ -310,6 +325,20 @@ pub fn register(cfg: &'static ConfigManager) {
             .label("Clean Up Voices")
             .page("Voice Chat")
             .field_type(FieldType::Checkbox),
+        )
+        .setting(
+            MICROPHONE_REASON,
+            SchemaEntry::new(
+                "What players read when their iPhone or Mac asks them whether the game may use \
+                 their microphone. Only a game with a Voice Chat component asks",
+                THEY_HEAR_YOU,
+            )
+            .label("Reason to Ask for the Microphone")
+            .page("Voice Chat")
+            .field_type(FieldType::TextInput {
+                placeholder: Some(THEY_HEAR_YOU.to_owned()),
+                multiline: false,
+            }),
         )
         .setting(
             "max_voices",

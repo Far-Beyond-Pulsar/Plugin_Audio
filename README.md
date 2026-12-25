@@ -252,14 +252,20 @@ sides. Each ear gets a sound when it would reach it and as the head colours it o
 all around too. Music and sounds with no place in the world are played as they were made.
 
 - Project settings, page **Spatial**: `Listening On` is `Automatic`, `Speakers` or `Headphones`. Automatic goes by what
-  the system says its output is. Windows says so for headsets and most headphones; elsewhere it means speakers.
+  the system says its output is. Windows, Android and iPhones say so for headsets and most headphones; elsewhere it means
+  speakers.
 - **Set Listening On** (`audio::set_listening_on`) is for the settings of a player and wins over the project's.
   **Listening On** says what is chosen. A change is heard at once, with a fade of two hundredths of a second.
 - On two speakers sounds are placed between them. On 4, 5.1 or 7.1 speakers a sound comes from the ones next to where it
   is (the panner again), and from all of them when it is overhead. Music and sounds with no place stay on the front
   two, the echo of a room comes from all but the centre, and the bass speaker is left to the system. This is on Windows,
   which says which channel is which speaker; elsewhere the front two play.
-- A headset with a surround mode of its own should have it off: sounds would be placed twice.
+- **Home cinema.** When the player has turned on spatial sound in Windows (Dolby Atmos or DTS:X for a home cinema, a
+  soundbar or a TV; Windows Sonic, Dolby Atmos or DTS for headphones), Windows places the sounds, by itself and within
+  two seconds of the switch. Sounds overhead then come from the speakers overhead. Listening On `Headphones` does without
+  it and uses this mixer's own.
+- A headset with a surround mode of its own that Windows does not know of should have it off: sounds would be placed
+  twice.
 
 How it works:
 
@@ -268,6 +274,12 @@ How it works:
   signals of them all, so the filters cost the same for one sound or for a thousand.
 - Quasar's **`quasar/src/stage.rs`** is the one place that says what a direction becomes, on speakers or around the
   head, and what each channel of the device gets.
+- **`component/src/cinema.rs`** hands the mix to Windows as sounds in places. Not each sound of the game: a home cinema
+  takes twenty, and one that skips the buses has none of their filters and ducking. Instead the mix is played on the
+  speakers of a 9.1.6 room, the most that home cinemas commonly have, and each speaker is one sound that stands still:
+  twelve in the places every system has, and the two wides and the two overhead at the sides as sounds of their own.
+  Whatever the room has, any number of sounds are placed in it, with everything the buses do. Headphones get four more
+  below. When Windows says no, its channels are played on as before.
 - Buses hold what the speakers play until the end of the mix, so a bus's filters, compressor and volume work the same.
 - Quasar's **`quasar/head/`** is the head, a measured one: where it is from, its licence, and how close this comes to
   it.
@@ -306,6 +318,11 @@ others, and only speech is sent.
   packs on the device's. **`component/src/talk.rs`** plays the others. Both meet the network at
   `pulsar_scene_model::talk`: the game's session (`pulsar_game`, `net/voices.rs`) passes packets on and never opens one.
 - A dedicated server opens no device and has none of this but the component, which tells it who may hear whom.
+- **On phones and Macs** the player is asked for the microphone, the first time it would open. A packaged game says that
+  it uses one when any of its classes, levels or code has a Voice Chat component (`src/microphone.rs`), and Apple's
+  systems show the reason from the project settings (`Reason to Ask for the Microphone`). A player who refuses hears the
+  others and is not heard; on Android they are heard as soon as they allow it in the system's settings.
+  **`component/src/phone.rs`** does the asking.
 
 Not built: choosing the microphone in the game, and a microphone in a browser.
 

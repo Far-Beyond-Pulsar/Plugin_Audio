@@ -344,7 +344,7 @@ fn voice(batch: &mut Batch<'_>, command: PlayCommand, sound: Sound) {
 
 /// What wakes the device's thread.
 enum DeviceEvent {
-    Failed(cpal::StreamError),
+    Failed(String),
     Close,
 }
 
@@ -752,8 +752,125 @@ fn stream_thread(new: &Receiver<(Asset, StreamFeeder)>, ctx: &TaskContext) {
 
 /// An open output. Dropping it closes the device.
 struct Device {
-    _stream: cpal::Stream,
+    playing: Playing,
     name: String,
+    /// It was opened while the system was to place the sounds
+    /// ([`is_placed`]), even if it then could not.
+    is_placed: bool,
+}
+
+/// What plays the mix on an output.
+enum Playing {
+    /// A channel for each speaker.
+    Channels { _stream: cpal::Stream },
+    /// Sounds in places.
+    #[cfg(windows)]
+    Places { _cinema: Cinema },
+}
+
+/// Gives a device the mix, on its thread.
+struct Player {
+    shared: Arc<Shared>,
+    output: Output,
+}
+
+impl Player {
+    fn new(shared: &Arc<Shared>, rate: u32, channels: usize) -> Self {
+        Self {
+            shared: Arc::clone(shared),
+            output: Output::new(rate, channels),
+        }
+    }
+
+    fn fill(&mut self, out: &mut [f32]) {
+        // Taken by another thread only while a device is being replaced.
+        match self.shared.mixer.try_lock() {
+            Ok(mut mixer) => self.output.fill(&mut mixer, out),
+            Err(TryLockError::Poisoned(mixer)) => self.output.fill(&mut mixer.into_inner(), out),
+            Err(TryLockError::WouldBlock) => out.fill(0.0),
+        }
+    }
+}
+
+impl Device {
+    fn is_worn(&self) -> bool {
+        match self.playing {
+            Playing::Channels { .. } => worn::is_default_output(),
+            // The system knows, and places the sounds for it.
+            #[cfg(windows)]
+            Playing::Places { .. } => false,
+        }
+    }
+}
+
+/// The thread that plays on an output which places sounds itself.
+#[cfg(windows)]
+struct Cinema(Option<ServiceHandle<()>>);
+
+#[cfg(windows)]
+impl Cinema {
+    fn open(shared: &Arc<Shared>, failed: Sender<DeviceEvent>) -> Result<Self, String> {
+        let name = "Pulsar-Audio-Cinema";
+        let service = ServiceDescription::new("Home cinema", "audio", name, ThreadRole::Service)
+            .owner("audio_plugin")
+            .heartbeat(Duration::from_secs(30));
+        let shared = Arc::clone(shared);
+        let (open, opened) = channel();
+        let thread = editor_task_queue::spawn_service(service, move |ctx| {
+            profiling::set_thread_name(name);
+            let stream = match crate::cinema::Stream::open() {
+                Ok(stream) => stream,
+                Err(error) => {
+                    let _ = open.send(Err(error.to_string()));
+                    return;
+                }
+            };
+            let speakers = stream.speakers();
+            let mut player = Player::new(&shared, RATE, speakers.places().len());
+            shared.hear(|hearing| {
+                (hearing.is_worn, hearing.speakers) = (false, Stage::Surround(speakers));
+            });
+            let _ = open.send(Ok(()));
+            let fill = |out: &mut [f32]| {
+                profiling::profile_scope!("Audio::Mix");
+                ctx.heartbeat();
+                player.fill(out);
+            };
+            if let Err(error) = stream.play(fill, || ctx.is_cancelled()) {
+                let _ = failed.send(DeviceEvent::Failed(error.to_string()));
+            }
+        });
+        let cinema = Self(Some(thread.map_err(|error| error.to_string())?));
+        let opened = opened.recv_timeout(OPENS_WITHIN);
+        opened.map_err(|_| "it does not open".to_owned())??;
+        Ok(cinema)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Cinema {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            thread.request_stop();
+            let _ = thread.join();
+        }
+    }
+}
+
+/// How long an output that places sounds may take to open.
+#[cfg(windows)]
+const OPENS_WITHIN: Duration = Duration::from_secs(5);
+
+/// Whether the system is to place the sounds: the default output does so, and
+/// nobody asked for this mixer's own headphones.
+fn is_placed(shared: &Shared) -> bool {
+    #[cfg(windows)]
+    return lock(&shared.hearing).heard_on != HeardOn::Headphones && crate::cinema::is_on();
+    #[cfg(not(windows))]
+    {
+        let _ = shared;
+        false
+    }
 }
 
 /// The system's default output and its name.
@@ -767,6 +884,24 @@ fn default_device() -> Result<(cpal::Device, String), String> {
 
 fn open_device(shared: &Arc<Shared>, failed: &Sender<DeviceEvent>) -> Result<Device, String> {
     let (device, name) = default_device()?;
+    let is_placed = is_placed(shared);
+    #[cfg(windows)]
+    if is_placed {
+        match Cinema::open(shared, failed.clone()) {
+            Ok(_cinema) => {
+                tracing::info!("audio: playing on '{name}', which places the sounds");
+                let playing = Playing::Places { _cinema };
+                return Ok(Device {
+                    playing,
+                    name,
+                    is_placed,
+                });
+            }
+            Err(error) => {
+                tracing::warn!("audio: '{name}' does not place sounds, only its channels: {error}");
+            }
+        }
+    }
     let config = device
         .default_output_config()
         .map_err(|error| error.to_string())?;
@@ -795,8 +930,9 @@ fn open_device(shared: &Arc<Shared>, failed: &Sender<DeviceEvent>) -> Result<Dev
         config.sample_rate().0
     );
     Ok(Device {
-        _stream: stream,
+        playing: Playing::Channels { _stream: stream },
         name,
+        is_placed,
     })
 }
 
@@ -821,29 +957,22 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
     failed: Sender<DeviceEvent>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError> {
     let channels = usize::from(config.channels.max(1));
-    let mut output = Output::new(config.sample_rate.0, channels);
-    let shared = Arc::clone(shared);
+    let mut player = Player::new(shared, config.sample_rate.0, channels);
     let mut mixed = vec![0.0f32; CONVERT / channels * channels];
     device.build_output_stream(
         config,
         move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
             profiling::profile_scope!("Audio::Mix");
-            // Taken by another thread only while a device is being replaced.
-            let mut mixer = match shared.mixer.try_lock() {
-                Ok(mixer) => mixer,
-                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                Err(TryLockError::WouldBlock) => return out.fill(T::from_sample(0.0)),
-            };
             for piece in out.chunks_mut(mixed.len().max(1)) {
                 let mixed = &mut mixed[..piece.len()];
-                output.fill(&mut mixer, mixed);
+                player.fill(mixed);
                 for (out, sample) in piece.iter_mut().zip(mixed) {
                     *out = T::from_sample(*sample);
                 }
             }
         },
         move |error| {
-            let _ = failed.send(DeviceEvent::Failed(error));
+            let _ = failed.send(DeviceEvent::Failed(error.to_string()));
         },
         None,
     )
@@ -864,12 +993,19 @@ fn device_thread(
     loop {
         ctx.heartbeat();
         if shared.listening == Listening::Device && Instant::now() >= check {
-            let gone = device
-                .as_ref()
-                .is_some_and(|open| default_device().is_ok_and(|(_, name)| name != open.name));
+            let gone = device.as_ref().is_some_and(|open| {
+                default_device().is_ok_and(|(_, name)| name != open.name)
+                    || is_placed(shared) != open.is_placed
+            });
             if gone {
                 tracing::info!("audio: the system's output changed");
                 device = None;
+            }
+            // A phone's output stays the same one as headphones go in.
+            if let Some(is_worn) = device.as_ref().map(Device::is_worn)
+                && is_worn != lock(&shared.hearing).is_worn
+            {
+                shared.hear(|hearing| hearing.is_worn = is_worn);
             }
             if device.is_none() {
                 match open_device(shared, failed) {

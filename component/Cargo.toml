@@ -18,6 +18,9 @@ playback = [
     "dep:quasar-voice",
     "dep:cpal",
     "dep:windows",
+    "dep:jni",
+    "dep:ndk-context",
+    "dep:objc2-avf-audio",
 ]
 # The rendering half: the rows, the passes and their settings. A dedicated
 # server builds the components without it.
@@ -87,11 +90,28 @@ toml = { workspace = true }
 # Whether the output is worn on the head: `cpal` does not say.
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
     "Win32_Media_Audio",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_Shell_PropertiesSystem",
+] }
+
+# Asking for the microphone, and whether the output is worn on the head.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.21", optional = true }
+ndk-context = { version = "0.1", optional = true }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2-avf-audio = { version = "0.3", optional = true, default-features = false, features = [
+    "std",
+    "AVAudioSession",
+    "AVAudioSessionRoute",
+    "AVAudioSessionTypes",
 ] }
 
 [dev-dependencies]
