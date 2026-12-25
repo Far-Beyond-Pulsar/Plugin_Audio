@@ -9,27 +9,32 @@
 //! The components' lifecycle says which sources began, changed or ended, so a
 //! tick costs what is playing, not what the level holds.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
 use glam::DVec3;
+use pulsar_class::replication::local_player;
 use pulsar_component_lifecycle::ActorCx;
 use pulsar_events::gamma::DynValue;
-use pulsar_scene_model::attachments;
+use pulsar_scene_model::{attachments, talk};
 use pulsar_scenedb::{Entity, World};
 use pulsar_settings::project::Watch;
 use pulsar_world_registry::{
     SessionKind, SessionScope, SystemContext, ViewPose, queue_component_event,
 };
 use quasar_audio::mixer::INAUDIBLE;
-use quasar_audio::{Air, LATEST, MOST_THROWN, MixerStats, Placed, Stage, Thrown, VoiceControl};
+use quasar_audio::{
+    Air, LATEST, MOST_THROWN, MixerStats, Placed, Stage, Start, Thrown, Voice, VoiceControl,
+};
+use quasar_voice::Opens;
 
 use crate::component::*;
 use crate::cue::{self, Cue, roll};
 use crate::engine::{AudioEngine, Listening, PlayCommand};
 use crate::graph::{self, Parameters, Value};
 use crate::live::{self, LiveSession, PlayingSound, Snapshot};
+use crate::microphone::{Microphone, Wants};
 use crate::mixing::Mixing;
 use crate::moves::{Moved, Moves};
 use crate::music::Time;
@@ -37,6 +42,7 @@ use crate::recorded::Recording;
 use crate::settings::{AudioConfig, HeardOn};
 use crate::space::{self, Space, Walls, Way};
 use crate::spatial::{distance, placed, zone_level};
+use crate::talk::played::{Talkers, own_voice};
 use crate::{steps, strikes};
 
 struct Playing {
@@ -81,6 +87,10 @@ struct AudioSession {
     changed: Vec<Entity>,
     /// Sources that ended since the last tick.
     ended: Vec<Entity>,
+    /// The other players who talk, and the microphone of the one here, once
+    /// they can.
+    talkers: Talkers,
+    microphone: Option<Microphone>,
     /// The last step of each Footstep component.
     trod: HashMap<Entity, Recording>,
     /// What scripts told all sounds.
@@ -158,6 +168,8 @@ const ECHO: f32 = 0.7;
 /// Seconds in which one place's echo turns into the next one's.
 const NEXT_PLACE: f32 = 0.3;
 
+/// Seconds in which a voice that is cut off fades.
+const NO_CLICK: f32 = 0.05;
 /// How much of the echo stays when all of it could be the nearest walls'.
 const REST_OF_ECHO: f32 = 0.5;
 /// How much louder another sound has to be to have its walls heard instead.
@@ -324,6 +336,8 @@ impl AudioSession {
             started: HashSet::new(),
             changed: Vec::new(),
             ended: Vec::new(),
+            talkers: Talkers::default(),
+            microphone: None,
             trod: HashMap::new(),
             parameters: Parameters::new(),
             told: HashMap::new(),
@@ -366,6 +380,8 @@ impl AudioSession {
             self.take_request(request, listener);
         }
         self.take_moves(world, moved, listener);
+        self.take_voices(world, listener, seconds);
+        self.send_voice(world);
         let ended = self.follow(world, listener, seconds);
         self.tell_beats(world);
         let starting = std::mem::take(&mut self.starting);
@@ -428,6 +444,10 @@ impl AudioSession {
                 channel: sound.channel,
                 object: match playing.player {
                     Player::Component(instance) => name_of(world, instance),
+                    Player::Talker(player) => {
+                        let character = self.talkers.character(player);
+                        character.and_then(|character| name_of(world, character))
+                    }
                     Player::Handle(_) | Player::Nobody => None,
                 },
                 bus: sound.bus.clone(),
@@ -534,11 +554,16 @@ impl AudioSession {
         {
             sound.parameters.clone_from(told);
         }
+        let cue = Cue::new(sound.asset.clone(), sound.looping, sound.fade_in, sound.on);
+        self.begin(player, sound, cue, listener);
+    }
+
+    fn begin(&mut self, player: Player, sound: Sound, cue: Cue, listener: Option<&ViewPose>) {
         self.last_id += 1;
         let playing = Playing {
             id: self.last_id,
             player,
-            cue: Cue::new(sound.asset.clone(), sound.looping, sound.fade_in, sound.on),
+            cue,
             bus: self.mixing.id(&sound.bus),
             sound,
             way: Way::default(),
@@ -584,6 +609,74 @@ impl AudioSession {
         for sound in sounds {
             self.start(Player::Nobody, sound, listener);
         }
+    }
+
+    /// Play what the other players said since the last tick, each from where
+    /// they are now.
+    fn take_voices(&mut self, world: &mut World, listener: Option<&ViewPose>, seconds: f32) {
+        let heard = talk::take_heard(world);
+        if self.listening == Listening::Nobody {
+            return;
+        }
+        let silenced = wanted(world).map(|wanted| wanted.silenced.clone());
+        let silenced = silenced.unwrap_or_default();
+        for (player, hearing) in self.talkers.take(heard, &silenced) {
+            let sound = self.talkers.sound(world, player, listener);
+            let control = VoiceControl::new(Placed::default(), 1.0, sound.priority);
+            let cue = Cue::live(sound.asset.clone(), Arc::clone(&control));
+            // It is placed before it plays.
+            self.begin(Player::Talker(player), sound, cue, listener);
+            let start = Start {
+                mono: true,
+                ..Start::default()
+            };
+            let live = quasar_audio::Sound::live(hearing);
+            self.engine.mixer().play(Voice::new(control, live, start));
+        }
+        for playing in &mut self.playing {
+            let Player::Talker(player) = playing.player else {
+                continue;
+            };
+            if self.talkers.go_on(player, seconds, &silenced) {
+                let sound = self.talkers.sound(world, player, listener);
+                playing.bus = self.mixing.id(&sound.bus);
+                playing.sound = sound;
+            } else {
+                playing.cue.stop(NO_CLICK);
+            }
+        }
+    }
+
+    /// Send what the player here says, and tell who talks.
+    fn send_voice(&mut self, world: &mut World) {
+        let wanted = wanted(world);
+        let (pushes, is_mute) = wanted.map_or((false, false), |w| (w.talks, w.is_mute));
+        let voice = own_voice(world).filter(|_| talk::is_connected(world) && !is_mute);
+        let wants = voice.map(|voice| Wants {
+            opens: match voice.talks {
+                Talks::WhenSpeaking => Opens::WithSpeech,
+                Talks::PushToTalk if pushes => Opens::Always,
+                Talks::PushToTalk => Opens::Never,
+            },
+            hears_game: self.engine.stage() != Stage::Headphones,
+            is_cleaned: self.config.clean_voices,
+        });
+        if self.microphone.is_none() && wants.is_some() && self.listening != Listening::Nobody {
+            self.microphone = Some(Microphone::new(self.engine.mixer().clone()));
+        }
+        let mut talking: BTreeMap<_, _> = self.talkers.talking().collect();
+        if let Some(microphone) = &mut self.microphone {
+            microphone.want(wants);
+            if self.listening == Listening::Device {
+                microphone.listen();
+            }
+            for packet in microphone.take() {
+                talk::say(world, packet);
+            }
+            let level = microphone.talking();
+            talking.extend(level.map(|level| (local_player(world), level)));
+        }
+        set_talking(world, talking);
     }
 
     fn stop(&mut self, player: Player, fade: f32) {
@@ -733,7 +826,7 @@ impl AudioSession {
         let over = self.playing.extract_if(.., |playing| playing.cue.is_over());
         over.filter_map(|playing| match playing.player {
             Player::Handle(handle) => Some(handle),
-            Player::Component(_) | Player::Nobody => None,
+            Player::Component(_) | Player::Talker(_) | Player::Nobody => None,
         })
         .collect()
     }
@@ -766,15 +859,19 @@ pub(crate) fn ended(cx: &mut ActorCx<'_>, instance: Entity) {
 /// The game left a level for another one, with the level's objects gone: what
 /// they were playing stops (one-shots included), and so does what scripts
 /// started by a function. What was asked for is dropped with them, and the
-/// saved mixes it switched on are off: no level begins behind a pause menu.
+/// saved mixes it switched on are off: no level begins behind a pause menu,
+/// or with a microphone that is still held open.
 /// Sounds of objects that persist (the game instance's) play on.
 pub fn level_ended(world: &mut World, scope: &mut SessionScope) {
-    if wanted(world).is_some_and(|wanted| !wanted.mixes.is_empty()) {
-        want(world, |wanted| wanted.mixes.clear());
+    if wanted(world).is_some_and(|wanted| !wanted.mixes.is_empty() || wanted.talks) {
+        want(world, |wanted| {
+            wanted.mixes.clear();
+            wanted.talks = false;
+        });
     }
     let gone = |world: &World, player: Player| match player {
         Player::Component(instance) => !world.is_alive(instance),
-        Player::Handle(_) | Player::Nobody => true,
+        Player::Handle(_) | Player::Talker(_) | Player::Nobody => true,
     };
     let mut never_started = Vec::new();
     for request in take_requests(world) {
@@ -796,6 +893,7 @@ pub fn level_ended(world: &mut World, scope: &mut SessionScope) {
         return;
     };
     session.take_ended();
+    session.talkers.forget();
     for playing in &mut session.playing {
         if gone(world, playing.player) {
             playing.cue.stop(0.0);
@@ -950,7 +1048,8 @@ mod tests {
             position: [f64::from(n) * 10.0, 0.0, 0.0],
             min_distance: 2.0,
             max_distance: 60.0,
-            ignores_walls: false,
+            // The level is read on a thread, which the test does not wait for.
+            ignores_walls: true,
         };
         let loops: Vec<i64> = (0..200)
             .map(|n| game.play(&asset, 1.0, true, place(n)))
@@ -1684,7 +1783,8 @@ mod tests {
                 position: [2.0, 0.0, 0.0],
                 min_distance: 2.0,
                 max_distance: 25.0,
-                ignores_walls: false,
+                // The level is read on a thread, which the test does not wait for.
+                ignores_walls: true,
             },
             bus: crate::mixer::EFFECTS.to_owned(),
             parameters: Parameters::new(),
@@ -1703,5 +1803,146 @@ mod tests {
             loudest[1] > 0.05 && loudest[0] < 0.1 * loudest[1],
             "{loudest:?}"
         );
+    }
+
+    /// What a held key sends of a tone from the packet `number` on, 20 ms in
+    /// each.
+    fn said(number: u32, seconds: f32) -> Vec<Vec<u8>> {
+        let mut talker = quasar_voice::Talker::new(quasar_audio::RATE);
+        talker.go_on_at(number);
+        talker.set_opens(Opens::Always);
+        talker.set_clean(quasar_voice::Clean {
+            echo: false,
+            noise: false,
+            loudness: false,
+        });
+        let mut packets = Vec::new();
+        talker.say(&hum(seconds), |packet| packets.push(packet.to_vec()));
+        packets
+    }
+
+    fn hum(seconds: f32) -> Vec<f32> {
+        let turn = 300.0 * std::f32::consts::TAU / quasar_audio::RATE as f32;
+        let frames = (seconds * quasar_audio::RATE as f32) as usize;
+        (0..frames).map(|n| 0.3 * (n as f32 * turn).sin()).collect()
+    }
+
+    /// The character of `player`, `x` metres to the right.
+    fn character(game: &mut Game, player: i64, x: f64) -> Entity {
+        let character = game.world.spawn();
+        let place = pulsar_scene_model::components::TransformValue {
+            position: [x, 0.0, 0.0],
+            ..Default::default()
+        };
+        let place = pulsar_scene_model::components::Transform::new(place);
+        game.world.insert(character, place);
+        pulsar_class::replication::set_owner(&mut game.world, character, Some(player));
+        let voice = VoiceChatComponent {
+            talks: Talks::PushToTalk,
+            // The level is read on a thread, which the test does not wait for.
+            ignores_walls: true,
+            ..VoiceChatComponent::default()
+        };
+        let class = attachments::NewInstance::new(crate::component::VOICE_CHAT_CLASS_NAME);
+        let instance = attachments::spawn_instance(&mut game.world, character, class);
+        game.world.insert(instance.unwrap(), voice);
+        character
+    }
+
+    /// Player 3 says the second that begins at `at`; what is heard of its last
+    /// half in each ear.
+    fn hear_her(game: &mut Game, at: u32, character: Option<Entity>, by_channel: bool) -> [f32; 2] {
+        // Packets come evenly, one for each 20 ms that are heard.
+        let step = BLOCK * 4;
+        let (mut due, mut loudest) = (0, [0.0f32; 2]);
+        let packets = said(at * 50, 1.0);
+        let count = packets.len();
+        for (n, packet) in packets.into_iter().enumerate() {
+            let heard = talk::Heard {
+                player: 3,
+                character,
+                by_channel,
+                packet,
+            };
+            talk::exchange(&mut game.world, [heard]);
+            due += quasar_voice::FRAME;
+            while due >= step {
+                due -= step;
+                for frame in game.tick() {
+                    if n > count / 2 {
+                        loudest = [0, 1].map(|ear| loudest[ear].max(frame[ear].abs()));
+                    }
+                }
+            }
+        }
+        loudest
+    }
+
+    #[test]
+    fn a_player_is_heard_from_where_they_are_or_over_their_channel() {
+        let mut game = Game::new();
+        let near = character(&mut game, 3, 4.0);
+        let [left, right] = hear_her(&mut game, 0, Some(near), false);
+        assert!(right > 0.03 && left < 0.1 * right, "{left} {right}");
+        assert_eq!(
+            talking(&game.world).map(|(player, _)| player).next(),
+            Some(3)
+        );
+        let level = talking(&game.world).next().unwrap().1;
+        assert!((0.1..0.3).contains(&level), "{level}");
+
+        // The same voice goes on, too far to be heard but for the channel.
+        let far = character(&mut game, 3, 60.0);
+        let [left, right] = hear_her(&mut game, 1, Some(far), false);
+        assert!(left.max(right) < 1e-3, "{left} {right}");
+        let [left, right] = hear_her(&mut game, 2, Some(far), true);
+        assert!(left > 0.1 && (left - right).abs() < 1e-3, "{left} {right}");
+        // One whose character is not here.
+        let [left, right] = hear_her(&mut game, 3, None, true);
+        assert!(left > 0.1 && (left - right).abs() < 1e-3, "{left} {right}");
+        let of_her = |playing: &&Playing| playing.player == Player::Talker(3);
+        assert_eq!(game.session.playing.iter().filter(of_her).count(), 1);
+
+        want(&mut game.world, |wanted| {
+            wanted.silenced.insert(3);
+        });
+        let [left, right] = hear_her(&mut game, 4, Some(near), true);
+        assert!(left.max(right) < 1e-3, "{left} {right}");
+        assert_eq!(talking(&game.world).count(), 0);
+        assert!(game.session.playing.is_empty());
+    }
+
+    #[test]
+    fn the_microphone_is_sent_while_the_key_is_held_and_somebody_can_hear_it() {
+        let mut game = Game::new();
+        character(&mut game, 0, 0.0);
+        game.tick();
+        assert!(game.session.microphone.is_none(), "nobody is connected");
+        assert!(talk::exchange(&mut game.world, []).is_empty());
+        game.tick();
+        let mut line = {
+            let microphone = game.session.microphone.as_ref();
+            microphone.expect("it is wanted").line(quasar_audio::RATE)
+        };
+        // Packets of the next 200 ms, and whether the player is seen to talk.
+        let mut sent = |game: &mut Game| {
+            game.tick();
+            line.take(&hum(0.2));
+            game.tick();
+            let packets = talk::exchange(&mut game.world, []);
+            (packets.len(), talking(&game.world).count())
+        };
+        assert_eq!(sent(&mut game), (0, 0), "the key is not held");
+        want(&mut game.world, |wanted| wanted.talks = true);
+        assert_eq!(sent(&mut game), (10, 1));
+        want(&mut game.world, |wanted| wanted.is_mute = true);
+        let (packets, talking) = sent(&mut game);
+        // The one that says it was the last.
+        assert!(packets <= 1 && talking == 0, "{packets} {talking}");
+        want(&mut game.world, |wanted| wanted.is_mute = false);
+        assert_eq!(sent(&mut game), (10, 1));
+        want(&mut game.world, |wanted| wanted.talks = false);
+        sent(&mut game);
+        assert_eq!(sent(&mut game), (0, 0));
     }
 }

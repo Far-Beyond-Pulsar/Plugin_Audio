@@ -1,4 +1,5 @@
-//! Which sound is played: a file, or a recording of the engine's own.
+//! Which sound is played: a file, a recording of the engine's own, or what a
+//! player says.
 
 use std::fmt;
 
@@ -11,6 +12,9 @@ pub enum Asset {
     File(String),
     #[cfg(feature = "playback")]
     Own(Recording),
+    /// Of the player with this number.
+    #[cfg(feature = "playback")]
+    Voice(i64),
 }
 
 impl Asset {
@@ -38,6 +42,8 @@ impl fmt::Display for Asset {
             Self::File(file) => file.fmt(f),
             #[cfg(feature = "playback")]
             Self::Own(recording) => recording.fmt(f),
+            #[cfg(feature = "playback")]
+            Self::Voice(player) => write!(f, "Voice of player {player}"),
         }
     }
 }

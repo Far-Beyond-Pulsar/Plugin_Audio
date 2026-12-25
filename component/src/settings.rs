@@ -98,6 +98,8 @@ pub struct AudioConfig {
     pub reverb: f32,
     /// The most sounds whose nearest walls are heard one by one: the loudest.
     pub reflections: usize,
+    /// Take the noise out of what players say, and make them all as loud.
+    pub clean_voices: bool,
     /// Decoded sounds kept for reuse, in bytes; sounds no voice plays are
     /// dropped first.
     pub clip_cache_bytes: usize,
@@ -114,6 +116,7 @@ impl Default for AudioConfig {
             walls: true,
             reverb: 1.0,
             reflections: 8,
+            clean_voices: true,
             clip_cache_bytes: 256 << 20,
         }
     }
@@ -157,6 +160,9 @@ impl AudioConfig {
                 .and_then(|v| v.as_float().ok())
                 .map_or(defaults.reverb, |v| v.clamp(0.0, 2.0) as f32),
             reflections: int("reflections", defaults.reflections).min(MOST_REFLECTED),
+            clean_voices: get("clean_voices")
+                .and_then(|v| v.as_bool().ok())
+                .unwrap_or(defaults.clean_voices),
             clip_cache_bytes: int("clip_cache_mb", defaults.clip_cache_bytes >> 20)
                 .saturating_mul(1 << 20),
         }
@@ -294,6 +300,18 @@ pub fn register(cfg: &'static ConfigManager) {
             .validator(Validator::int_range(0, MOST_REFLECTED as i64)),
         )
         .setting(
+            "clean_voices",
+            SchemaEntry::new(
+                "Take the noise of fans, streets and keys out of what players say, and make quiet \
+                 microphones and loud ones the same loudness. The echo of the game's own sound is \
+                 always taken out, except on headphones",
+                defaults.clean_voices,
+            )
+            .label("Clean Up Voices")
+            .page("Voice Chat")
+            .field_type(FieldType::Checkbox),
+        )
+        .setting(
             "max_voices",
             SchemaEntry::new(
                 "Most sounds heard at once: the loudest, counting their priority. The others \
@@ -359,6 +377,7 @@ mod tests {
             ("walls", ConfigValue::Bool(false)),
             ("reverb", ConfigValue::Float(0.5)),
             ("reflections", ConfigValue::Int(4)),
+            ("clean_voices", ConfigValue::Bool(false)),
             ("max_voices", ConfigValue::Int(16)),
             ("clip_cache_mb", ConfigValue::Int(64)),
         ] {

@@ -576,6 +576,26 @@ impl Cue {
         Self::made(Made::Music(score))
     }
 
+    /// Sound that is made as it is heard and comes from no file, for the voice
+    /// that `control` is of.
+    pub fn live(asset: Asset, control: Arc<VoiceControl>) -> Self {
+        let part = Part {
+            control,
+            asset: asset.clone(),
+            gain: 1.0,
+            own: Tune::PLAIN,
+            looping: false,
+            pitch: 1.0,
+            channel: 0,
+            step: None,
+        };
+        Self {
+            made: Some(Made::Not),
+            act: Some(Act::Part(part)),
+            ..Self::new(asset, false, 0.0, Time::Now)
+        }
+    }
+
     fn made(made: Made) -> Self {
         Self {
             made: Some(made),
