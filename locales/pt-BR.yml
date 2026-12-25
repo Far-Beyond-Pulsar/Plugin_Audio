@@ -27,7 +27,7 @@
 "Inverse square (tighter)": "Inverso do quadrado (mais concentrado)"
 "Linear (even)": "Linear (uniforme)"
 "Listening On": "Ouvindo em"
-"On headphones, positional sources are heard all around: behind, above and below too. Speakers are two, or as many as the system has around the room (4, 5.1 or 7.1). Automatic goes by what the system says is plugged in, which only Windows does; elsewhere it means two speakers. Set Listening On lets a player choose": "Nos fones de ouvido, as fontes posicionais são ouvidas ao redor: atrás, acima e abaixo também. As caixas de som são duas, ou quantas o sistema tiver no ambiente (4, 5.1 ou 7.1). Automático segue o que o sistema diz estar conectado, o que só o Windows faz; nos demais, significa duas caixas. “Set Listening On” permite que o jogador escolha"
+"On headphones, positional sources are heard all around: behind, above and below too. Speakers are two, or as many as the system has around the room (4, 5.1 or 7.1). Automatic goes by what the system says is plugged in, which Windows, Android and iPhones do, and lets Windows place the sounds when the player turned on Dolby Atmos, DTS:X or Windows Sonic there; elsewhere it means two speakers. Set Listening On lets a player choose": "Nos fones de ouvido, as fontes posicionais são ouvidas ao redor: atrás, acima e abaixo também. As caixas de som são duas, ou quantas o sistema tiver no ambiente (4, 5.1 ou 7.1). Automático segue o que o sistema diz estar conectado, o que Windows, Android e iPhones fazem, e deixa o Windows posicionar os sons quando o jogador ativou ali o Dolby Atmos, DTS:X ou Windows Sonic; nos demais, significa duas caixas. “Set Listening On” permite que o jogador escolha"
 "Speakers": "Caixas de som"
 "Headphones": "Fones de ouvido"
 "Stereo Panning": "Panorâmica estéreo"
@@ -52,3 +52,5 @@
 # Numbered dropdown labels (%{v} is the number)
 "%{v} sounds": "%{v} sons"
 "%{v} MiB": "%{v} MiB"
+"What players read when their iPhone or Mac asks them whether the game may use their microphone. Only a game with a Voice Chat component asks": "O que os jogadores leem quando o iPhone ou Mac pergunta se o jogo pode usar o microfone deles. Só um jogo com um componente Voice Chat pergunta"
+"Reason to Ask for the Microphone": "Motivo para pedir o microfone"

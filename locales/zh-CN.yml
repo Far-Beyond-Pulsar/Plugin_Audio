@@ -27,7 +27,7 @@
 "Inverse square (tighter)": "反平方（更集中）"
 "Linear (even)": "线性（均匀）"
 "Listening On": "收听设备"
-"On headphones, positional sources are heard all around: behind, above and below too. Speakers are two, or as many as the system has around the room (4, 5.1 or 7.1). Automatic goes by what the system says is plugged in, which only Windows does; elsewhere it means two speakers. Set Listening On lets a player choose": "使用耳机时，定位声源可从四周听到，包括后方、上方和下方。扬声器为两个，或系统在房间内配备的数量（4、5.1 或 7.1）。“自动”依据系统报告的已连接设备，只有 Windows 支持；其他系统上表示两个扬声器。“Set Listening On”可让玩家自行选择"
+"On headphones, positional sources are heard all around: behind, above and below too. Speakers are two, or as many as the system has around the room (4, 5.1 or 7.1). Automatic goes by what the system says is plugged in, which Windows, Android and iPhones do, and lets Windows place the sounds when the player turned on Dolby Atmos, DTS:X or Windows Sonic there; elsewhere it means two speakers. Set Listening On lets a player choose": "使用耳机时，定位声源可从四周听到，包括后方、上方和下方。扬声器为两个，或系统在房间内配备的数量（4、5.1 或 7.1）。“自动”依据系统报告的已连接设备，Windows、Android 和 iPhone 支持；当玩家在 Windows 上开启了 Dolby Atmos、DTS:X 或 Windows Sonic 时，由 Windows 放置声音；其他系统上表示两个扬声器。“Set Listening On”可让玩家自行选择"
 "Speakers": "扬声器"
 "Headphones": "耳机"
 "Stereo Panning": "立体声声像"
@@ -52,3 +52,5 @@
 # Numbered dropdown labels (%{v} is the number)
 "%{v} sounds": "%{v} 个声音"
 "%{v} MiB": "%{v} MiB"
+"What players read when their iPhone or Mac asks them whether the game may use their microphone. Only a game with a Voice Chat component asks": "当 iPhone 或 Mac 询问玩家是否允许游戏使用麦克风时，玩家看到的文字。只有带 Voice Chat 组件的游戏才会询问"
+"Reason to Ask for the Microphone": "请求使用麦克风的理由"
