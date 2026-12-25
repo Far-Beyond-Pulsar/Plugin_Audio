@@ -27,7 +27,7 @@
 "Inverse square (tighter)": "逆二乗（より狭い）"
 "Linear (even)": "リニア（均一）"
 "Listening On": "再生機器"
-"On headphones, positional sources are heard all around: behind, above and below too. Speakers are two, or as many as the system has around the room (4, 5.1 or 7.1). Automatic goes by what the system says is plugged in, which only Windows does; elsewhere it means two speakers. Set Listening On lets a player choose": "ヘッドホンでは、定位音源が後ろや上下も含めて全方向から聞こえます。スピーカーは2台、またはシステムが室内に備える台数（4、5.1、7.1）です。「Automatic」はシステムが示す接続機器に従います。これはWindowsのみ対応で、他の環境ではスピーカー2台になります。「Set Listening On」でプレイヤーが選べます"
+"On headphones, positional sources are heard all around: behind, above and below too. Speakers are two, or as many as the system has around the room (4, 5.1 or 7.1). Automatic goes by what the system says is plugged in, which Windows, Android and iPhones do, and lets Windows place the sounds when the player turned on Dolby Atmos, DTS:X or Windows Sonic there; elsewhere it means two speakers. Set Listening On lets a player choose": "ヘッドホンでは、定位音源が後ろや上下も含めて全方向から聞こえます。スピーカーは2台、またはシステムが室内に備える台数（4、5.1、7.1）です。「Automatic」はシステムが示す接続機器に従います。これはWindows、Android、iPhoneが対応します。Windowsでプレイヤーが Dolby Atmos、DTS:X、Windows Sonic を有効にしている場合は、音の配置を Windows に任せます。他の環境ではスピーカー2台になります。「Set Listening On」でプレイヤーが選べます"
 "Speakers": "スピーカー"
 "Headphones": "ヘッドホン"
 "Stereo Panning": "ステレオパン"
@@ -52,3 +52,5 @@
 # Numbered dropdown labels (%{v} is the number)
 "%{v} sounds": "%{v} サウンド"
 "%{v} MiB": "%{v} MiB"
+"What players read when their iPhone or Mac asks them whether the game may use their microphone. Only a game with a Voice Chat component asks": "iPhoneやMacが、ゲームにマイクの使用を許可するかをプレイヤーに尋ねるときに表示される文です。Voice Chatコンポーネントを持つゲームだけが尋ねます"
+"Reason to Ask for the Microphone": "マイクの使用を求める理由"
