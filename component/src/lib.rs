@@ -18,7 +18,8 @@
 //!   sound, and how one plays ([`cue`]).
 //! - Music ([`music`]): files that say how a piece follows the game, and how
 //!   one plays, on its beat ([`score`]).
-//! - The engine ([`engine`]): the output device, loading and streaming.
+//! - The engine ([`engine`]): the output device, loading and streaming, and
+//!   which speaker each of its channels is (`channel_map`).
 //! - The project's mixer ([`mixer`]): its buses, saved mixes and ducking, a
 //!   file. What a running session makes of it is `mixing`'s.
 //! - What plays and why it is not heard ([`live`]), for the editor.
@@ -33,6 +34,8 @@
 //! (`audio_plugin`) submits the classes, the functions and the system.
 
 pub mod asset;
+#[cfg(feature = "playback")]
+mod channel_map;
 #[cfg(all(feature = "playback", windows))]
 mod cinema;
 pub mod component;

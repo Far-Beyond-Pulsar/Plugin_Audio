@@ -301,16 +301,32 @@ fn set_bus_volume() -> NativeFn {
     .attr("pin_type.bus", "BusName")
     .params(["bus", "volume"])
     .build(|host: &mut Host, bus: String, volume: f64| {
-        let volume = if volume.is_finite() {
-            volume.max(0.0) as f32
-        } else {
-            1.0
-        };
+        let volume = bus_gain(volume);
         component::want(host.world_mut()?, |wanted| {
             wanted.volumes.insert(key(&bus), volume);
         });
         Ok::<_, ScriptError>(())
     })
+}
+
+/// What a script's number is as a bus's volume: a large `f64` is infinite as
+/// an `f32`, so it is looked at after the cast.
+fn bus_gain(volume: f64) -> f32 {
+    let volume = volume as f32;
+    if volume.is_finite() {
+        volume.max(0.0)
+    } else {
+        1.0
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_bus_volume_that_is_none_leaves_the_bus() {
+    for bad in [f64::NAN, f64::INFINITY, 1e300] {
+        assert_eq!(bus_gain(bad), 1.0, "{bad}");
+    }
+    assert_eq!(bus_gain(-1.0), 0.0);
 }
 
 fn bus_volume() -> NativeFn {

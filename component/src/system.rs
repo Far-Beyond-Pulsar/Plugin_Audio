@@ -129,7 +129,7 @@ impl Playing {
         let (sound, all) = (&self.sound, with.parameters);
         let far = match (ears.listener, sound.place) {
             (Some(listener), Place::Point { position, .. } | Place::Zone { position, .. }) => {
-                distance(listener, position)
+                finite(distance(listener, position), 0.0)
             }
             _ => 0.0,
         };
@@ -143,8 +143,8 @@ impl Playing {
             starting: with.starting,
             seconds: ears.seconds,
             parameter: &parameter,
-            pitch: sound.pitch,
-            priority: sound.priority,
+            pitch: finite(sound.pitch, 1.0),
+            priority: finite(sound.priority, 0.0),
             bus: self.bus,
             channel: sound.channel,
             mono: matches!(sound.place, Place::Point { .. }),
@@ -275,20 +275,50 @@ impl Ears<'_> {
             }
         };
         for part in playing.cue.parts() {
-            let with = |placed: Placed| Placed {
-                level: placed.level * part.gain,
-                ..placed
+            let with = |placed: Placed| {
+                sane(Placed {
+                    level: placed.level * part.gain,
+                    ..placed
+                })
             };
             part.control.place(with(gain));
-            part.control.set_air(Air {
+            part.control.set_air(sane_air(Air {
                 room: air.room * part.gain,
                 ..air
-            });
+            }));
             for (at, thrown) in thrown.iter().enumerate() {
-                let placed = with(thrown.placed);
-                part.control.set_thrown(at, Thrown { placed, ..*thrown });
+                let thrown = Thrown {
+                    placed: with(thrown.placed),
+                    late: finite(thrown.late, 0.0),
+                    air: sane_air(thrown.air),
+                };
+                part.control.set_thrown(at, thrown);
             }
         }
+    }
+}
+
+// Positions, volumes and pitches come from scripts and physics. The mixer
+// ramps towards what it is told, so one number that is none could stay in it:
+// nothing of the kind is passed on.
+
+fn finite(value: f32, otherwise: f32) -> f32 {
+    if value.is_finite() { value } else { otherwise }
+}
+
+/// `placed`, silent or centred where it is not of numbers.
+fn sane(placed: Placed) -> Placed {
+    Placed {
+        level: finite(placed.level, 0.0),
+        to: placed.to.map(|side| finite(side, 0.0)),
+    }
+}
+
+fn sane_air(air: Air) -> Air {
+    Air {
+        middle: finite(air.middle, 1.0),
+        high: finite(air.high, 1.0),
+        room: finite(air.room, 0.0),
     }
 }
 
@@ -315,7 +345,7 @@ impl AudioSession {
     fn new(listening: Listening) -> Self {
         let engine = AudioEngine::start(listening);
         Self {
-            live: LiveSession::new(engine.mixer().clone()),
+            live: LiveSession::new(engine.mixer().clone(), Arc::clone(engine.output())),
             engine,
             listening,
             mixing: Mixing::new(),
@@ -484,6 +514,7 @@ impl AudioSession {
         space.take(listener.map(|listener| listener.position));
         let place = space.place();
         self.fill += (place.fill() - self.fill) * (1.0 - (-seconds / NEXT_PLACE).exp());
+        self.fill = finite(self.fill, 0.0);
         self.engine.mixer().set_room(place.decay());
     }
 
@@ -554,7 +585,12 @@ impl AudioSession {
         {
             sound.parameters.clone_from(told);
         }
-        let cue = Cue::new(sound.asset.clone(), sound.looping, sound.fade_in, sound.on);
+        let cue = Cue::new(
+            sound.asset.clone(),
+            sound.looping,
+            finite(sound.fade_in, 0.0),
+            sound.on,
+        );
         self.begin(player, sound, cue, listener);
     }
 
@@ -681,7 +717,7 @@ impl AudioSession {
 
     fn stop(&mut self, player: Player, fade: f32) {
         for playing in self.playing.iter_mut().filter(|p| p.player == player) {
-            playing.cue.stop(fade);
+            playing.cue.stop(finite(fade, 0.0));
         }
     }
 
@@ -691,6 +727,8 @@ impl AudioSession {
             self.config = AudioConfig::from_config(config);
             self.engine.set_clip_budget(self.config.clip_cache_bytes);
             self.engine.set_most_heard(self.config.max_voices);
+            self.engine
+                .set_output(self.config.speaker_layout, &self.config.channel_order);
         }
         if let Some(desk) = self.mixing.follow(&self.config.mixer) {
             self.engine.set_desk(desk);
@@ -770,6 +808,9 @@ impl AudioSession {
                 self.start(player, sound, listener);
             }
             AudioRequest::Stop { player, fade } => self.stop(player, fade),
+            // A number that is none changes nothing.
+            AudioRequest::SetVolume { volume, .. } if !volume.is_finite() => {}
+            AudioRequest::SetPitch { pitch, .. } if !pitch.is_finite() => {}
             AudioRequest::SetVolume { handle, volume } => {
                 for playing in self.of_handle(handle) {
                     playing.sound.volume = volume;
@@ -958,6 +999,21 @@ mod tests {
     use crate::live::State;
     use crate::mixer::MixerFile;
     use crate::recorded::Bank;
+
+    #[test]
+    fn nothing_that_is_not_a_number_reaches_the_mixer() {
+        let placed = sane(Placed {
+            level: f32::INFINITY,
+            to: [f32::NAN, 1.0, f32::NEG_INFINITY],
+        });
+        assert_eq!((placed.level, placed.to), (0.0, [0.0, 1.0, 0.0]));
+        let air = sane_air(Air {
+            middle: f32::NAN,
+            high: 0.5,
+            room: f32::INFINITY,
+        });
+        assert_eq!((air.middle, air.high, air.room), (1.0, 0.5, 0.0));
+    }
 
     /// A world and its session, heard by the test.
     struct Game {

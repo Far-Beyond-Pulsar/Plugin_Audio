@@ -14,6 +14,8 @@ pub const OWNER: &str = "audio";
 pub const MIXER: &str = "mixer";
 const MICROPHONE_REASON: &str = "microphone_reason";
 const THEY_HEAR_YOU: &str = "Other players hear what you say.";
+const SPEAKER_LAYOUT: &str = "speaker_layout";
+const CHANNEL_ORDER: &str = "channel_order";
 
 /// The most sounds that can be heard off the surfaces near them. A server
 /// has the settings and not the mixer, so the number is written here too.
@@ -82,6 +84,40 @@ impl HeardOn {
     }
 }
 
+/// The speakers the output is to be opened with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpeakerSetup {
+    /// What the system's output is set to. On Linux, where that is stereo on
+    /// any device, the most the device names speakers for.
+    #[default]
+    Automatic,
+    Stereo,
+    Quad,
+    Surround51,
+    Surround71,
+}
+
+impl SpeakerSetup {
+    const ALL: [(Self, &'static str, &'static str); 5] = [
+        (Self::Automatic, "automatic", "Automatic"),
+        (Self::Stereo, "stereo", "Stereo"),
+        (Self::Quad, "quad", "Four speakers"),
+        (Self::Surround51, "5.1", "5.1"),
+        (Self::Surround71, "7.1", "7.1"),
+    ];
+
+    /// How many channels it needs; `None` for [`Automatic`](Self::Automatic).
+    pub fn channels(self) -> Option<usize> {
+        match self {
+            Self::Automatic => None,
+            Self::Stereo => Some(2),
+            Self::Quad => Some(4),
+            Self::Surround51 => Some(6),
+            Self::Surround71 => Some(8),
+        }
+    }
+}
+
 /// How a session's sounds are mixed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioConfig {
@@ -92,6 +128,11 @@ pub struct AudioConfig {
     pub falloff: Falloff,
     /// What sounds are placed for, until a script says otherwise.
     pub heard_on: HeardOn,
+    /// The speakers to open the output with.
+    pub speaker_layout: SpeakerSetup,
+    /// Which speaker each channel of the output is, by name and in the
+    /// device's order; empty: what the system says.
+    pub channel_order: String,
     /// Positional sources are heard from where they are; off, they only fade
     /// with distance (mono output, or one-sided hearing).
     pub stereo_panning: bool,
@@ -115,6 +156,8 @@ impl Default for AudioConfig {
             max_voices: 64,
             falloff: Falloff::Inverse,
             heard_on: HeardOn::Automatic,
+            speaker_layout: SpeakerSetup::Automatic,
+            channel_order: String::new(),
             stereo_panning: true,
             walls: true,
             reverb: 1.0,
@@ -153,6 +196,18 @@ impl AudioConfig {
             heard_on: get("heard_on")
                 .and_then(|v| HeardOn::named(v.as_str().ok()?))
                 .unwrap_or(defaults.heard_on),
+            speaker_layout: get(SPEAKER_LAYOUT)
+                .and_then(|v| {
+                    let text = v.as_str().ok()?.to_owned();
+                    SpeakerSetup::ALL
+                        .iter()
+                        .find(|(_, value, _)| *value == text)
+                        .map(|(setup, _, _)| *setup)
+                })
+                .unwrap_or(defaults.speaker_layout),
+            channel_order: get(CHANNEL_ORDER)
+                .and_then(|v| v.as_str().ok().map(|order| order.trim().to_owned()))
+                .unwrap_or_default(),
             stereo_panning: get("stereo_panning")
                 .and_then(|v| v.as_bool().ok())
                 .unwrap_or(defaults.stereo_panning),
@@ -257,6 +312,47 @@ pub fn register(cfg: &'static ConfigManager) {
             .validator(Validator::string_one_of(
                 HeardOn::ALL.iter().map(|(_, name)| *name),
             )),
+        )
+        .setting(
+            SPEAKER_LAYOUT,
+            SchemaEntry::new(
+                "The speakers the output is opened with. Automatic takes what the system's \
+                 output is set to; on Linux, which opens stereo, it takes 7.1, 5.1 or four \
+                 where the device names those speakers. Choose one where that is wrong, such \
+                 as for a sound server that names none, or a sound card with more outputs than \
+                 speakers. One the device does not take is passed over. Headphones and an output \
+                 that places sounds itself do without",
+                "automatic",
+            )
+            .label("Speaker Layout")
+            .page("Output")
+            .field_type(FieldType::Dropdown {
+                options: SpeakerSetup::ALL
+                    .iter()
+                    .map(|(_, value, label)| DropdownOption::new(*label, *value))
+                    .collect(),
+            })
+            .validator(Validator::string_one_of(
+                SpeakerSetup::ALL.iter().map(|(_, value, _)| *value),
+            )),
+        )
+        .setting(
+            CHANNEL_ORDER,
+            SchemaEntry::new(
+                "Only where sounds come from the wrong speakers (the Audio Mixer's speaker \
+                 test tells): which speaker each channel of the output is, in the output's \
+                 order. FL FR (front), FC (centre), LFE (bass), RL RR (back), SL SR (sides), \
+                 for example FL FR RL RR FC LFE. Every speaker of the layout once, or it is \
+                 passed over. Empty: what the system says. It applies to everyone who plays \
+                 the game",
+                "",
+            )
+            .label("Channel Order")
+            .page("Output")
+            .field_type(FieldType::TextInput {
+                placeholder: Some("FL FR RL RR FC LFE".to_owned()),
+                multiline: false,
+            }),
         )
         .setting(
             "stereo_panning",
@@ -402,6 +498,8 @@ mod tests {
             (MIXER, ConfigValue::String("audio/game.mixer".into())),
             ("falloff", ConfigValue::String("linear".into())),
             ("heard_on", ConfigValue::String("Headphones".into())),
+            (SPEAKER_LAYOUT, ConfigValue::String("5.1".into())),
+            (CHANNEL_ORDER, ConfigValue::String("FR FL".into())),
             ("stereo_panning", ConfigValue::Bool(false)),
             ("walls", ConfigValue::Bool(false)),
             ("reverb", ConfigValue::Float(0.5)),

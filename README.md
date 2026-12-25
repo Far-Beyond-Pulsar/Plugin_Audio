@@ -258,12 +258,21 @@ all around too. Music and sounds with no place in the world are played as they w
   **Listening On** says what is chosen. A change is heard at once, with a fade of two hundredths of a second.
 - On two speakers sounds are placed between them. On 4, 5.1 or 7.1 speakers a sound comes from the ones next to where it
   is (the panner again), and from all of them when it is overhead. Music and sounds with no place stay on the front
-  two, the echo of a room comes from all but the centre, and the bass speaker is left to the system. This is on Windows,
-  which says which channel is which speaker; elsewhere the front two play.
+  two, the echo of a room comes from all but the centre, and the bass speaker is left to the system.
+- **Which channel is which.** Windows has one order. Linux (ALSA's channel map) and macOS (the preferred channel layout)
+  are asked; one that does not say is taken to have its audio interface's usual order, and one whose answer does not
+  fit plays on the front two. Project settings, page **Output**: `Speaker Layout` says how many speakers the output
+  is opened with (`Automatic`, `Stereo`, `Four speakers`, `5.1`, `7.1`), and `Channel Order` names the speaker of
+  each channel by hand (`FL FR RL RR FC LFE`) where the system is wrong. Linux opens stereo, so `Automatic` asks the
+  device there which speakers it names; a sound card may name more than are plugged in, and a sound server none.
+  **Speaker test** in the Audio Mixer, while the game runs, plays a tone on one speaker
+  after another. None of this has been heard on real 5.1 or 7.1 speakers on Linux or macOS.
+- The Audio Mixer also shows the **latency**: what is mixed ahead, and the device's own buffer where its stream says.
 - **Home cinema.** When the player has turned on spatial sound in Windows (Dolby Atmos or DTS:X for a home cinema, a
   soundbar or a TV; Windows Sonic, Dolby Atmos or DTS for headphones), Windows places the sounds, by itself and within
   two seconds of the switch. Sounds overhead then come from the speakers overhead. Listening On `Headphones` does without
-  it and uses this mixer's own.
+  it and uses this mixer's own. `Speaker Layout` and `Channel Order`
+  do not apply to such an output, and the mixer's latency is then only what is mixed ahead.
 - A headset with a surround mode of its own that Windows does not know of should have it off: sounds would be placed
   twice.
 

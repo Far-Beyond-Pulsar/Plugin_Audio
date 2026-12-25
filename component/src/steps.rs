@@ -117,7 +117,9 @@ impl Walker {
         step: f32,
     ) -> Option<(f32, Ground)> {
         let mut moved = at - self.at.replace(at)?;
-        if moved.length() > PUT.max(FASTEST * f64::from(seconds)) || seconds <= 0.0 {
+        // A position that is not a number counts as being put elsewhere.
+        let is_walked = moved.length() <= PUT.max(FASTEST * f64::from(seconds));
+        if !is_walked || seconds.is_nan() || seconds <= 0.0 {
             *self = Self {
                 at: Some(at),
                 ..Self::default()
@@ -429,6 +431,14 @@ mod tests {
             steps += walk.go(0.0, |_| at).len();
         }
         assert_eq!(steps, 0);
+    }
+
+    #[test]
+    fn a_position_that_is_not_a_number_is_forgotten() {
+        let mut walk = Walk::new(FootstepComponent::default());
+        walk.go(1.0, |t| [1.4 * t, 0.0, 0.0]);
+        assert!(walk.go(0.1, |_| [f64::NAN, 0.0, f64::INFINITY]).is_empty());
+        assert!(!walk.go(10.0, |t| [1.4 * t, 0.0, 0.0]).is_empty());
     }
 
     #[test]
