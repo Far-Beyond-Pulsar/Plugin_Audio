@@ -24,7 +24,7 @@ gpu = [
 # cargo build -p <this package> --release --features dll
 dll = ["editor", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
 # The editor's registrations. A game links the root without it.
-editor = ["gpu", "playback", "audio_component/editor", "dep:audio_editor", "dep:plugin_manager", "dep:ui", "dep:ui_shell"]
+editor = ["gpu", "playback", "audio_component/editor", "dep:audio_editor", "dep:plugin_manager", "dep:ui", "dep:ui_shell", "dep:engine_fs", "dep:pulsar_platforms"]
 
 [dependencies]
 # The plugin library's editor plugin entry point (feature `dll`).
@@ -38,6 +38,9 @@ audio_editor = { workspace = true, optional = true }
 plugin_manager = { workspace = true, optional = true }
 ui = { workspace = true, optional = true }
 ui_shell = { workspace = true, optional = true }
+# What a game's players are asked for: their microphone.
+pulsar_platforms = { workspace = true, optional = true }
+engine_fs = { workspace = true, optional = true }
 # The `project.audio` settings' registration.
 pulsar_settings = { workspace = true }
 # The engine seams the plugin registers into.

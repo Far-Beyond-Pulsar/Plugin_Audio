@@ -1,10 +1,13 @@
 //! Whether the system's default output is worn on the head.
 
 /// `false` where the system does not say.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "android", target_os = "ios")))]
 pub fn is_default_output() -> bool {
     false
 }
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub use crate::phone::is_worn as is_default_output;
 
 /// `false` where the system does not say. For the thread that opened the
 /// output.
@@ -20,18 +23,28 @@ pub fn is_default_output() -> bool {
 /// The default output's kind, one of Windows' `EndpointFormFactor`.
 #[cfg(windows)]
 fn kind() -> windows::core::Result<u32> {
+    use windows::Win32::Media::Audio::PKEY_AudioEndpoint_FormFactor;
+    use windows::Win32::System::Com::STGM_READ;
+    // SAFETY: plain calls, with what the ones before them gave.
+    unsafe {
+        let properties = default_output()?.OpenPropertyStore(STGM_READ)?;
+        let kind = properties.GetValue(&PKEY_AudioEndpoint_FormFactor)?;
+        u32::try_from(&kind)
+    }
+}
+
+/// The system's default output.
+#[cfg(windows)]
+pub fn default_output() -> windows::core::Result<windows::Win32::Media::Audio::IMMDevice> {
     use windows::Win32::Media::Audio::{
-        IMMDeviceEnumerator, MMDeviceEnumerator, PKEY_AudioEndpoint_FormFactor, eConsole, eRender,
+        IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
     };
-    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, STGM_READ};
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
     // SAFETY: plain calls, with what the ones before them gave. `cpal`
-    // started COM on this thread to open the output, and keeps it until the
+    // started COM on the thread that opened the output, and keeps it until the
     // thread ends; where it is not started, the first call says so.
     unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
-        let properties = device.OpenPropertyStore(STGM_READ)?;
-        let kind = properties.GetValue(&PKEY_AudioEndpoint_FormFactor)?;
-        u32::try_from(&kind)
+        devices.GetDefaultAudioEndpoint(eRender, eConsole)
     }
 }

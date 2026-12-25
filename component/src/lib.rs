@@ -33,6 +33,8 @@
 //! (`audio_plugin`) submits the classes, the functions and the system.
 
 pub mod asset;
+#[cfg(all(feature = "playback", windows))]
+mod cinema;
 pub mod component;
 #[cfg(feature = "playback")]
 pub mod cue;
@@ -53,6 +55,8 @@ pub mod moves;
 pub mod music;
 pub mod natives;
 pub mod noises;
+#[cfg(all(feature = "playback", any(target_os = "android", target_os = "ios")))]
+mod phone;
 #[cfg(feature = "playback")]
 pub mod recorded;
 #[cfg(feature = "playback")]

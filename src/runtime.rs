@@ -146,6 +146,15 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         create: || std::sync::Arc::new(audio_editor::SoundProvider),
     });
 
+    // Phones and Macs ask the players of a game with voice chat.
+    #[cfg(feature = "editor")]
+    p.add(pulsar_platforms::DeviceUseRegistration {
+        origin: p.origin(),
+        name: "audio.microphone",
+        uses: pulsar_platforms::DeviceUse::Microphone,
+        reason: crate::microphone::reason,
+    });
+
     // The mixer, and what plays through it.
     #[cfg(feature = "editor")]
     p.add(ui_shell::editor_tools::EditorToolRegistration {
