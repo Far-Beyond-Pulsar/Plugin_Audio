@@ -325,8 +325,8 @@ others, and only speech is sent.
   same loudness. The game's own sound, which a microphone hears from speakers, is always taken out, but not on headphones.
 - The microphone is the system's default one, and the next one when that changes or is pulled out. A player can choose
   another by its name. While theirs is not plugged in the default one is used, and theirs again within 10 s of its
-  return. The choice holds until the game ends: a game keeps the name with its other settings and gives it back at the
-  start.
+  return. With no microphone at all, the first one plugged in is used within 10 s too. The choice holds until the game
+  ends: a game keeps the name with its other settings and gives it back at the start.
 - **Trying it.** With `Try Microphone` on, the microphone is open without a Voice Chat component, other players or a
   held key. What it takes goes the whole way a voice goes, but back to the player and to nobody else, so they hear what
   others would. `Set Microphone On` off still wins.
@@ -395,7 +395,8 @@ here.
   budget (`Pulsar-Audio-Load-n`), and longer ones a second or so ahead of what is heard (`Pulsar-Audio-Stream`), each a
   registered service. WAV, Ogg Vorbis, MP3 and FLAC, read through `virtual_fs`, so a packaged game streams from its pak.
 - **The device**: when it fails, is unplugged, or the system's default changes, the sounds move to the new one. While
-  there is none they go on in silence. A headless session opens no device.
+  there is none they go on in silence, and the first one plugged in is used within 10 s. A headless session opens no
+  device.
 - **A dedicated server** builds without the feature `playback`: the components and the `audio::` nodes are there, and
   what asks for a sound asks nobody. Characters there hear as they do everywhere.
 - **Pause**: sounds are held as the game is paused, and half a second after its ticks stop for another reason.

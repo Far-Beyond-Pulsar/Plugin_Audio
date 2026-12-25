@@ -50,8 +50,9 @@ const WHOLE_SECONDS: f64 = 10.0;
 const HOLD_AFTER: Duration = Duration::from_millis(500);
 /// How often the system's default device is looked at.
 const DEVICE_CHECK: Duration = Duration::from_secs(2);
-/// The longest wait before trying again to open a device.
-const DEVICE_RETRY: Duration = Duration::from_secs(30);
+/// The longest wait before trying again to open a device, and so before the
+/// first one that is plugged in is heard.
+const DEVICE_RETRY: Duration = Duration::from_secs(10);
 /// A stream that played this long before failing is opened again at once.
 const DEVICE_STEADY: Duration = Duration::from_secs(10);
 /// How often streams are looked at: well under what they decode ahead.
@@ -1750,7 +1751,7 @@ pub(crate) mod tests {
                 wait.as_secs()
             })
             .collect();
-        assert_eq!(waits, [0, 2, 4, 8, 16, 30, 30]);
+        assert_eq!(waits, [0, 2, 4, 8, 10, 10, 10]);
         // One that then plays steadily is opened again at once when it fails.
         reopen.opened(now);
         assert_eq!(reopen.failed(now + DEVICE_STEADY), Duration::ZERO);
