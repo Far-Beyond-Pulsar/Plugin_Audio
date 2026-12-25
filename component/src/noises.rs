@@ -412,6 +412,29 @@ mod tests {
     }
 
     #[test]
+    fn a_door_across_a_corridor_needs_no_frame() {
+        let mut level = Level::new();
+        // A corridor along z, 2 m wide.
+        level.stand(vec![
+            [[-300.0, 0.0, -300.0], [4.0, 3.0, 300.0]],
+            [[6.0, 0.0, -300.0], [300.0, 3.0, 300.0]],
+        ]);
+        let (at, ears) = ([5.0, 0.0, -6.0], [5.0, 1.6, 5.0]);
+        let open = level.heard(at, ears);
+        assert!((open.metres - open.way).abs() < 0.01, "{open:?}");
+        *level.walls.doors.lock().unwrap() = vec![Mover {
+            centre: [5.0, 1.5, 0.7].into(),
+            half: [glam::Vec3::X, glam::Vec3::Y * 1.5, glam::Vec3::Z * 0.03],
+            surface: "wood",
+        }];
+        let shut = level.heard(at, ears);
+        assert!((shut.way - open.way).abs() < 0.05, "{shut:?}, {open:?}");
+        assert!(shut.metres > 3.0 * open.metres, "{shut:?}, {open:?}");
+        level.walls.doors.lock().unwrap().clear();
+        assert_eq!(level.heard(at, ears), open);
+    }
+
+    #[test]
     fn a_noise_goes_through_a_portal_the_way_someone_who_hears_it_would_look() {
         let mut level = Level::new();
         let opening = |x: f64, turn: f64| Opening {
