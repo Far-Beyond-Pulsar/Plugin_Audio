@@ -76,6 +76,14 @@ impl Live {
     }
 }
 
+/// The speaker test ends with the panel that shows its button: when it closes,
+/// or turns to another session.
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.session.output().set_speaker_test(false);
+    }
+}
+
 pub struct MixerPanel {
     pub(super) document: Entity<Document<MixerFile>>,
     pub(super) fields: Fields,
@@ -232,6 +240,30 @@ impl MixerPanel {
             playing = stats.playing
         );
         let row = row.child(sounds.to_string());
+        let device = live.session.output();
+        let row = row.children(device.latency().map(|latency| {
+            let milliseconds = format!("{:.0}", latency.total().as_secs_f64() * 1000.0);
+            t!("Audio.Mixer.Latency", milliseconds = milliseconds).to_string()
+        }));
+        let test = if device.is_speaker_test() {
+            t!("Audio.Mixer.SpeakerTestStop")
+        } else {
+            t!("Audio.Mixer.SpeakerTest")
+        };
+        let row = row.child(
+            Button::new("mixer-speaker-test")
+                .label(test.to_string())
+                .ghost()
+                .xsmall()
+                .tooltip(t!("Audio.Mixer.SpeakerTestAbout").to_string())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(live) = &this.live {
+                        let device = live.session.output();
+                        device.set_speaker_test(!device.is_speaker_test());
+                        cx.notify();
+                    }
+                })),
+        );
         let Some(reading) = live.reading else {
             return row;
         };

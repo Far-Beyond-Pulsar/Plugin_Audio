@@ -160,13 +160,18 @@ impl Held {
         for (now, held) in values.iter_mut().zip(all) {
             let wanted = (playing.parameter)(&held.key);
             match (now, wanted.as_ref().unwrap_or(&held.value)) {
-                (Value::Number(now), Value::Number(wanted)) => {
+                // One bad number from the game would stay in the smoothed
+                // value for good: it is not taken.
+                (Value::Number(now), Value::Number(wanted)) if wanted.is_finite() => {
                     let share = if is_new || held.smooth <= 0.0 {
                         1.0
                     } else {
                         1.0 - (-playing.seconds / held.smooth).exp()
                     };
                     *now += (wanted - *now) * share;
+                    if !now.is_finite() {
+                        *now = *wanted;
+                    }
                 }
                 (Value::Text(now), Value::Text(wanted)) => {
                     if now != wanted {
@@ -1518,6 +1523,28 @@ pub(crate) mod tests {
             assert!((part.gain - gain).abs() < 0.01, "{at}: {}", part.gain);
             assert!((part.control.pitch() - pitch).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn a_number_that_is_none_is_not_taken() {
+        let mut player = Player::new();
+        let graph = json!({
+            "parameters": [{"name": "near", "value": 1.0, "smooth": 0.1}],
+            "output": {"from": "by"},
+            "nodes": {"by": {"kind": "follow", "by": "near", "from": "b", "points": [
+                {"at": 0.0, "volume": -60.0}, {"at": 1.0, "volume": 0.0},
+            ]}},
+        });
+        let mut cue = Cue::of(player.graph(2.0, graph));
+        player.tick(&mut cue);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            player.parameters.insert("near".into(), Value::Number(bad));
+            player.tick(&mut cue);
+            assert!(cue.parts()[0].gain > 0.95, "{bad}");
+        }
+        player.parameters.insert("near".into(), Value::Number(0.0));
+        (0..60).for_each(|_| _ = player.tick(&mut cue));
+        assert!(cue.parts()[0].gain < 0.01);
     }
 
     #[test]

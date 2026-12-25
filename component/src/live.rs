@@ -12,6 +12,7 @@ use pulsar_world_registry::ViewPose;
 use quasar_audio::{BusControl, MixControl, MixerHandle, MixerStats, desk};
 
 use crate::component::{Place, Sound};
+use crate::engine::OutputMonitor;
 use crate::mixing::Mixing;
 
 /// Milliseconds a session goes on telling after it was last asked.
@@ -41,6 +42,7 @@ pub fn sessions() -> Vec<Arc<LiveSession>> {
 /// A running session as the editor sees it.
 pub struct LiveSession {
     mixer: MixerHandle,
+    output: Arc<OutputMonitor>,
     asked: AtomicU64,
     told: AtomicU64,
     shown: Mutex<Arc<Snapshot>>,
@@ -100,9 +102,10 @@ pub enum State {
 }
 
 impl LiveSession {
-    pub(crate) fn new(mixer: MixerHandle) -> Arc<Self> {
+    pub(crate) fn new(mixer: MixerHandle, output: Arc<OutputMonitor>) -> Arc<Self> {
         let session = Arc::new(Self {
             mixer,
+            output,
             asked: AtomicU64::new(0),
             told: AtomicU64::new(0),
             shown: Mutex::default(),
@@ -124,6 +127,11 @@ impl LiveSession {
 
     pub fn mixer(&self) -> &MixerHandle {
         &self.mixer
+    }
+
+    /// The session's output device: its latency and the speaker test.
+    pub fn output(&self) -> &OutputMonitor {
+        &self.output
     }
 
     /// Whether it is time to [`tell`](Self::tell).

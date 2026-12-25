@@ -28,13 +28,16 @@ use quasar_audio::{
     BLOCK, Batch, Clip, Desk, Feed, Mixer, MixerHandle, MixerStats, Output, RATE, Sound,
     SoundReader, Stage, Start, StreamFeeder, StreamStep, Voice, VoiceControl, stream,
 };
+use quasar_dsp::{ChannelOrderSource, ChannelRemap, DeviceChannelOrder, MAX_AUDIO_CHANNELS};
+use quasar_dsp::{Speaker, SpeakerId};
 
 use crate::asset::Asset;
+use crate::channel_map;
 use crate::cue::{self, Graph, Loading, Read};
 use crate::graph::{self, SoundGraph};
 use crate::music::{self, Music};
 use crate::score::{self, Score};
-use crate::settings::HeardOn;
+use crate::settings::{HeardOn, SpeakerSetup};
 use crate::worn;
 
 /// Sounds that can play at once, heard or not. Each costs a few hundred
@@ -49,6 +52,8 @@ const HOLD_AFTER: Duration = Duration::from_millis(500);
 const DEVICE_CHECK: Duration = Duration::from_secs(2);
 /// The longest wait before trying again to open a device.
 const DEVICE_RETRY: Duration = Duration::from_secs(30);
+/// A stream that played this long before failing is opened again at once.
+const DEVICE_STEADY: Duration = Duration::from_secs(10);
 /// How often streams are looked at: well under what they decode ahead.
 const STREAM_CHECK: Duration = Duration::from_millis(15);
 /// A service with nothing to do still shows that it is alive.
@@ -202,6 +207,78 @@ impl Sounds {
     }
 }
 
+/// How long after it is started a sound is heard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Latency {
+    /// What is mixed and not yet given to the device ([`Output::latency`]).
+    pub mix: Duration,
+    /// From then until the device plays it, as its stream's timestamps say.
+    /// `None` where the output does not say.
+    pub device: Option<Duration>,
+}
+
+impl Latency {
+    pub fn total(&self) -> Duration {
+        self.mix + self.device.unwrap_or_default()
+    }
+}
+
+/// What the output tells of itself and is told, shared with its thread.
+pub struct OutputMonitor {
+    /// Microseconds; `NEVER` while not known.
+    mix: AtomicU64,
+    device: AtomicU64,
+    speaker_test: AtomicBool,
+}
+
+impl Default for OutputMonitor {
+    fn default() -> Self {
+        Self {
+            mix: AtomicU64::new(NEVER),
+            device: AtomicU64::new(NEVER),
+            speaker_test: AtomicBool::new(false),
+        }
+    }
+}
+
+impl OutputMonitor {
+    /// The latency of the output as it was last asked for sound. `None` while
+    /// there is none.
+    pub fn latency(&self) -> Option<Latency> {
+        let read = |micros: &AtomicU64| {
+            let micros = micros.load(Ordering::Relaxed);
+            (micros != NEVER).then(|| Duration::from_micros(micros))
+        };
+        Some(Latency {
+            mix: read(&self.mix)?,
+            device: read(&self.device),
+        })
+    }
+
+    /// Play a tone on one speaker after another, in place of the mix, to hear
+    /// whether each channel is where it belongs ([`SpeakerId`]).
+    pub fn set_speaker_test(&self, on: bool) {
+        self.speaker_test.store(on, Ordering::Relaxed);
+    }
+
+    pub fn is_speaker_test(&self) -> bool {
+        self.speaker_test.load(Ordering::Relaxed)
+    }
+
+    fn measured(&self, mix: Duration, device: Option<Duration>) {
+        let micros = |time: Duration| time.as_micros() as u64;
+        self.device
+            .store(device.map_or(NEVER, micros), Ordering::Relaxed);
+        self.mix.store(micros(mix), Ordering::Relaxed);
+    }
+
+    /// There is no output any more.
+    fn forget(&self) {
+        self.mix.store(NEVER, Ordering::Relaxed);
+        self.device.store(NEVER, Ordering::Relaxed);
+    }
+}
+
 struct Shared {
     /// The device's thread mixes with it. Others take it only while no
     /// device plays, so the device never finds it taken for long.
@@ -216,6 +293,7 @@ struct Shared {
     started: Instant,
     listening: Listening,
     hearing: Mutex<Hearing>,
+    output: Arc<OutputMonitor>,
     /// To the loaders. `None` once closing: they end.
     files: Mutex<Option<Sender<Asset>>>,
     closing: AtomicBool,
@@ -230,6 +308,58 @@ struct Hearing {
     /// The speakers the output has.
     speakers: Stage,
     stage: Stage,
+    /// The project's Speaker Layout and Channel Order.
+    setup: SpeakerSetup,
+    order: String,
+}
+
+impl Hearing {
+    /// What the output is to be opened by.
+    fn wanted(&self) -> Wanted {
+        let on_headphones = match self.heard_on {
+            HeardOn::Speakers => false,
+            HeardOn::Automatic => self.is_worn,
+            HeardOn::Headphones => true,
+        };
+        let negotiates = cfg!(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd"
+        ));
+        Wanted {
+            channels: Channels::wanted(self.setup, on_headphones, negotiates),
+            order: self.order.clone(),
+        }
+    }
+}
+
+/// What the output is opened by. When it changes, the output is opened again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Wanted {
+    channels: Channels,
+    order: String,
+}
+
+/// The channels to open the output with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Channels {
+    /// Those the system's output is set to.
+    Systems,
+    /// The most the device names speakers for, where the system's is stereo.
+    Most,
+    Exactly(usize),
+}
+
+impl Channels {
+    fn wanted(setup: SpeakerSetup, on_headphones: bool, negotiates: bool) -> Self {
+        match setup.channels() {
+            _ if on_headphones => Self::Systems,
+            Some(channels) => Self::Exactly(channels),
+            None if negotiates => Self::Most,
+            None => Self::Systems,
+        }
+    }
 }
 
 const NEVER: u64 = u64::MAX;
@@ -348,6 +478,45 @@ enum DeviceEvent {
     Close,
 }
 
+/// When a stream that failed is opened again: at once after one that played
+/// steadily, else after a wait that doubles up to [`DEVICE_RETRY`].
+#[derive(Default)]
+struct Reopen {
+    opened: Option<Instant>,
+    /// The wait after the next failure.
+    delay: Duration,
+}
+
+impl Reopen {
+    fn opened(&mut self, now: Instant) {
+        self.opened = Some(now);
+    }
+
+    /// How long to wait before opening again.
+    fn failed(&mut self, now: Instant) -> Duration {
+        let ran = self.opened.take().map(|at| now.duration_since(at));
+        if ran.is_some_and(|ran| ran >= DEVICE_STEADY) {
+            self.delay = Duration::ZERO;
+        }
+        let wait = self.delay;
+        self.delay = (wait * 2).clamp(DEVICE_CHECK, DEVICE_RETRY);
+        wait
+    }
+}
+
+/// Takes every queued event after a failure, which the one reopening answers:
+/// how many more failures there were, and whether to close.
+fn coalesce(events: &Receiver<DeviceEvent>) -> (usize, bool) {
+    let mut more = 0;
+    for event in events.try_iter() {
+        match event {
+            DeviceEvent::Failed(_) => more += 1,
+            DeviceEvent::Close => return (more, true),
+        }
+    }
+    (more, false)
+}
+
 /// A handle to a session's audio. Dropping it stops every sound.
 pub struct AudioEngine {
     shared: Arc<Shared>,
@@ -371,6 +540,7 @@ impl AudioEngine {
             started: Instant::now(),
             listening,
             hearing: Mutex::default(),
+            output: Arc::default(),
             files: Mutex::new(Some(files)),
             closing: AtomicBool::new(false),
         });
@@ -539,6 +709,14 @@ impl AudioEngine {
         self.shared.handle.set_most_heard(count);
     }
 
+    /// Open the output with the speakers and the channel order chosen. The
+    /// device's thread opens it again when they change.
+    pub fn set_output(&self, setup: SpeakerSetup, order: &str) {
+        let mut hearing = lock(&self.shared.hearing);
+        hearing.setup = setup;
+        order.clone_into(&mut hearing.order);
+    }
+
     /// Mix for what the player listens with.
     pub fn set_heard_on(&self, heard_on: HeardOn) {
         self.shared.hear(|hearing| hearing.heard_on = heard_on);
@@ -582,6 +760,17 @@ impl AudioEngine {
 
     pub fn stats(&self) -> MixerStats {
         self.shared.handle.stats()
+    }
+
+    /// How long after it is started a sound is heard on the device. `None`
+    /// while no device plays.
+    pub fn latency(&self) -> Option<Latency> {
+        self.shared.output.latency()
+    }
+
+    /// What the output tells of itself, for who outlives a borrow of this.
+    pub fn output(&self) -> &Arc<OutputMonitor> {
+        &self.shared.output
     }
 }
 
@@ -762,7 +951,11 @@ struct Device {
 /// What plays the mix on an output.
 enum Playing {
     /// A channel for each speaker.
-    Channels { _stream: cpal::Stream },
+    Channels {
+        _stream: cpal::Stream,
+        /// What it was opened by. An output that places sounds does without.
+        wanted: Wanted,
+    },
     /// Sounds in places.
     #[cfg(windows)]
     Places { _cinema: Cinema },
@@ -772,6 +965,12 @@ enum Playing {
 struct Player {
     shared: Arc<Shared>,
     output: Output,
+    rate: u32,
+    channels: usize,
+    /// The device's order, where it is not the mixer's (`output` has it too).
+    order: Option<ChannelRemap>,
+    /// The speaker test, while it runs.
+    test: Option<SpeakerId>,
 }
 
 impl Player {
@@ -779,6 +978,26 @@ impl Player {
         Self {
             shared: Arc::clone(shared),
             output: Output::new(rate, channels),
+            rate,
+            channels: channels.max(1),
+            order: None,
+            test: None,
+        }
+    }
+
+    fn set_order(&mut self, order: ChannelRemap) {
+        if self.output.set_order(order.clone()) {
+            self.order = (!order.is_identity()).then_some(order);
+        }
+    }
+
+    /// Tell the latency of what is filled next, which the device plays
+    /// `device` from now.
+    fn measure(&mut self, device: Option<Duration>) {
+        // Left as it was while a device is being replaced.
+        if let Ok(mixer) = self.shared.mixer.try_lock() {
+            let mix = self.output.latency(&mixer);
+            self.shared.output.measured(mix, device);
         }
     }
 
@@ -788,6 +1007,30 @@ impl Player {
             Ok(mut mixer) => self.output.fill(&mut mixer, out),
             Err(TryLockError::Poisoned(mixer)) => self.output.fill(&mut mixer.into_inner(), out),
             Err(TryLockError::WouldBlock) => out.fill(0.0),
+        }
+        self.identify(out);
+    }
+
+    /// While the speaker test is on, its tone in place of the mix, which goes
+    /// on unheard.
+    fn identify(&mut self, out: &mut [f32]) {
+        if !self.shared.output.is_speaker_test() {
+            self.test = None;
+            return;
+        }
+        let (rate, channels) = (self.rate, self.channels);
+        let test = self
+            .test
+            .get_or_insert_with(|| SpeakerId::new(rate, channels));
+        match &self.order {
+            None => test.fill(out),
+            Some(order) => {
+                let mut speakers = [0.0; MAX_AUDIO_CHANNELS];
+                for frame in out.chunks_exact_mut(channels) {
+                    test.fill(&mut speakers[..channels]);
+                    order.apply_frame(&speakers[..channels], frame);
+                }
+            }
         }
     }
 }
@@ -834,6 +1077,8 @@ impl Cinema {
             let fill = |out: &mut [f32]| {
                 profiling::profile_scope!("Audio::Mix");
                 ctx.heartbeat();
+                // The system does not say how far behind its speakers are.
+                player.measure(None);
                 player.fill(out);
             };
             if let Err(error) = stream.play(fill, || ctx.is_cancelled()) {
@@ -902,9 +1147,59 @@ fn open_device(shared: &Arc<Shared>, failed: &Sender<DeviceEvent>) -> Result<Dev
             }
         }
     }
-    let config = device
+    let is_worn = worn::is_default_output();
+    shared.hear(|hearing| hearing.is_worn = is_worn);
+    let wanted = lock(&shared.hearing).wanted();
+    // Asked before `cpal` holds the device: one that opens once would not say.
+    let surround = match wanted.channels {
+        Channels::Most => channel_map::surround_of_default_output(&name),
+        _ => Vec::new(),
+    };
+    let default = device
         .default_output_config()
         .map_err(|error| error.to_string())?;
+    let mut config = negotiate(&device, &name, default.clone(), wanted.channels, &surround);
+    let start = |config: &cpal::SupportedStreamConfig| {
+        start_stream(&device, &name, config, &wanted, shared, failed)
+    };
+    let stream = match start(&config) {
+        Ok(stream) => stream,
+        // A device may list a layout and still not open with it.
+        Err(error) if config != default => {
+            tracing::warn!(
+                "audio: '{name}' does not open with {} channels, opening {}: {error}",
+                config.channels(),
+                default.channels()
+            );
+            config = default;
+            start(&config)?
+        }
+        Err(error) => return Err(error),
+    };
+    tracing::info!(
+        "audio: playing on '{name}', {} channels at {} Hz",
+        config.channels(),
+        config.sample_rate().0
+    );
+    Ok(Device {
+        playing: Playing::Channels {
+            _stream: stream,
+            wanted,
+        },
+        name,
+        is_placed,
+    })
+}
+
+/// A stream that plays on `device` with `config`, already started.
+fn start_stream(
+    device: &cpal::Device,
+    name: &str,
+    config: &cpal::SupportedStreamConfig,
+    wanted: &Wanted,
+    shared: &Arc<Shared>,
+    failed: &Sender<DeviceEvent>,
+) -> Result<cpal::Stream, String> {
     use cpal::SampleFormat as Format;
     let build = match config.sample_format() {
         Format::F32 => build_stream::<f32>,
@@ -913,38 +1208,135 @@ fn open_device(shared: &Arc<Shared>, failed: &Sender<DeviceEvent>) -> Result<Dev
         Format::I16 => build_stream::<i16>,
         Format::I24 => build_stream::<cpal::I24>,
         Format::I32 => build_stream::<i32>,
+        Format::I64 => build_stream::<i64>,
         Format::U8 => build_stream::<u8>,
         Format::U16 => build_stream::<u16>,
         Format::U32 => build_stream::<u32>,
         other => return Err(format!("'{name}' takes {other} samples")),
     };
-    let stream = build(&device, &config.config(), shared, failed.clone())
+    let channels = usize::from(config.channels());
+    let reported = channel_map::of_default_output(name, channels, config.sample_rate().0);
+    let (mut speakers, order) = route(name, channels, reported.as_deref(), &wanted.order);
+    // Chosen, and the device opens more: its front two play.
+    if wanted.channels == Channels::Exactly(2) {
+        speakers = Stage::Speakers;
+    }
+    let stream = build(device, &config.config(), order, shared, failed.clone())
         .map_err(|error| error.to_string())?;
-    let is_worn = worn::is_default_output();
-    let speakers = speakers(usize::from(config.channels()));
-    shared.hear(|hearing| (hearing.is_worn, hearing.speakers) = (is_worn, speakers));
+    shared.hear(|hearing| hearing.speakers = speakers);
     stream.play().map_err(|error| error.to_string())?;
-    tracing::info!(
-        "audio: playing on '{name}', {} channels at {} Hz",
-        config.channels(),
-        config.sample_rate().0
-    );
-    Ok(Device {
-        playing: Playing::Channels { _stream: stream },
-        name,
-        is_placed,
+    Ok(stream)
+}
+
+/// The configuration to open the output with: `default`, or one with the
+/// channels wanted, at its rate and in its samples where the device has that.
+/// `surround` is what [`channel_map::surround_of_default_output`] said.
+fn negotiate(
+    device: &cpal::Device,
+    name: &str,
+    default: cpal::SupportedStreamConfig,
+    wanted: Channels,
+    surround: &[usize],
+) -> cpal::SupportedStreamConfig {
+    let counts = match wanted {
+        Channels::Systems => return default,
+        // More than stereo already is what somebody set up.
+        Channels::Most if default.channels() > 2 => return default,
+        Channels::Most => surround.to_vec(),
+        Channels::Exactly(count) if count == usize::from(default.channels()) => return default,
+        Channels::Exactly(count) => vec![count],
+    };
+    if counts.is_empty() {
+        return default;
+    }
+    let offered: Vec<cpal::SupportedStreamConfigRange> = match device.supported_output_configs() {
+        Ok(offered) => offered.collect(),
+        Err(error) => {
+            tracing::warn!("audio: '{name}' does not say what it takes: {error}");
+            return default;
+        }
+    };
+    let found = pick(&offered, &default, &counts);
+    if found.is_none() {
+        tracing::warn!(
+            "audio: '{name}' takes no {counts:?} channels, opening {}",
+            default.channels()
+        );
+    }
+    found.unwrap_or(default)
+}
+
+/// Of `offered`, one of the first of `counts` channels that there is, at the
+/// rate of `default` or else 48 kHz, preferring its sample format.
+fn pick(
+    offered: &[cpal::SupportedStreamConfigRange],
+    default: &cpal::SupportedStreamConfig,
+    counts: &[usize],
+) -> Option<cpal::SupportedStreamConfig> {
+    use cpal::SampleFormat as Format;
+    let formats = [
+        default.sample_format(),
+        Format::F32,
+        Format::I32,
+        Format::I16,
+    ];
+    let rates = [default.sample_rate(), cpal::SampleRate(48_000)];
+    counts.iter().find_map(|&count| {
+        rates.iter().find_map(|&rate| {
+            formats.iter().find_map(|&format| {
+                offered
+                    .iter()
+                    .filter(|range| usize::from(range.channels()) == count)
+                    .filter(|range| range.sample_format() == format)
+                    .find_map(|range| range.try_with_sample_rate(rate))
+            })
+        })
     })
 }
 
-/// The speakers an output with so many channels has. Windows says which channel
-/// is which; other systems have orders of their own, and there only the front
-/// left and right are played on.
-fn speakers(channels: usize) -> Stage {
-    if cfg!(windows) {
-        Stage::of_channels(channels)
-    } else {
-        Stage::Speakers
+/// What to mix for on an output with so many channels, and the order to give
+/// them in: by the order written by hand (`manual`, the Channel Order
+/// setting), else by what the device `reported`, else by the usual order of the
+/// system's audio interface. With neither of the last two, or with a report
+/// that does not fit, only the front left and right are played on.
+fn route(
+    name: &str,
+    channels: usize,
+    reported: Option<&[Speaker]>,
+    manual: &str,
+) -> (Stage, Option<ChannelRemap>) {
+    if !manual.is_empty() {
+        let remap = channel_map::parse_speakers(manual)
+            .filter(|speakers| speakers.len() == channels)
+            .and_then(|speakers| ChannelRemap::from_speakers(&speakers).ok());
+        match remap {
+            Some(remap) => return (Stage::of_channels(channels), Some(remap)),
+            None => tracing::warn!(
+                "audio: '{name}': the Channel Order '{manual}' does not name the speakers of \
+                 {channels} channels, passed over"
+            ),
+        }
     }
+    let usual = DeviceChannelOrder::for_current_platform();
+    let order = match ChannelRemap::resolve(channels, None, reported, usual) {
+        Ok(order) => order,
+        Err(error) => {
+            if channels > 2 {
+                tracing::warn!("audio: '{name}': {error}, playing on the front two");
+            }
+            return (Stage::Speakers, None);
+        }
+    };
+    // The device says it is something else: its usual order would be a guess
+    // against what is known.
+    if let Some(mismatch) = order.mismatch {
+        tracing::warn!("audio: '{name}': {mismatch}, playing on the front two");
+        return (Stage::Speakers, None);
+    }
+    if channels > 2 && order.source == ChannelOrderSource::Table && !cfg!(windows) {
+        tracing::info!("audio: '{name}' does not say which channel is which, {usual:?} assumed");
+    }
+    (Stage::of_channels(channels), Some(order.remap))
 }
 
 /// Samples converted at a time for a device that does not take `f32`.
@@ -953,16 +1345,22 @@ const CONVERT: usize = 1024;
 fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
+    order: Option<ChannelRemap>,
     shared: &Arc<Shared>,
     failed: Sender<DeviceEvent>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError> {
     let channels = usize::from(config.channels.max(1));
     let mut player = Player::new(shared, config.sample_rate.0, channels);
+    if let Some(order) = order {
+        player.set_order(order);
+    }
     let mut mixed = vec![0.0f32; CONVERT / channels * channels];
     device.build_output_stream(
         config,
-        move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
+        move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
             profiling::profile_scope!("Audio::Mix");
+            let at = info.timestamp();
+            player.measure(at.playback.duration_since(&at.callback));
             for piece in out.chunks_mut(mixed.len().max(1)) {
                 let mixed = &mut mixed[..piece.len()];
                 player.fill(mixed);
@@ -988,6 +1386,7 @@ fn device_thread(
 ) {
     let mut device: Option<Device> = None;
     let mut retry = DEVICE_CHECK;
+    let mut reopen = Reopen::default();
     let mut check = Instant::now();
     let mut silence = Silence::new();
     loop {
@@ -996,10 +1395,13 @@ fn device_thread(
             let gone = device.as_ref().is_some_and(|open| {
                 default_device().is_ok_and(|(_, name)| name != open.name)
                     || is_placed(shared) != open.is_placed
+                    || matches!(&open.playing, Playing::Channels { wanted, .. }
+                        if *wanted != lock(&shared.hearing).wanted())
             });
             if gone {
-                tracing::info!("audio: the system's output changed");
+                tracing::info!("audio: the output, or what was chosen for it, changed");
                 device = None;
+                shared.output.forget();
             }
             // A phone's output stays the same one as headphones go in.
             if let Some(is_worn) = device.as_ref().map(Device::is_worn)
@@ -1011,6 +1413,7 @@ fn device_thread(
                 match open_device(shared, failed) {
                     Ok(open) => {
                         device = Some(open);
+                        reopen.opened(Instant::now());
                         retry = DEVICE_CHECK;
                     }
                     Err(error) => {
@@ -1048,14 +1451,25 @@ fn device_thread(
         let event = events.recv_timeout(wait);
         ctx.set_idle(false);
         match event {
-            Ok(DeviceEvent::Failed(error)) => {
-                // One left over from a device already replaced only costs a
-                // reopening.
-                tracing::warn!("audio: the output failed, reopening: {error}");
+            // With no device it is left over from one already dropped.
+            Ok(DeviceEvent::Failed(error)) if device.is_some() => {
+                // Dropped first: it reports nothing after that.
                 device = None;
+                shared.output.forget();
+                let (more, close) = coalesce(events);
+                if close {
+                    return;
+                }
+                let now = Instant::now();
+                let wait = reopen.failed(now);
+                tracing::warn!(
+                    "audio: the output failed ({} errors), reopening in {wait:?}: {error}",
+                    more + 1
+                );
                 retry = DEVICE_CHECK;
-                check = Instant::now();
+                check = now + wait;
             }
+            Ok(DeviceEvent::Failed(_)) => {}
             Ok(DeviceEvent::Close) | Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -1304,6 +1718,109 @@ pub(crate) mod tests {
         assert!(!engine.is_held());
         engine.hold(true);
         assert!(engine.is_held(), "a pause waits for nothing");
+    }
+
+    #[test]
+    fn the_speaker_test_plays_each_speaker_where_the_device_has_it() {
+        let engine = AudioEngine::start(Listening::Caller);
+        let mut player = Player::new(&engine.shared, RATE, 6);
+        player.set_order(ChannelRemap::new(DeviceChannelOrder::Alsa, 6).unwrap());
+        engine.output().set_speaker_test(true);
+        let second = RATE as usize * 6;
+        let mut out = vec![0.0f32; 3 * second];
+        player.fill(&mut out);
+        // The third is the centre, which ALSA has as its fifth channel.
+        for channel in 0..6 {
+            let third = out[2 * second..].iter().skip(channel).step_by(6);
+            let is_heard = third.fold(0.0f32, |most, s| most.max(s.abs())) > 0.1;
+            assert_eq!(is_heard, channel == 4, "channel {channel}");
+        }
+    }
+
+    #[test]
+    fn a_stream_that_keeps_failing_is_reopened_ever_later() {
+        let mut reopen = Reopen::default();
+        let mut now = Instant::now();
+        let waits: Vec<u64> = (0..7)
+            .map(|_| {
+                reopen.opened(now);
+                now += Duration::from_millis(1);
+                let wait = reopen.failed(now);
+                now += wait;
+                wait.as_secs()
+            })
+            .collect();
+        assert_eq!(waits, [0, 2, 4, 8, 16, 30, 30]);
+        // One that then plays steadily is opened again at once when it fails.
+        reopen.opened(now);
+        assert_eq!(reopen.failed(now + DEVICE_STEADY), Duration::ZERO);
+        assert_eq!(reopen.failed(now + DEVICE_STEADY), DEVICE_CHECK);
+    }
+
+    #[test]
+    fn queued_errors_are_answered_by_one_reopening() {
+        let (send, events) = channel();
+        let failed = || DeviceEvent::Failed(cpal::StreamError::DeviceNotAvailable.to_string());
+        for _ in 0..3 {
+            send.send(failed()).unwrap();
+        }
+        assert_eq!(coalesce(&events), (3, false));
+        assert!(events.try_recv().is_err());
+        send.send(failed()).unwrap();
+        send.send(DeviceEvent::Close).unwrap();
+        assert_eq!(coalesce(&events), (1, true));
+    }
+
+    #[test]
+    fn the_latency_is_the_mix_and_the_devices_buffer() {
+        let engine = AudioEngine::start(Listening::Caller);
+        assert_eq!(engine.latency(), None);
+        let mut player = Player::new(&engine.shared, RATE, 2);
+        let buffer = Duration::from_millis(10);
+        player.measure(Some(buffer));
+        let latency = engine.latency().unwrap();
+        assert_eq!(latency.device, Some(buffer));
+        assert_eq!(latency.total(), latency.mix + buffer);
+    }
+
+    #[test]
+    fn the_channel_order_written_by_hand_wins_over_the_devices_report() {
+        let usual = ChannelRemap::new(DeviceChannelOrder::Alsa, 6).unwrap();
+        let said = channel_map::parse_speakers("FL FR FC LFE RL RR").unwrap();
+        let (_, order) = route("test", 6, Some(&said), "FL FR RL RR FC LFE");
+        assert_eq!(order, Some(usual));
+        // One of another size is passed over.
+        let (_, order) = route("test", 6, Some(&said), "FR FL");
+        assert!(order.unwrap().is_identity());
+    }
+
+    #[test]
+    fn the_layout_chosen_is_picked_from_what_the_device_takes() {
+        use cpal::{SampleFormat, SampleRate, SupportedBufferSize};
+        let offered: Vec<_> = [2, 6, 8]
+            .into_iter()
+            .map(|channels| {
+                cpal::SupportedStreamConfigRange::new(
+                    channels,
+                    SampleRate(8_000),
+                    SampleRate(96_000),
+                    SupportedBufferSize::Unknown,
+                    SampleFormat::F32,
+                )
+            })
+            .collect();
+        let default = offered[0].with_sample_rate(SampleRate(44_100));
+        let most = pick(&offered, &default, &[8, 6]).unwrap();
+        assert_eq!((most.channels(), most.sample_rate().0), (8, 44_100));
+        assert_eq!(pick(&offered, &default, &[4]), None);
+        assert_eq!(
+            Channels::wanted(SpeakerSetup::Surround51, true, true),
+            Channels::Systems
+        );
+        assert_eq!(
+            Channels::wanted(SpeakerSetup::Automatic, false, true),
+            Channels::Most
+        );
     }
 
     fn whole(frames: usize) -> Loaded {

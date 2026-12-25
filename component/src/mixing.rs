@@ -65,7 +65,10 @@ impl Mixing {
     /// What scripts want of it.
     pub fn want(&mut self, wanted: Wanted) {
         self.wanted = wanted;
-        let volume = |name: &str| self.wanted.volumes.get(&key(name)).copied();
+        let volume = |name: &str| {
+            let volume = self.wanted.volumes.get(&key(name)).copied();
+            volume.filter(|volume| volume.is_finite())
+        };
         for (name, bus) in &self.buses {
             bus.set_volume(volume(name).unwrap_or(1.0));
         }

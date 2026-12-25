@@ -436,6 +436,12 @@ impl Way {
     /// away as all of its way is long.
     pub fn follow(&mut self, heard: Heard, listener: [f64; 3], seconds: f32) -> Heard {
         let now = towards(&heard, listener);
+        // What is not a number would stay in what is left of the glide for
+        // good: it is passed on and not remembered.
+        let numbers = now.iter().chain(&heard.loss).chain([&heard.echo]);
+        if !numbers.into_iter().all(|v| v.is_finite()) {
+            return heard;
+        }
         let is_clear = |heard: &Heard| heard.before == 0.0 && heard.loss == [0.0; 3];
         if let Some(last) = self.last
             && !(is_clear(&last) && is_clear(&heard))
@@ -509,4 +515,25 @@ pub fn air(loss: [f32; 3], room: f32) -> (f32, Air) {
         room: room * level,
     };
     (level, air)
+}
+
+#[cfg(test)]
+mod way_tests {
+    use super::*;
+
+    #[test]
+    fn a_way_forgets_what_is_not_a_number() {
+        let mut way = Way::default();
+        let behind = Heard {
+            loss: [6.0; 3],
+            ..Heard::clear([4.0, 0.0, 0.0])
+        };
+        way.follow(behind, [0.0; 3], 0.1);
+        way.follow(behind, [f64::NAN, 0.0, 0.0], 0.1);
+        way.follow(Heard::clear([f64::INFINITY, 0.0, 0.0]), [0.0; 3], 0.1);
+        let heard = way.follow(behind, [0.0; 3], 0.1);
+        assert!(heard.from.iter().all(|v| v.is_finite()));
+        assert!(heard.loss.iter().all(|v| v.is_finite()));
+        assert!(heard.echo.is_finite());
+    }
 }
