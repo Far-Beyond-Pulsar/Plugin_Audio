@@ -8,6 +8,7 @@
 | `MusicComponent` | music, the same in both ears: a piece that follows the game (`.music`), or a file that repeats | none |
 | `ImpactSoundComponent` | what its object sounds like when it hits something | none |
 | `FootstepComponent` | the steps of a character | none |
+| `VoiceChatComponent` | what a player says to the others, at their character | none |
 
 Each of the first four has `play` and `stop` Blueprint methods (the first also `set_source_channel`), a `priority` (default 1, music 20) and the `bus` of the mixer it plays into. A call queues a request in the world, which
 the `pulsar.audio.update` system takes on the next tick, so a sound outlives an object destroyed by the same script.
@@ -274,6 +275,39 @@ How it works:
 In Quasar, `cargo run --release -p quasar-audio --example crowd 1000 256 0 0 0 1` measures it: 10% of one core for 256
 sounds heard, against 3% to 4% on speakers. The filters are 0.5% of that whatever plays. A bus with every effect on
 costs about 1%.
+
+## Voice chat
+
+A **Voice Chat** component on the class of a player's character lets the players of a multiplayer game talk to each
+other. Nothing else needs to be set up: the microphone opens while the player has such a character in a session with
+others, and only speech is sent.
+
+- **From where they are.** Up to `Max Distance`, a voice is a sound at its character: walls dull it, corners and portals
+  lead it, and the place echoes it.
+- **Over a channel.** Players with the same `Channel` hear each other wherever they are, as over a radio: a team. Set it
+  on the server, which decides who hears whom. Two on one channel who are near each other hear each other from where
+  they are. A `Max Distance` of 0 leaves only the channel.
+- **When.** `Talks` is `When Speaking`, or `Push To Talk`: while the game says so, between Start Talking and Stop Talking.
+- A player hears at most eight others at once, the nearest, and those of the channel first.
+
+| Node (`audio::`) | What |
+|---|---|
+| `start_talking`, `stop_talking` | the key of push to talk is pressed and let go |
+| `set_microphone_on`, `is_microphone_on` | a player's own setting; off, the microphone is closed |
+| `mute_player` | do not hear one player, by their number |
+| `is_player_talking`, `player_voice_level` | for a sign over a head, and to move a mouth |
+
+- Project settings, page **Voice Chat**: `Clean Up Voices` takes out noise and makes quiet microphones and loud ones the
+  same loudness. The game's own sound, which a microphone hears from speakers, is always taken out, but not on headphones.
+- The microphone is the system's default one, and the next one when that changes or is pulled out.
+- Quasar's **`quasar-voice`** does the work on the sound: cleaning, telling speech from noise, Opus at 24 kbit/s, and
+  playing late, lost and doubled packets evenly. It knows neither device nor network.
+- **`component/src/microphone.rs`** opens the device on a thread of its own (`Pulsar-Audio-Microphone`) and cleans and
+  packs on the device's. **`component/src/talk.rs`** plays the others. Both meet the network at
+  `pulsar_scene_model::talk`: the game's session (`pulsar_game`, `net/voices.rs`) passes packets on and never opens one.
+- A dedicated server opens no device and has none of this but the component, which tells it who may hear whom.
+
+Not built: choosing the microphone in the game, and a microphone in a browser.
 
 ## Characters hear as the player does
 

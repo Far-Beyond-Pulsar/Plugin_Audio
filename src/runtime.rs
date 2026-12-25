@@ -2,7 +2,7 @@
 
 use audio_component::{
     AmbientSoundComponent, AudioSourceComponent, FootstepComponent, ImpactSoundComponent,
-    MusicComponent, SoundEffectComponent,
+    MusicComponent, SoundEffectComponent, VoiceChatComponent,
 };
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use pulsar_component_lifecycle::ActorTable;
@@ -69,6 +69,10 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         })
         .class::<FootstepComponent>(ClassSpec {
             actor: lifecycle::<FootstepComponent>(),
+            ..ClassSpec::default()
+        })
+        .class::<VoiceChatComponent>(ClassSpec {
+            actor: lifecycle::<VoiceChatComponent>(),
             ..ClassSpec::default()
         });
 
@@ -176,6 +180,7 @@ mod tests {
             "MusicComponent",
             "ImpactSoundComponent",
             "FootstepComponent",
+            "VoiceChatComponent",
         ] {
             assert!(
                 ours.iter()

@@ -8,6 +8,7 @@
 //! - [`ImpactSoundComponent`]: what its object sounds like when it hits
 //!   something.
 //! - [`FootstepComponent`]: the steps of a character.
+//! - [`VoiceChatComponent`]: a player's own voice, at their character.
 //!
 //! A script's `play` and `stop` do not touch a device: they queue an
 //! [`AudioRequest`] in the world, which the audio system takes on the next
@@ -18,6 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use engine_class_derive::{engine_class, world_component};
+use pulsar_class::replication::PlayerId;
 use pulsar_events::gamma::{EventDescriptor, FieldType};
 use pulsar_reflection::{ReflectError, ReflectResult};
 use pulsar_scene_model::attachments;
@@ -27,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::asset::Asset;
 use crate::graph::{Parameters, Value, key};
-use crate::mixer::{AMBIENCE, BusName, EFFECTS, INTERFACE, MUSIC};
+use crate::mixer::{AMBIENCE, BusName, EFFECTS, INTERFACE, MUSIC, VOICE};
 use crate::music::{self, Time};
 use crate::settings::HeardOn;
 use crate::surface::Surface;
@@ -39,6 +41,7 @@ pub const SOUND_EFFECT_CLASS_NAME: &str = "SoundEffectComponent";
 pub const MUSIC_CLASS_NAME: &str = "MusicComponent";
 pub const IMPACT_SOUND_CLASS_NAME: &str = "ImpactSoundComponent";
 pub const FOOTSTEP_CLASS_NAME: &str = "FootstepComponent";
+pub const VOICE_CHAT_CLASS_NAME: &str = "VoiceChatComponent";
 
 pulsar_world_registry::asset_path_type! {
     /// A sound file, project-relative: a recording, in the formats the audio
@@ -403,6 +406,85 @@ impl Default for FootstepComponent {
     }
 }
 
+/// When a player's microphone is sent.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    pulsar_reflection::Reflectable,
+)]
+pub enum Talks {
+    /// While they speak.
+    #[default]
+    WhenSpeaking,
+    /// Between Start Talking and Stop Talking, which a game calls as a key is
+    /// pressed and let go.
+    PushToTalk,
+}
+
+/// In a multiplayer game, lets the player of this character talk to the
+/// others: from where the character is, behind walls and with the echo of the
+/// place like any sound. It goes on the class of the character. Who may hear
+/// them is what the server's copy of it says.
+#[engine_class(category = "Audio", clone, debug, serialize, deserialize)]
+#[category("Voice", category_color = "#5AC8C0")]
+#[category("Falloff", category_color = "#5AC8C0")]
+#[serde(default)]
+pub struct VoiceChatComponent {
+    #[property(category = "Voice")]
+    pub enabled: bool,
+    /// When the microphone is sent: while the player speaks, or while the
+    /// game says so (Start Talking).
+    #[property(category = "Voice")]
+    pub talks: Talks,
+    /// Players on the same channel hear each other wherever they are, as over
+    /// a radio: the name of a team. Set it on the server. Empty is none.
+    #[property(category = "Voice")]
+    pub channel: String,
+    #[property(min = 0.0, max = 4.0, step = 0.05, category = "Voice")]
+    pub volume: f32,
+    /// The bus of the project's mixer it plays into.
+    #[property(category = "Voice")]
+    pub bus: BusName,
+    /// How many times as loud as it is the voice counts when more sounds are
+    /// audible than are heard at once.
+    #[property(min = 0.0, max = 100.0, step = 0.5, category = "Voice")]
+    pub priority: f32,
+    /// Full volume within this distance (metres).
+    #[property(min = 0.01, max = 10000.0, step = 0.1, category = "Falloff")]
+    pub min_distance: f32,
+    /// Silent from this distance on (metres). 0: only the channel hears it.
+    #[property(min = 0.0, max = 100000.0, step = 0.5, category = "Falloff")]
+    pub max_distance: f32,
+    /// Heard as if no wall were in between.
+    #[property(category = "Falloff")]
+    pub ignores_walls: bool,
+}
+
+impl Default for VoiceChatComponent {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            talks: Talks::default(),
+            channel: String::new(),
+            volume: 1.0,
+            bus: VOICE.into(),
+            // What somebody says is missed more than a step.
+            priority: 10.0,
+            min_distance: 2.0,
+            max_distance: 25.0,
+            ignores_walls: false,
+        }
+    }
+}
+
+#[world_component]
+impl VoiceChatComponent {}
 #[world_component]
 impl ImpactSoundComponent {}
 #[world_component]
@@ -425,6 +507,8 @@ pub enum Player {
     Component(Entity),
     /// A script, by the handle [`play`] gave it.
     Handle(i64),
+    /// A player of the session who talks, by their number.
+    Talker(PlayerId),
     /// Nobody: it plays out where it is.
     Nobody,
 }
@@ -475,6 +559,12 @@ pub struct Wanted {
     pub heard_on: Option<HeardOn>,
     /// What every sound graph and music goes by that was not told otherwise.
     pub parameters: Parameters,
+    /// The player here pushes to talk.
+    pub talks: bool,
+    /// The player here switched their microphone off.
+    pub is_mute: bool,
+    /// The players that the one here does not want to hear.
+    pub silenced: BTreeSet<PlayerId>,
 }
 
 /// A sound as it was when it was asked for.
@@ -529,6 +619,8 @@ pub struct AudioRequests {
     wanted: Wanted,
     /// `wanted` is not what the audio system took last.
     wants: bool,
+    /// The players who talk, and how loud.
+    talking: BTreeMap<PlayerId, f32>,
 }
 
 fn requests_entity(world: &World) -> Option<Entity> {
@@ -622,6 +714,22 @@ pub(crate) fn take_wanted(world: &mut World) -> Option<Wanted> {
         requests.wants = false;
         requests.wanted.clone()
     })
+}
+
+/// The players who talk now, and how loud each speaks, from 0 to 1: those the
+/// player here may hear, and themselves.
+pub fn talking(world: &World) -> impl Iterator<Item = (PlayerId, f32)> + '_ {
+    let requests = requests_entity(world).and_then(|at| world.get::<AudioRequests>(at));
+    let talking = requests.into_iter().flat_map(|requests| &requests.talking);
+    talking.map(|(player, level)| (*player, *level))
+}
+
+#[cfg(feature = "playback")]
+pub(crate) fn set_talking(world: &mut World, now: BTreeMap<PlayerId, f32>) {
+    // Written only while somebody talks.
+    if !now.is_empty() || talking(world).next().is_some() {
+        with_requests(world, |requests| requests.talking = now);
+    }
 }
 
 /// Queue `request` for the audio system. A build without playback takes only

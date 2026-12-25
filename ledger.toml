@@ -72,6 +72,17 @@ target_contract = "10-actor-plugin-and-schedule-boundaries.md"
 test = "plugins/vendor/audio/component component::tests (play queues a request that outlives the object)"
 status = "unverified"
 
+[[class]]
+name = "VoiceChatComponent"
+category = "Audio"
+world_registered = true
+own_gpu_columns = false
+owner = "audio_component::component"
+disposition = "non-render: lets the player of its character talk; its lifecycle puts pulsar_scene_model::talk::Speaker on the character, which the server reads, and the pulsar.audio.update system opens the microphone and plays the others"
+target_contract = "10-actor-plugin-and-schedule-boundaries.md"
+test = "Pulsar-Native plugins/installed/tests/multiplayer.rs four_players_run_over_a_bad_network"
+status = "verified"
+
 # ── GPU-bearing schemas ─────────────────────────────────────────
 
 [[schema]]

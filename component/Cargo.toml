@@ -15,6 +15,7 @@ default = ["gpu", "playback"]
 # server has no ears and builds without it: what asks for a sound asks nobody.
 playback = [
     "dep:quasar-audio",
+    "dep:quasar-voice",
     "dep:cpal",
     "dep:windows",
 ]
@@ -41,6 +42,8 @@ pulsar_world_registry = { workspace = true }
 # The classes' begin, change and end.
 pulsar_component_lifecycle = { workspace = true }
 pulsar_scene_model = { workspace = true }
+# Whose a character is, for voice chat.
+pulsar_class = { workspace = true }
 # What hits what, how large it is, and what a foot stands on.
 physics_api = { workspace = true }
 # The events of a component's music.
@@ -59,6 +62,8 @@ pulsar_script_vm = { workspace = true }
 glam = { workspace = true }
 # Playback: decoding, streaming and mixing.
 quasar-audio = { workspace = true, optional = true }
+# What players say to each other: cleaned, packed, and played as it comes in.
+quasar-voice = { workspace = true, optional = true }
 # How noises spread, for characters that listen.
 audio_api = { workspace = true }
 # How sound gets around what is solid, and what is.

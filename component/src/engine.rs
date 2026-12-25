@@ -696,6 +696,8 @@ fn load(asset: &Asset, listening: Listening) -> Result<Loaded, String> {
         }
         Asset::File(file) => open(file)?,
         Asset::Own(recording) => recording.open()?,
+        // It is played as it comes in.
+        Asset::Voice(_) => return Err(format!("'{asset}': it is no file")),
     };
     let info = reader.info();
     if listening == Listening::Nobody {

@@ -37,6 +37,13 @@ pub fn all() -> Vec<NativeFn> {
         is_mix_on(),
         set_listening_on(),
         listening_on(),
+        start_talking(),
+        stop_talking(),
+        set_microphone_on(),
+        is_microphone_on(),
+        mute_player(),
+        is_player_talking(),
+        player_voice_level(),
     ]
 }
 
@@ -409,6 +416,107 @@ fn listening_on() -> NativeFn {
         });
         heard_on.name().to_owned()
     })
+}
+
+fn talk(name: &str, title: &str, doc: &str, talks: bool) -> NativeFn {
+    node(name, title, doc).build(move |host: &mut Host| {
+        component::want(host.world_mut()?, |wanted| wanted.talks = talks);
+        Ok::<_, ScriptError>(())
+    })
+}
+
+fn start_talking() -> NativeFn {
+    talk(
+        "audio::start_talking",
+        "Start Talking",
+        "Send what the player here says to the others, until Stop Talking: for the key of a Voice \
+         Chat component that is set to Push To Talk.",
+        true,
+    )
+}
+
+fn stop_talking() -> NativeFn {
+    talk(
+        "audio::stop_talking",
+        "Stop Talking",
+        "Stop sending what the player here says, after Start Talking.",
+        false,
+    )
+}
+
+fn set_microphone_on() -> NativeFn {
+    node(
+        "audio::set_microphone_on",
+        "Set Microphone On",
+        "Whether the microphone of the player here may be used at all, for their settings. Off, \
+         it is closed. It holds until the game ends.",
+    )
+    .params(["on"])
+    .build(|host: &mut Host, on: bool| {
+        component::want(host.world_mut()?, |wanted| wanted.is_mute = !on);
+        Ok::<_, ScriptError>(())
+    })
+}
+
+fn is_microphone_on() -> NativeFn {
+    node(
+        "audio::is_microphone_on",
+        "Is Microphone On",
+        "Whether the player here lets their microphone be used (Set Microphone On).",
+    )
+    .side_effect_free()
+    .build(|host: &mut Host| !component::wanted(host.world()).is_some_and(|wanted| wanted.is_mute))
+}
+
+fn mute_player() -> NativeFn {
+    node(
+        "audio::mute_player",
+        "Mute Player",
+        "Do not hear what a player says, by their number, or hear them again. Only for the player \
+         here. It holds until the game ends.",
+    )
+    .params(["player", "muted"])
+    .build(|host: &mut Host, player: i64, muted: bool| {
+        component::want(host.world_mut()?, |wanted| {
+            if muted {
+                wanted.silenced.insert(player);
+            } else {
+                wanted.silenced.remove(&player);
+            }
+        });
+        Ok::<_, ScriptError>(())
+    })
+}
+
+/// How loud `player` speaks, while they do.
+fn voice_level(host: &Host, player: i64) -> Option<f32> {
+    let mut talking = component::talking(host.world());
+    let of = talking.find(|(talker, _)| *talker == player);
+    of.map(|(_, level)| level)
+}
+
+fn is_player_talking() -> NativeFn {
+    node(
+        "audio::is_player_talking",
+        "Is Player Talking",
+        "Whether a player says something the player here may hear, by their number: for a sign \
+         over their head. The player here too, while they are sent.",
+    )
+    .params(["player"])
+    .side_effect_free()
+    .build(|host: &mut Host, player: i64| voice_level(host, player).is_some())
+}
+
+fn player_voice_level() -> NativeFn {
+    node(
+        "audio::player_voice_level",
+        "Player Voice Level",
+        "How loud a player speaks now, from 0 to 1, by their number: to move the mouth of their \
+         character by. 0 while they do not.",
+    )
+    .params(["player"])
+    .side_effect_free()
+    .build(|host: &mut Host, player: i64| f64::from(voice_level(host, player).unwrap_or(0.0)))
 }
 
 fn is_sound_playing() -> NativeFn {
