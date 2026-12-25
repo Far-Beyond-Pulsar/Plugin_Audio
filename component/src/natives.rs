@@ -7,6 +7,7 @@
 //! and called right after the play function they hold from its first sample.
 
 use glam::Vec3;
+use pulsar_class::replication::local_player;
 use pulsar_script_vm::{Host, NativeBuilder, NativeFn, Obj, ScriptError};
 
 use crate::component::{self, AudioRequest, AudioSourceComponent, Place, Player, Sound};
@@ -41,6 +42,12 @@ pub fn all() -> Vec<NativeFn> {
         stop_talking(),
         set_microphone_on(),
         is_microphone_on(),
+        microphones(),
+        set_microphone(),
+        microphone(),
+        open_microphone(),
+        try_microphone(),
+        microphone_level(),
         mute_player(),
         is_player_talking(),
         player_voice_level(),
@@ -482,6 +489,82 @@ fn is_microphone_on() -> NativeFn {
     )
     .side_effect_free()
     .build(|host: &mut Host| !component::wanted(host.world()).is_some_and(|wanted| wanted.is_mute))
+}
+
+fn microphones() -> NativeFn {
+    node(
+        "audio::microphones",
+        "Get Microphones",
+        "The names of the microphones the player here has, for them to choose one in their \
+         settings (Set Microphone). Call it again to see one that was plugged in.",
+    )
+    .build(|host: &mut Host| Ok::<_, ScriptError>(component::microphones(host.world_mut()?)))
+}
+
+fn set_microphone() -> NativeFn {
+    node(
+        "audio::set_microphone",
+        "Set Microphone",
+        "Use the microphone of this name (Get Microphones). While it is not plugged in the \
+         system's default one is used, and always with an empty name. It holds until the game \
+         ends: keep the name with the player's other settings.",
+    )
+    .params(["name"])
+    .build(|host: &mut Host, name: String| {
+        component::want(host.world_mut()?, |wanted| wanted.microphone = name);
+        Ok::<_, ScriptError>(())
+    })
+}
+
+fn microphone() -> NativeFn {
+    node(
+        "audio::microphone",
+        "Get Microphone",
+        "The name Set Microphone was given; empty for the system's default one.",
+    )
+    .side_effect_free()
+    .build(|host: &mut Host| {
+        component::wanted(host.world()).map_or_else(String::new, |wanted| wanted.microphone.clone())
+    })
+}
+
+fn open_microphone() -> NativeFn {
+    node(
+        "audio::open_microphone",
+        "Get Open Microphone",
+        "The name of the microphone that listens now; empty while none does.",
+    )
+    .side_effect_free()
+    .build(|host: &mut Host| component::open_microphone(host.world()).to_owned())
+}
+
+fn try_microphone() -> NativeFn {
+    node(
+        "audio::try_microphone",
+        "Try Microphone",
+        "Let the player here hear themselves as others would, to choose and place their \
+         microphone. The others do not hear them meanwhile. It needs no Voice Chat component and \
+         no other players, and is on until switched off, or the end of the level.",
+    )
+    .params(["on"])
+    .build(|host: &mut Host, on: bool| {
+        component::want(host.world_mut()?, |wanted| wanted.tries_microphone = on);
+        Ok::<_, ScriptError>(())
+    })
+}
+
+fn microphone_level() -> NativeFn {
+    node(
+        "audio::microphone_level",
+        "Get Microphone Level",
+        "How loud the player here is, from 0 to 1, while they are sent or try their microphone: \
+         for a bar in their settings.",
+    )
+    .side_effect_free()
+    .build(|host: &mut Host| {
+        let me = local_player(host.world());
+        voice_level(host, me).map_or(0.0, f64::from)
+    })
 }
 
 fn mute_player() -> NativeFn {

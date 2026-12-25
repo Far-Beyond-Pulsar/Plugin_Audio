@@ -315,14 +315,25 @@ others, and only speech is sent.
 |---|---|
 | `start_talking`, `stop_talking` | the key of push to talk is pressed and let go |
 | `set_microphone_on`, `is_microphone_on` | a player's own setting; off, the microphone is closed |
+| `microphones`, `set_microphone`, `microphone` | the names of those there are, and the one the player chose; empty: the system's default |
+| `open_microphone` | the name of the one that listens now |
+| `try_microphone`, `microphone_level` | the player hears themself, for a settings screen with a bar that moves |
 | `mute_player` | do not hear one player, by their number |
 | `is_player_talking`, `player_voice_level` | for a sign over a head, and to move a mouth |
 
 - Project settings, page **Voice Chat**: `Clean Up Voices` takes out noise and makes quiet microphones and loud ones the
   same loudness. The game's own sound, which a microphone hears from speakers, is always taken out, but not on headphones.
-- The microphone is the system's default one, and the next one when that changes or is pulled out.
+- The microphone is the system's default one, and the next one when that changes or is pulled out. A player can choose
+  another by its name. While theirs is not plugged in the default one is used, and theirs again within 10 s of its
+  return. The choice holds until the game ends: a game keeps the name with its other settings and gives it back at the
+  start.
+- **Trying it.** With `Try Microphone` on, the microphone is open without a Voice Chat component, other players or a
+  held key. What it takes goes the whole way a voice goes, but back to the player and to nobody else, so they hear what
+  others would. `Set Microphone On` off still wins.
 - Quasar's **`quasar-voice`** does the work on the sound: cleaning, telling speech from noise, Opus at 24 kbit/s, and
   playing late, lost and doubled packets evenly. It knows neither device nor network.
+- **`component/src/microphones.rs`** asks the system for the names, never on the game's thread: only the first who asks
+  waits, up to 0.2 s, and later ones get what was known and have it asked again.
 - **`component/src/microphone.rs`** opens the device on a thread of its own (`Pulsar-Audio-Microphone`) and cleans and
   packs on the device's. **`component/src/talk.rs`** plays the others. Both meet the network at
   `pulsar_scene_model::talk`: the game's session (`pulsar_game`, `net/voices.rs`) passes packets on and never opens one.
@@ -333,7 +344,7 @@ others, and only speech is sent.
   others and is not heard; on Android they are heard as soon as they allow it in the system's settings.
   **`component/src/phone.rs`** does the asking.
 
-Not built: choosing the microphone in the game, and a microphone in a browser.
+Not built: a microphone in a browser.
 
 ## Characters hear as the player does
 
