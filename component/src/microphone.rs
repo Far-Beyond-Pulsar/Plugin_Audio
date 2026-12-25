@@ -2,24 +2,30 @@
 //! what it hears cleaned and packed ([`Talker`]).
 //!
 //! The device's thread gives the samples and does that work. A thread of the
-//! engine's own opens and closes the device, which can take long, and opens
-//! the next one when it fails or the system's default changes. The game's
-//! thread only takes the packets ([`Microphone::take`]).
+//! engine's own opens and closes the device, which can take long: the one the
+//! player chose while it is there, and else the system's default, also when
+//! that changes. The game's thread only takes the packets
+//! ([`Microphone::take`]).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use editor_task_queue::{ServiceDescription, ServiceHandle, TaskContext, ThreadRole};
 use quasar_audio::{MixerHandle, RATE, SpscConsumer};
 use quasar_voice::{Clean, FRAME, Opens, Talker};
 
+use crate::microphones;
+
 /// Packets that wait for the game, at most: half a second. A game that stands
 /// still that long has nothing to say.
 const MOST_WAITING: usize = 25;
-/// How often the system's default device is looked at.
+/// How often it is looked whether the one the player chose is there, while
+/// another is used for it. Some systems open every device to tell.
+const CHOSEN_CHECK: Duration = Duration::from_secs(10);
+/// How often it is looked whether another device is to be used.
 const DEVICE_CHECK: Duration = Duration::from_secs(2);
 /// The longest wait before trying again to open a device.
 const DEVICE_RETRY: Duration = Duration::from_secs(30);
@@ -40,6 +46,24 @@ struct Shared {
     level: AtomicU32,
     /// Of the next packet ([`Talker::number`]).
     number: AtomicU32,
+    /// The device the player chose; empty: the system's default.
+    chosen: Mutex<String>,
+    /// The one that is open; empty: none.
+    open: Mutex<String>,
+}
+
+fn read(name: &Mutex<String>) -> String {
+    name.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Whether that is another than before.
+fn write(name: &Mutex<String>, now: &str) -> bool {
+    let mut name = name.lock().unwrap_or_else(PoisonError::into_inner);
+    let is_other = *name != now;
+    if is_other {
+        now.clone_into(&mut name);
+    }
+    is_other
 }
 
 impl Shared {
@@ -77,6 +101,8 @@ pub struct Wants {
 
 enum Event {
     Failed(cpal::StreamError),
+    /// The player chose another one.
+    Chosen,
     Close,
 }
 
@@ -200,7 +226,21 @@ impl Microphone {
         shared.is_wanted.store(wants.is_some(), Ordering::Relaxed);
     }
 
-    /// Open the system's microphone whenever it is wanted.
+    /// Use the device called `name` while it is there, and else the system's
+    /// default, which an empty name is.
+    pub fn choose(&self, name: &str) {
+        if write(&self.shared.chosen, name) {
+            // Nobody listens to a device yet.
+            let _ = self.events.send(Event::Chosen);
+        }
+    }
+
+    /// The name of the device that is open; empty: none.
+    pub fn open(&self) -> String {
+        read(&self.shared.open)
+    }
+
+    /// Open a device whenever it is wanted.
     pub fn listen(&mut self) {
         if self.service.is_some() || !self.shared.is_wanted() {
             return;
@@ -256,19 +296,28 @@ struct Device {
     _recording: crate::phone::Recording,
 }
 
-/// The system's default input and its name.
-fn default_device() -> Result<(cpal::Device, String), String> {
-    let device = cpal::default_host()
-        .default_input_device()
-        .ok_or("the system has none")?;
-    let name = device.name().unwrap_or_else(|_| "unnamed".to_owned());
-    Ok((device, name))
+/// The device to use, and its name: the one that was chosen, or the system's.
+fn find_device(shared: &Shared) -> Result<(cpal::Device, String), String> {
+    let chosen = read(&shared.chosen);
+    let chosen = Some(chosen).filter(|chosen| !chosen.is_empty());
+    let chosen = chosen.and_then(|chosen| microphones::find(&chosen));
+    chosen.map_or_else(microphones::default, Ok)
 }
 
-fn open_device(line: &impl Fn(u32) -> Line, failed: &Sender<Event>) -> Result<Device, String> {
+/// Whether another device than the one called `open` is to be used now.
+fn is_other_wanted(shared: &Shared, open: &str) -> bool {
+    // It says itself when it is gone.
+    read(&shared.chosen) != open && find_device(shared).is_ok_and(|(_, name)| name != open)
+}
+
+fn open_device(
+    shared: &Shared,
+    line: &impl Fn(u32) -> Line,
+    failed: &Sender<Event>,
+) -> Result<Device, String> {
     #[cfg(target_os = "ios")]
     let recording = crate::phone::Recording::begin();
-    let (device, name) = default_device()?;
+    let (device, name) = find_device(shared)?;
     let config = device
         .default_input_config()
         .map_err(|error| error.to_string())?;
@@ -359,15 +408,12 @@ fn device_thread(
         } else if Instant::now() >= check && !is_allowed(device.is_some()) {
             check = Instant::now() + DEVICE_CHECK;
         } else if Instant::now() >= check {
-            let gone = device
-                .as_ref()
-                .is_some_and(|open| default_device().is_ok_and(|(_, name)| name != open.name));
-            if gone {
-                tracing::info!("audio: the system's microphone changed");
+            let is_other = |open: &Device| is_other_wanted(shared, &open.name);
+            if device.as_ref().is_some_and(is_other) {
                 device = None;
             }
             if device.is_none() {
-                match open_device(line, failed) {
+                match open_device(shared, line, failed) {
                     Ok(open) => {
                         device = Some(open);
                         retry = DEVICE_CHECK;
@@ -380,16 +426,19 @@ fn device_thread(
                     }
                 }
             }
-            let wait = if device.is_some() {
-                DEVICE_CHECK
-            } else {
-                retry
+            let chosen = read(&shared.chosen);
+            let wait = match &device {
+                Some(open) if chosen.is_empty() || chosen == open.name => DEVICE_CHECK,
+                Some(_) => CHOSEN_CHECK,
+                None => retry,
             };
             check = Instant::now() + wait;
         }
         if device.is_none() {
             shared.is_talking.store(false, Ordering::Relaxed);
         }
+        let open = device.as_ref().map_or("", |device| device.name.as_str());
+        write(&shared.open, open);
         ctx.set_phase(match (&device, shared.is_wanted()) {
             (Some(_), _) => "Listening",
             (None, true) => "No microphone",
@@ -405,6 +454,7 @@ fn device_thread(
                 retry = DEVICE_CHECK;
                 check = Instant::now();
             }
+            Ok(Event::Chosen) => (retry, check) = (DEVICE_CHECK, Instant::now()),
             Ok(Event::Close) | Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {}
         }

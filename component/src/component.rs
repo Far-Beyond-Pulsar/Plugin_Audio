@@ -563,6 +563,10 @@ pub struct Wanted {
     pub talks: bool,
     /// The player here switched their microphone off.
     pub is_mute: bool,
+    /// The name of the microphone they chose; empty: the system's default.
+    pub microphone: String,
+    /// They try it: they hear themselves, and nobody else does.
+    pub tries_microphone: bool,
     /// The players that the one here does not want to hear.
     pub silenced: BTreeSet<PlayerId>,
 }
@@ -621,6 +625,11 @@ pub struct AudioRequests {
     wants: bool,
     /// The players who talk, and how loud.
     talking: BTreeMap<PlayerId, f32>,
+    /// The microphone that is open.
+    #[cfg(feature = "playback")]
+    microphone: String,
+    #[cfg(feature = "playback")]
+    microphones: crate::microphones::Microphones,
 }
 
 fn requests_entity(world: &World) -> Option<Entity> {
@@ -729,6 +738,38 @@ pub(crate) fn set_talking(world: &mut World, now: BTreeMap<PlayerId, f32>) {
     // Written only while somebody talks.
     if !now.is_empty() || talking(world).next().is_some() {
         with_requests(world, |requests| requests.talking = now);
+    }
+}
+
+/// The names of the microphones the player here may choose from. A build
+/// without playback has none.
+pub fn microphones(world: &mut World) -> Vec<String> {
+    #[cfg(feature = "playback")]
+    let known = with_requests(world, |requests| requests.microphones.clone());
+    #[cfg(feature = "playback")]
+    return known.map(|known| known.names()).unwrap_or_default();
+    #[cfg(not(feature = "playback"))]
+    {
+        let _ = world;
+        Vec::new()
+    }
+}
+
+/// The name of the microphone that listens to the player here; empty: none.
+pub fn open_microphone(world: &World) -> &str {
+    #[cfg(feature = "playback")]
+    if let Some(at) = requests_entity(world) {
+        let requests = world.get::<AudioRequests>(at);
+        return requests.map_or("", |requests| &requests.microphone);
+    }
+    let _ = world;
+    ""
+}
+
+#[cfg(feature = "playback")]
+pub(crate) fn set_open_microphone(world: &mut World, name: String) {
+    if open_microphone(world) != name {
+        with_requests(world, |requests| requests.microphone = name);
     }
 }
 

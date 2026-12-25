@@ -3,8 +3,8 @@
 //! - The components ([`component`]): a positional source, an ambient bed or
 //!   zone, and a placeless sound effect, with their `play` and `stop`; what an
 //!   object sounds like when it hits something, and a character's steps.
-//! - What players say to each other ([`talk`]), and the microphone of the one
-//!   here (`microphone`).
+//! - What players say to each other ([`talk`]), the microphone of the one
+//!   here (`microphone`), and which there are (`microphones`).
 //! - Sounds with no component ([`natives`]): the `audio::` functions of
 //!   scripts and Blueprints.
 //! - The system ([`system`]): once a tick, what to start and how loud each
@@ -51,6 +51,8 @@ pub mod icons;
 pub mod live;
 #[cfg(feature = "playback")]
 pub mod microphone;
+#[cfg(feature = "playback")]
+mod microphones;
 pub mod mixer;
 #[cfg(feature = "playback")]
 mod mixing;

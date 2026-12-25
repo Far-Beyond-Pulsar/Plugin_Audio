@@ -91,6 +91,8 @@ struct AudioSession {
     /// they can.
     talkers: Talkers,
     microphone: Option<Microphone>,
+    /// What the player here said to hear it themselves.
+    tried: Vec<talk::Heard>,
     /// The last step of each Footstep component.
     trod: HashMap<Entity, Recording>,
     /// What scripts told all sounds.
@@ -368,6 +370,7 @@ impl AudioSession {
             ended: Vec::new(),
             talkers: Talkers::default(),
             microphone: None,
+            tried: Vec::new(),
             trod: HashMap::new(),
             parameters: Parameters::new(),
             told: HashMap::new(),
@@ -650,7 +653,8 @@ impl AudioSession {
     /// Play what the other players said since the last tick, each from where
     /// they are now.
     fn take_voices(&mut self, world: &mut World, listener: Option<&ViewPose>, seconds: f32) {
-        let heard = talk::take_heard(world);
+        let mut heard = talk::take_heard(world);
+        heard.extend(self.tried.drain(..));
         if self.listening == Listening::Nobody {
             return;
         }
@@ -685,15 +689,19 @@ impl AudioSession {
 
     /// Send what the player here says, and tell who talks.
     fn send_voice(&mut self, world: &mut World) {
-        let wanted = wanted(world);
-        let (pushes, is_mute) = wanted.map_or((false, false), |w| (w.talks, w.is_mute));
-        let voice = own_voice(world).filter(|_| talk::is_connected(world) && !is_mute);
-        let wants = voice.map(|voice| Wants {
-            opens: match voice.talks {
-                Talks::WhenSpeaking => Opens::WithSpeech,
-                Talks::PushToTalk if pushes => Opens::Always,
-                Talks::PushToTalk => Opens::Never,
-            },
+        let none = Wanted::default();
+        let wanted = wanted(world).unwrap_or(&none);
+        let tries = wanted.tries_microphone && !wanted.is_mute;
+        let voice = own_voice(world).filter(|_| talk::is_connected(world) && !wanted.is_mute);
+        let opens = match voice.map(|voice| voice.talks) {
+            _ if tries => Some(Opens::Always),
+            Some(Talks::WhenSpeaking) => Some(Opens::WithSpeech),
+            Some(Talks::PushToTalk) if wanted.talks => Some(Opens::Always),
+            Some(Talks::PushToTalk) => Some(Opens::Never),
+            None => None,
+        };
+        let wants = opens.map(|opens| Wants {
+            opens,
             hears_game: self.engine.stage() != Stage::Headphones,
             is_cleaned: self.config.clean_voices,
         });
@@ -702,15 +710,27 @@ impl AudioSession {
         }
         let mut talking: BTreeMap<_, _> = self.talkers.talking().collect();
         if let Some(microphone) = &mut self.microphone {
+            microphone.choose(&wanted.microphone);
             microphone.want(wants);
             if self.listening == Listening::Device {
                 microphone.listen();
             }
+            let me = local_player(world);
             for packet in microphone.take() {
-                talk::say(world, packet);
+                if tries {
+                    self.tried.push(talk::Heard {
+                        player: me,
+                        character: None,
+                        by_channel: true,
+                        packet,
+                    });
+                } else {
+                    talk::say(world, packet);
+                }
             }
             let level = microphone.talking();
-            talking.extend(level.map(|level| (local_player(world), level)));
+            talking.extend(level.map(|level| (me, level)));
+            set_open_microphone(world, microphone.open());
         }
         set_talking(world, talking);
     }
@@ -904,10 +924,11 @@ pub(crate) fn ended(cx: &mut ActorCx<'_>, instance: Entity) {
 /// or with a microphone that is still held open.
 /// Sounds of objects that persist (the game instance's) play on.
 pub fn level_ended(world: &mut World, scope: &mut SessionScope) {
-    if wanted(world).is_some_and(|wanted| !wanted.mixes.is_empty() || wanted.talks) {
+    let is_held = |wanted: &Wanted| wanted.talks || wanted.tries_microphone;
+    if wanted(world).is_some_and(|wanted| !wanted.mixes.is_empty() || is_held(wanted)) {
         want(world, |wanted| {
             wanted.mixes.clear();
-            wanted.talks = false;
+            (wanted.talks, wanted.tries_microphone) = (false, false);
         });
     }
     let gone = |world: &World, player: Player| match player {
@@ -2000,5 +2021,52 @@ mod tests {
         want(&mut game.world, |wanted| wanted.talks = false);
         sent(&mut game);
         assert_eq!(sent(&mut game), (0, 0));
+    }
+
+    #[test]
+    fn a_player_who_tries_their_microphone_hears_themself_and_nobody_else_does() {
+        let mut game = Game::new();
+        game.tick();
+        assert!(game.session.microphone.is_none(), "nobody wants it");
+        // A hum is noise, and one that is heard again is an echo.
+        game.session.config.clean_voices = false;
+        // No other player, no character.
+        want(&mut game.world, |wanted| {
+            wanted.tries_microphone = true;
+            wanted.heard_on = Some(HeardOn::Headphones);
+        });
+        game.tick();
+        let mut line = {
+            let microphone = game.session.microphone.as_ref();
+            microphone.expect("it is wanted").line(quasar_audio::RATE)
+        };
+        // How loud the player here hears the next 400 ms they say.
+        let mut heard = |game: &mut Game| {
+            let mut loudest = [0.0f32; 2];
+            let step = BLOCK * 4;
+            let hum = hum(0.4);
+            for (n, said) in hum.chunks(step).enumerate() {
+                line.take(said);
+                for frame in game.tick() {
+                    if n > hum.len() / step / 2 {
+                        loudest = [0, 1].map(|ear| loudest[ear].max(frame[ear].abs()));
+                    }
+                }
+            }
+            loudest[0].min(loudest[1])
+        };
+        let itself = heard(&mut game);
+        assert!(itself > 0.05, "{itself}");
+        let talks = talking(&game.world).collect::<Vec<_>>();
+        assert!(
+            matches!(talks[..], [(0, level)] if level > 0.05),
+            "{talks:?}"
+        );
+        assert!(talk::exchange(&mut game.world, []).is_empty(), "sent");
+
+        level_ended(&mut game.world, &mut SessionScope::default());
+        let itself = heard(&mut game);
+        assert!(itself < 0.001, "the level ended: {itself}");
+        assert_eq!(talking(&game.world).count(), 0);
     }
 }
