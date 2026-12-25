@@ -2,7 +2,8 @@
 //!
 //! A step is due each time the character has walked its stride over the
 //! ground, and when it lands. What it stands on is asked of the simulation
-//! with a ray, for those near enough to be heard.
+//! with a ray: each tick for those near enough for the player to hear, and in
+//! turns for the others, while there are characters that listen.
 
 use std::collections::HashMap;
 
@@ -10,15 +11,8 @@ use glam::{DVec2, DVec3, Vec3};
 use physics_api::world::{Filter, Physics, Ray};
 use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Entity, World};
-use pulsar_world_registry::ViewPose;
 
-use crate::asset::Asset;
-use crate::component::{FootstepComponent, Place, Sound, position_of};
-use crate::graph::{self, Parameters, Value};
-use crate::music::Time;
-use crate::recorded::{Bank, Recording};
-use crate::spatial::distance;
-use crate::strikes::surface_of;
+use crate::component::{FootstepComponent, position_of};
 use crate::surface::Surface;
 
 /// Metres a second of a walk: what a stride is authored for.
@@ -31,10 +25,15 @@ const OVER: f32 = 0.4;
 const UNDER: f32 = 0.25;
 /// One that falls has landed when the ground is this near.
 const LANDS: f64 = 0.05;
-/// It did not walk so many metres in a tick: it was put there.
+/// It did not walk so many metres at once, nor so many a second: it was put
+/// there.
 const PUT: f64 = 3.0;
+const FASTEST: f64 = 40.0;
 /// Metres a second of a fall that is heard as it ends.
 const FELL: f32 = 1.5;
+/// Those followed in one tick, at most, that only characters may hear. Of more,
+/// each has its turn.
+const TURN: usize = 256;
 
 /// One character with a Footstep component.
 #[derive(Default)]
@@ -46,22 +45,37 @@ struct Walker {
     walked: f32,
     /// While it is in the air: how fast it fell, at most.
     falls: Option<f32>,
-    /// What was played last: no two steps in a row are the same.
-    last: Option<Recording>,
+    /// Seconds since it was followed last.
+    since: f32,
 }
 
 #[derive(Default)]
 pub struct Walkers {
     of: HashMap<Entity, Walker>,
+    turn: u64,
 }
 
 /// What is below a character.
-struct Ground {
-    object: Option<Entity>,
-    at: DVec3,
+#[derive(Debug)]
+pub struct Ground {
+    pub object: Option<Entity>,
+    pub at: DVec3,
     /// Metres from its feet down to it.
     gap: f64,
-    surface: Surface,
+    /// What its physics material says.
+    pub surface: Surface,
+}
+
+/// A foot that came down.
+#[derive(Debug)]
+pub struct Step {
+    /// The Footstep component.
+    pub instance: Entity,
+    /// How fast it went, or fell, metres a second.
+    pub speed: f32,
+    pub ground: Ground,
+    /// The player is near enough to hear it.
+    pub is_near: bool,
 }
 
 fn below(physics: &dyn Physics, object: Entity, at: DVec3) -> Option<Ground> {
@@ -81,7 +95,7 @@ fn below(physics: &dyn Physics, object: Entity, at: DVec3) -> Option<Ground> {
 }
 
 /// How hard a foot comes down at `speed`: 0.5 in a walk, 1 from a fast run on.
-fn force(speed: f32) -> f32 {
+pub fn force(speed: f32) -> f32 {
     (0.5 * (speed / WALK).powf(0.6)).min(1.0)
 }
 
@@ -103,10 +117,9 @@ impl Walker {
         step: f32,
     ) -> Option<(f32, Ground)> {
         let mut moved = at - self.at.replace(at)?;
-        if moved.length() > PUT || seconds <= 0.0 {
+        if moved.length() > PUT.max(FASTEST * f64::from(seconds)) || seconds <= 0.0 {
             *self = Self {
                 at: Some(at),
-                last: self.last,
                 ..Self::default()
             };
             return None;
@@ -164,10 +177,6 @@ impl Walker {
 }
 
 impl Walkers {
-    pub fn is_empty(&self) -> bool {
-        self.of.is_empty()
-    }
-
     /// `instance` began, or was written.
     pub fn add(&mut self, instance: Entity) {
         self.of.entry(instance).or_default();
@@ -177,31 +186,88 @@ impl Walkers {
         self.of.remove(&instance);
     }
 
-    /// The steps that are heard of the last `seconds` of the game.
-    pub fn sounds(
+    /// The steps of the last `seconds` of the game: of those the player may
+    /// hear, who are where `is_near` says, by how far their steps are heard,
+    /// and of the others too, while characters are `listening`.
+    pub fn follow(
         &mut self,
         world: &World,
         seconds: f32,
-        listener: Option<&ViewPose>,
-        dice: &mut impl FnMut() -> u64,
-    ) -> Vec<Sound> {
+        is_near: impl Fn(DVec3, f32) -> bool,
+        listening: bool,
+    ) -> Vec<Step> {
+        if self.of.is_empty() {
+            return Vec::new();
+        }
         let Some(physics) = physics_api::world::of(world) else {
             return Vec::new();
         };
-        let mut sounds = Vec::new();
+        let turns = self.of.len().div_ceil(TURN) as u64;
+        self.turn = self.turn.wrapping_add(1);
+        let turn = self.turn % turns;
+        let mut taken = Vec::new();
         for (&instance, walker) in &mut self.of {
             let Some(steps) = world.get::<FootstepComponent>(instance) else {
                 continue;
             };
             let at = DVec3::from(position_of(world, instance));
-            let far = listener.map_or(0.0, |l| distance(l, at.to_array()));
-            if !steps.enabled || far > steps.max_distance {
+            let is_near = is_near(at, steps.max_distance);
+            if !steps.enabled || !(is_near || listening && steps.noise_reach > 0.0) {
                 walker.at = None;
+                walker.since = 0.0;
+                continue;
+            }
+            walker.since += seconds;
+            // Entities are numbered one by one.
+            if !is_near && u64::from(instance.index()) % turns != turn {
                 continue;
             }
             let object = attachments::object_of(world, instance);
-            let step = walker.follow(world, physics, object, (at, seconds), steps.stride);
-            let Some((speed, ground)) = step else {
+            let since = std::mem::take(&mut walker.since);
+            let step = walker.follow(world, physics, object, (at, since), steps.stride);
+            taken.extend(step.map(|(speed, ground)| Step {
+                instance,
+                speed,
+                ground,
+                is_near,
+            }));
+        }
+        taken
+    }
+}
+
+/// How the steps that the player hears are played.
+#[cfg(feature = "playback")]
+pub mod played {
+    use std::collections::HashMap;
+
+    use pulsar_scenedb::{Entity, World};
+
+    use super::{Step, force};
+    use crate::asset::Asset;
+    use crate::component::{FootstepComponent, Place, Sound};
+    use crate::graph::{self, Parameters, Value};
+    use crate::music::Time;
+    use crate::recorded::{Bank, Recording};
+    use crate::strikes::played::surface_of;
+
+    /// `last` is what each component's last step was, so that no two in a row
+    /// are the same.
+    pub fn sounds(
+        world: &World,
+        steps: &[Step],
+        last: &mut HashMap<Entity, Recording>,
+        dice: &mut impl FnMut() -> u64,
+    ) -> Vec<Sound> {
+        let mut sounds = Vec::new();
+        for Step {
+            instance,
+            speed,
+            ground,
+            ..
+        } in steps.iter().filter(|step| step.is_near)
+        {
+            let Some(steps) = world.get::<FootstepComponent>(*instance) else {
                 continue;
             };
             let surface = ground.object.map_or(ground.surface, |object| {
@@ -209,19 +275,20 @@ impl Walkers {
             });
             let mut parameters = Parameters::new();
             let asset = if steps.sound_asset.is_empty() {
-                let recording = Bank::step(surface).take(walker.last, dice());
-                walker.last = Some(recording);
+                let before = last.get(instance).copied();
+                let recording = Bank::step(surface).take(before, dice());
+                last.insert(*instance, recording);
                 Asset::Own(recording)
             } else {
                 let surface = Value::Text(surface.name().to_owned());
                 parameters.insert(graph::SURFACE.to_owned(), surface);
-                parameters.insert(graph::SPEED.to_owned(), Value::Number(speed));
+                parameters.insert(graph::SPEED.to_owned(), Value::Number(*speed));
                 steps.sound_asset.0.as_str().into()
             };
             sounds.push(Sound {
                 asset,
                 channel: 0,
-                volume: steps.volume * force(speed),
+                volume: steps.volume * force(*speed),
                 pitch: 1.0 + 0.05 * ((dice() % 1000) as f32 / 500.0 - 1.0),
                 priority: steps.priority,
                 looping: false,
@@ -241,73 +308,26 @@ impl Walkers {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(all(test, feature = "playback"))]
+mod tests {
     use std::sync::Arc;
 
-    use physics_api::world::{Blast, Bulk, Found, Hit, LayerMask, PhysicsHere, Placed as At, Push};
+    use physics_api::world::PhysicsHere;
     use pulsar_scene_model::attachments::ComponentOwner;
     use pulsar_scene_model::components::{Transform, TransformValue};
 
     use super::*;
-
-    /// Level ground at a height of 0 that is grass, and gravel from an x of 0
-    /// on, or all of it `floor`'s; and crates of a metre.
-    pub struct Level {
-        pub floor: Option<Entity>,
-        pub crates: Vec<Entity>,
-    }
-
-    impl Physics for Level {
-        fn layers(&self, _: &str) -> LayerMask {
-            LayerMask::ALL
-        }
-
-        fn raycast(&self, ray: &Ray, _: &Filter) -> Option<Hit> {
-            let distance = ray.origin.y as f32;
-            let gravel = ray.origin.x >= 0.0;
-            (0.0..=ray.length).contains(&distance).then(|| Hit {
-                found: Found {
-                    object: self.floor,
-                    component: None,
-                    layers: LayerMask::ALL,
-                    surface: if gravel { "gravel" } else { "grass" },
-                },
-                point: DVec3::new(ray.origin.x, 0.0, ray.origin.z),
-                normal: Vec3::Y,
-                distance,
-            })
-        }
-
-        fn raycast_all(&self, _: &Ray, _: &Filter) -> Vec<Hit> {
-            Vec::new()
-        }
-
-        fn sweep(&self, _: &At, _: Vec3, _: f32, _: &Filter) -> Option<Hit> {
-            None
-        }
-
-        fn overlaps(&self, _: &At, _: &Filter) -> Vec<Found> {
-            Vec::new()
-        }
-
-        fn bulk(&self, object: Entity) -> Option<Bulk> {
-            self.crates.contains(&object).then_some(Bulk {
-                size: Vec3::ONE,
-                bottom: 0.0,
-            })
-        }
-
-        fn push(&self, _: Push) {}
-
-        fn blast(&self, _: Blast) {}
-    }
+    use crate::asset::Asset;
+    use crate::component::{Place, Sound};
+    use crate::moves::tests::Level;
+    use crate::recorded::{Bank, Recording};
 
     struct Walk {
         world: World,
         walkers: Walkers,
         character: Entity,
         floor: Entity,
+        last: HashMap<Entity, Recording>,
         dice: u64,
     }
 
@@ -333,6 +353,7 @@ pub(crate) mod tests {
                 walkers,
                 character,
                 floor,
+                last: HashMap::new(),
                 dice: 0,
             }
         }
@@ -356,10 +377,9 @@ pub(crate) mod tests {
                     *dice += 7;
                     *dice
                 };
-                sounds.extend(
-                    self.walkers
-                        .sounds(&self.world, TICK as f32, None, &mut dice),
-                );
+                let (world, last) = (&self.world, &mut self.last);
+                let steps = (self.walkers).follow(world, TICK as f32, |_, _| true, false);
+                sounds.extend(played::sounds(world, &steps, last, &mut dice));
             }
             sounds
         }

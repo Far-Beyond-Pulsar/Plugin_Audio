@@ -19,37 +19,29 @@ const SYSTEMS: &[System] = &[
     System::new("pulsar.audio.update", audio_component::system::update).after(&[COMPONENTS]),
     NOISES,
 ];
-/// A dedicated server plays nothing.
+/// A dedicated server plays nothing. Its characters hear what would be played.
 #[cfg(not(feature = "playback"))]
-const SYSTEMS: &[System] = &[NOISES];
+const SYSTEMS: &[System] = &[
+    System::new("pulsar.audio.moves", audio_component::moves::update).after(&[COMPONENTS]),
+    NOISES,
+];
 
 /// What a sound component's class does as an instance begins, changes and
 /// ends. What plays is followed by the system, so an instance has no tick.
-#[cfg(feature = "playback")]
 fn lifecycle<T: pulsar_component_lifecycle::WorldActor>() -> Option<ActorTable> {
     Some(ActorTable {
         tick: None,
         ..ActorTable::of_world::<T>()
     })
 }
-/// With nothing to play, nothing follows them.
-#[cfg(not(feature = "playback"))]
-fn lifecycle<T>() -> Option<ActorTable> {
-    None
-}
 
 /// An Impact Sound component hears what hits its object.
-#[cfg(feature = "playback")]
 fn impacts() -> Option<ActorTable> {
     Some(ActorTable {
-        handler_events: &[audio_component::system::HIT],
-        event: Some(audio_component::system::struck),
+        handler_events: &[audio_component::moves::HIT],
+        event: Some(audio_component::moves::struck),
         ..lifecycle::<ImpactSoundComponent>()?
     })
-}
-#[cfg(not(feature = "playback"))]
-fn impacts() -> Option<ActorTable> {
-    None
 }
 
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
@@ -86,6 +78,11 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: "audio.level",
         level_ended: audio_component::system::level_ended,
+    });
+    p.add(engine_backend::scene::game_hooks::LevelEndRegistration {
+        origin: p.origin(),
+        name: "audio.moves",
+        level_ended: audio_component::moves::level_ended,
     });
     p.add(engine_backend::scene::game_hooks::LevelEndRegistration {
         origin: p.origin(),

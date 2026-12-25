@@ -16,12 +16,18 @@
 //!
 //! The audio plugin answers, on a thread of its own and with one search for
 //! each noise, however many listen. It does so on a server that plays nothing
-//! too. While [`Noises::is_answered`] says no, there is no audio plugin, and
+//! too. It also says there which noises the level's own sounds make
+//! ([`Noises::take_made`]): steps, hits, and what plays. While [`Noises::is_answered`] says no, there is no audio plugin, and
 //! whoever asks does without.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 
 use glam::DVec3;
+use pulsar_scenedb::Entity;
+
+/// Noises that wait to be taken. In a din of more, the oldest are not heard.
+const MADE: usize = 1024;
 
 /// How a noise comes to one place.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,9 +69,32 @@ impl Noise {
     }
 }
 
-/// What is asked about noises in a world.
+/// What makes a noise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// A character's foot comes down, or it lands.
+    Step,
+    /// It hits another object.
+    Hit(Entity),
+    /// It plays a sound.
+    Sound,
+}
+
+/// A noise that the level's sounds made.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Made {
+    pub at: DVec3,
+    /// How far it carries in the open, metres.
+    pub reach: f32,
+    /// The object it comes from.
+    pub by: Entity,
+    pub cause: Cause,
+}
+
+/// What is asked about noises in a world, and those its sounds made.
 #[derive(Default)]
 pub struct Noises {
+    made: VecDeque<Made>,
     asked: Vec<Arc<Noise>>,
     answered: bool,
 }
@@ -85,6 +114,23 @@ impl Noises {
         });
         self.asked.push(Arc::clone(&noise));
         noise
+    }
+
+    /// The audio plugin tells of a noise.
+    pub fn make(&mut self, made: Made) {
+        if self.made.len() == MADE {
+            self.made.pop_front();
+        }
+        self.made.push_back(made);
+    }
+
+    pub fn is_made(&self) -> bool {
+        !self.made.is_empty()
+    }
+
+    /// What was made since the last call.
+    pub fn take_made(&mut self) -> VecDeque<Made> {
+        std::mem::take(&mut self.made)
     }
 
     pub fn is_asked(&self) -> bool {
