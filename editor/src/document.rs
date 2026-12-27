@@ -358,12 +358,14 @@ impl<C: Content> Document<C> {
         let text = content.to_text();
         let name = self.name().unwrap_or_default();
         self.writing += 1;
-        let written = editor_task_queue::writes::write(format!("Save {name}"), move || {
-            engine_fs::virtual_fs::write_file_atomically(&path, text.as_bytes())
-                .map_err(|error| error.to_string())
-                // Also logged: while the editor quits no document hears of it.
-                .inspect_err(|error| tracing::error!("audio: {}: {error}", path.display()))
-        });
+        let paths = vec![path.clone()];
+        let written =
+            editor_task_queue::writes::write_to(paths, format!("Save {name}"), move || {
+                engine_fs::virtual_fs::write_file_atomically(&path, text.as_bytes())
+                    .map_err(|error| error.to_string())
+                    // Also logged: while the editor quits no document hears of it.
+                    .inspect_err(|error| tracing::error!("audio: {}: {error}", path.display()))
+            });
         // Held until the file has it or refused it: closing the last view does
         // not lose which.
         let document = cx.entity();
@@ -407,7 +409,7 @@ impl<C: Content> Document<C> {
             TaskDescription::new(format!("Read {name}"), "audio", TaskDuration::Short),
             move |_| {
                 // What a save is still writing is what the file holds.
-                editor_task_queue::writes::wait();
+                editor_task_queue::writes::wait_for(&path);
                 C::read(&path)
             },
             |this, read, cx| {
