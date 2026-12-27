@@ -187,12 +187,17 @@ impl MixerPanel {
 
     /// Give the project a mixer, in a task, and show it here.
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        Self::in_task_in_window(
+        ui_common::close_hooks::wait_for_writes_on_quit(cx);
+        // It writes the mixer and the settings, so it goes with the saves.
+        let made = editor_task_queue::writes::write(
             "Make the project's mixer",
-            window,
-            cx,
             Document::<MixerFile>::create,
-            |this, made, window, cx| match made {
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let made = made
+                .await
+                .unwrap_or_else(|_| Err("it was not finished".to_owned()));
+            let _ = this.update_in(cx, |this, window, cx| match made {
                 Ok(path) => {
                     let document = Document::open(&path, window, cx);
                     this.show_document(document, cx);
@@ -201,8 +206,8 @@ impl MixerPanel {
                     this.failed = Some(t!("Audio.Mixer.NotMade", why = error).to_string());
                     cx.notify();
                 }
-            },
-        )
+            });
+        })
         .detach();
     }
 
@@ -551,6 +556,13 @@ mod tests {
         (panel, cx)
     }
 
+    fn document_of(
+        panel: &Entity<MixerPanel>,
+        cx: &VisualTestContext,
+    ) -> Entity<Document<MixerFile>> {
+        panel.read_with(cx, |panel, _| panel.document.clone())
+    }
+
     fn draw(cx: &mut VisualTestContext) {
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear());
@@ -588,6 +600,7 @@ mod tests {
         assert_eq!(mixer::read(&path).unwrap().buses[music].volume, 0.0);
         cx.update(|_, cx| assert!(panel.read(cx).tab_unsaved(cx)));
         panel.update(cx, |panel, cx| panel.save(cx));
+        crate::document::tests::until_written(&document_of(&panel, cx), cx);
         assert_eq!(mixer::read(&path).unwrap().buses[music].volume, -9.0);
         cx.update(|_, cx| assert!(!panel.read(cx).tab_unsaved(cx)));
 
