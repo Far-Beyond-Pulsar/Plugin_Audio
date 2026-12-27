@@ -55,18 +55,26 @@ impl Content for MixerFile {
     }
 }
 
-impl Document<MixerFile> {
-    /// The document of the open project's mixer: the default one, which
-    /// cannot be changed, when it has none.
-    pub fn of_project(window: &mut Window, cx: &mut App) -> Entity<Self> {
+/// What the open project has for a mixer.
+pub enum ProjectMixer {
+    File(PathBuf),
+    /// It has none: the default one, which cannot be changed.
+    None(MixerFile),
+}
+
+impl ProjectMixer {
+    /// Looks on disk: not for the UI thread.
+    pub fn find() -> Self {
         let config = engine_state::settings::global_config();
         let named = audio_component::settings::AudioConfig::from_config(config).mixer;
         match mixer::find(&named) {
-            Some(path) => Self::open(&path, window, cx),
-            None => cx.new(|_| Self::of(mixer::of_a_project_without_one())),
+            Some(path) => Self::File(path),
+            None => Self::None(mixer::of_a_project_without_one()),
         }
     }
+}
 
+impl Document<MixerFile> {
     /// Give the project a mixer of its own: the default one, to change.
     /// Writes to disk; returns the mixer's file.
     pub fn create() -> Result<PathBuf, String> {

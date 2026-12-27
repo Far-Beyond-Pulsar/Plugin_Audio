@@ -95,7 +95,7 @@ fn play_or_stop<E: Editor>(editor: &mut E, cx: &mut Context<E>) {
     let preview = editor.tab().preview.clone();
     if preview.read(cx).is_playing() {
         preview.update(cx, |preview, cx| preview.stop(cx));
-    } else {
+    } else if !editor.tab().document.read(cx).is_reading() {
         editor.play(cx);
     }
 }
@@ -145,8 +145,13 @@ pub fn status<E: Editor>(
     show: impl Fn(&mut E, &mut Context<E>) + 'static,
     cx: &mut Context<E>,
 ) -> Stateful<Div> {
-    let trouble = editor.tab().document.read(cx).trouble();
+    let document = editor.tab().document.read(cx);
+    let trouble = document.trouble();
+    let reading = document
+        .is_reading()
+        .then(|| t!("Audio.Document.Reading").to_string());
     let (text, color) = match (trouble, problem) {
+        _ if reading.is_some() => (reading.unwrap_or_default(), cx.theme().muted_foreground),
         (Some(trouble), _) => (trouble, cx.theme().danger),
         (None, Some(problem)) => (problem, cx.theme().warning),
         (None, None) => (String::new(), cx.theme().muted_foreground),
