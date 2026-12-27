@@ -1,6 +1,7 @@
 //! The mixer: its file's controls and the buses above, and one of its pages
 //! below.
 
+use editor_task_queue::{TaskDescription, TaskDuration};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -165,20 +166,37 @@ impl MixerPanel {
         self.live.is_some()
     }
 
-    /// Give the project a mixer, and show it here.
+    /// Give the project a mixer, in a task, and show it here.
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match Document::create(window, cx) {
-            Ok(document) => {
-                self._changes = cx.observe(&document, |_, _, cx| cx.notify());
-                self.document = document;
-                self.fields = Fields::default();
-                self.failed = None;
-            }
-            Err(error) => {
-                self.failed = Some(t!("Audio.Mixer.NotMade", why = error).to_string());
-            }
-        }
-        cx.notify();
+        let (sent, made) = smol::channel::bounded(1);
+        editor_task_queue::global().submit(
+            TaskDescription::new("Make the project's mixer", "audio", TaskDuration::Short),
+            move |_| {
+                let _ = sent.send_blocking(Document::<MixerFile>::create());
+                Ok::<(), String>(())
+            },
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(made) = made.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match made {
+                    Ok(path) => {
+                        let document = Document::open(&path, window, cx);
+                        this._changes = cx.observe(&document, |_, _, cx| cx.notify());
+                        this.document = document;
+                        this.fields = Fields::default();
+                        this.failed = None;
+                    }
+                    Err(error) => {
+                        this.failed = Some(t!("Audio.Mixer.NotMade", why = error).to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn show_bus(&mut self, bus: usize, cx: &mut Context<Self>) {
