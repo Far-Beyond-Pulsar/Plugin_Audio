@@ -484,9 +484,30 @@ pub fn find(reference: &str) -> Option<PathBuf> {
         .find(|path| engine_fs::virtual_fs::is_file(path))
 }
 
+/// A mixer read before a session starts, off the thread that starts it: the
+/// reference it was read for, [`changes`] then, and the mixer.
+static AHEAD: Mutex<Option<(String, u64, Arc<MixerFile>)>> = Mutex::new(None);
+
+/// Read the project's mixer now for the next [`load`] of it.
+pub fn load_project_ahead() {
+    let config = engine_state::settings::global_config();
+    let reference = &crate::settings::AudioConfig::from_config(config).mixer;
+    let read_at = changes();
+    let mixer = load(reference);
+    *AHEAD.lock().unwrap_or_else(PoisonError::into_inner) =
+        Some((reference.to_owned(), read_at, mixer));
+}
+
 /// The mixer the project setting `reference` names, as it is edited if it
 /// is. The default one, with a warning, when it cannot be read.
 pub fn load(reference: &str) -> Arc<MixerFile> {
+    let ahead = AHEAD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take_if(|(of, read_at, _)| of.as_str() == reference && *read_at == changes());
+    if let Some((_, _, mixer)) = ahead {
+        return mixer;
+    }
     if reference.trim().is_empty() {
         return Arc::new(of_a_project_without_one());
     }

@@ -93,6 +93,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         name: "audio.noises",
         level_ended: audio_component::noises::level_ended,
     });
+    // Play in the editor reads the mixer before the game starts ticking.
+    #[cfg(feature = "playback")]
+    p.add(engine_backend::scene::game_hooks::GameSessionPrepare {
+        origin: p.origin(),
+        name: "audio.mixer",
+        prepare: |_| audio_component::mixer::load_project_ahead(),
+    });
     // A paused game is silent at once.
     #[cfg(feature = "playback")]
     p.add(engine_backend::scene::game_hooks::PauseRegistration {
