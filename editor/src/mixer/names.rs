@@ -6,6 +6,7 @@ use std::any::TypeId;
 use audio_component::mixer::{BusName, MixName, MixerFile};
 use audio_component::music::{Time, TimeName};
 use audio_component::settings::{HeardOn, HeardOnName};
+use editor_task_queue::{TaskDescription, TaskDuration};
 use gpui::*;
 use pulsar_reflection::{
     BoundPropertyEditor, PropertyEditorArgs, PropertyEditorFactory, PropertyWriteBack,
@@ -14,6 +15,7 @@ use pulsar_reflection::{
 use ui::Sizable as _;
 use ui::button::Button;
 use ui::menu::PopupMenuItem;
+use ui_common::in_task::InTask as _;
 
 /// A name that is one of those there are, in a mixer mostly.
 trait Named: From<String> + std::ops::Deref<Target = str> + Send + 'static {
@@ -49,25 +51,50 @@ struct NamePicker {
     id: SharedString,
     value: String,
     names: fn(&MixerFile) -> Vec<String>,
+    /// What [`Self::names`] found in the mixer last read, and what that was:
+    /// the project's mixer setting and [`audio_component::mixer::changes`].
+    listed: Vec<String>,
+    listed_of: Option<(String, u64)>,
+    reading: Option<Task<()>>,
     write: fn(String, &PropertyWriteBack, &mut Window, &mut App),
     write_back: PropertyWriteBack,
 }
 
+impl NamePicker {
+    /// Read the names again, in a task, when the mixer is another or changed.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let config = engine_state::settings::global_config();
+        let named = audio_component::settings::AudioConfig::from_config(config).mixer;
+        let of = (named, audio_component::mixer::changes());
+        if self.listed_of.as_ref() == Some(&of) {
+            return;
+        }
+        let (names, named) = (self.names, of.0.clone());
+        self.listed_of = Some(of);
+        self.reading = Some(cx.in_task(
+            TaskDescription::new("Read the mixer's names", "audio", TaskDuration::Short),
+            // As the mixer is now, edits that are not saved included.
+            move |_| names(&audio_component::mixer::load(&named)),
+            |this: &mut Self, listed, cx| {
+                this.listed = listed;
+                cx.notify();
+            },
+        ));
+    }
+}
+
 impl Render for NamePicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh(cx);
         let view = cx.entity();
-        let (value, names) = (self.value.clone(), self.names);
+        let (value, names) = (self.value.clone(), self.listed.clone());
         let picker = Button::new(self.id.clone())
             .label(value.clone())
             .dropdown_caret(true)
             .outline()
             .xsmall()
             .dropdown_menu_with_anchor(Corner::TopLeft, move |menu, _, _| {
-                // As the mixer is now, edits that are not saved included.
-                let config = engine_state::settings::global_config();
-                let named = audio_component::settings::AudioConfig::from_config(config).mixer;
-                let names = names(&audio_component::mixer::load(&named));
-                names.into_iter().fold(menu, |menu, name| {
+                names.clone().into_iter().fold(menu, |menu, name| {
                     let view = view.clone();
                     let item = PopupMenuItem::new(name.clone())
                         .checked(audio_component::mixer::same(&name, &value));
@@ -95,6 +122,9 @@ fn picker<T: Named>(
         id: format!("audio-name-{}-{}", args.id_prefix, args.prop_name).into(),
         value: value.map_or(String::new(), |name| name.to_string()),
         names: T::of,
+        listed: Vec::new(),
+        listed_of: None,
+        reading: None,
         write: |name, write_back, window, cx| write_back(Box::new(T::from(name)), window, cx),
         write_back: args.write_back.clone(),
     };

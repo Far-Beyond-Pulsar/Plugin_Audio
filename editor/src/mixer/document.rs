@@ -2,7 +2,7 @@
 //! sessions play through meanwhile, and the project's own.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use audio_component::mixer::{self, MixerFile};
@@ -68,7 +68,8 @@ impl Document<MixerFile> {
     }
 
     /// Give the project a mixer of its own: the default one, to change.
-    pub fn create(window: &mut Window, cx: &mut App) -> Result<Entity<Self>, String> {
+    /// Writes to disk; returns the mixer's file.
+    pub fn create() -> Result<PathBuf, String> {
         let project = engine_state::get_project_path().ok_or("no project is open")?;
         let project = Path::new(&project);
         let path = project.join(NEW);
@@ -84,7 +85,7 @@ impl Document<MixerFile> {
             .ok_or("the project's settings cannot be saved")?
             .save_changed()
             .map_err(|error| error.to_string())?;
-        Ok(Self::open(&path, window, cx))
+        Ok(path)
     }
 
     /// Hear the bus called `name` alone, with the others that are.
