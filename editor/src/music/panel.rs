@@ -330,6 +330,7 @@ mod tests {
         draw(cx);
         assert_eq!(music(&panel, cx), made);
         document.update(cx, |document, cx| document.save(cx));
+        crate::document::tests::until_written(&document, cx);
         assert_eq!(Music::read(&path).unwrap(), made);
         cx.update(|_, cx| assert!(!panel.read(cx).tab_unsaved(cx)));
     }

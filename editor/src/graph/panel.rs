@@ -551,6 +551,7 @@ mod tests {
             document.redo(cx);
             document.save(cx);
         });
+        crate::document::tests::until_written(&document, cx);
         assert_eq!(SoundGraph::read(&path).unwrap(), graph(&panel, cx));
         cx.update(|_, cx| assert!(!panel.read(cx).tab_unsaved(cx)));
     }

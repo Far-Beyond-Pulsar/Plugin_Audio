@@ -78,8 +78,12 @@ pub struct Document<C: Content> {
     unreadable: Option<String>,
     failed: Option<String>,
     share: Option<Rc<ModelShare>>,
-    /// Someone else's edits that are not saved.
+    /// What the file lacks and the history does not know: someone else's
+    /// edits, or edits made while an older state was being written.
     others: bool,
+    /// Saves handed over that are not on disk yet. Until they are, the
+    /// document is unsaved.
+    writing: usize,
     /// The file is being read. Nothing is changed or saved until it is, so
     /// that what arrives overwrites no edit. A newer read replaces this one,
     /// and closing the document drops it.
@@ -134,6 +138,7 @@ impl<C: Content> Document<C> {
             failed: None,
             share: None,
             others: false,
+            writing: 0,
             reading: None,
         }
     }
@@ -178,7 +183,7 @@ impl<C: Content> Document<C> {
     }
 
     pub fn is_changed(&self) -> bool {
-        self.others || lock(&self.history).is_dirty()
+        self.writing > 0 || self.others || lock(&self.history).is_dirty()
     }
 
     pub fn can_undo(&self) -> bool {
@@ -341,17 +346,48 @@ impl<C: Content> Document<C> {
         }
     }
 
+    /// Write the file, off the UI thread and after the saves asked for
+    /// before. The document stays unsaved until the file has it, and when the
+    /// write fails.
     pub fn save(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.path.as_ref().filter(|_| self.can_edit()) else {
+        let Some(path) = self.path.clone().filter(|_| self.can_edit()) else {
             return;
         };
-        let text = self.content.to_text();
-        match engine_fs::virtual_fs::write_file_atomically(path, text.as_bytes()) {
-            Ok(()) => {
+        ui_common::close_hooks::wait_for_writes_on_quit(cx);
+        let content = self.content.clone();
+        let text = content.to_text();
+        let name = self.name().unwrap_or_default();
+        self.writing += 1;
+        let written = editor_task_queue::writes::write(format!("Save {name}"), move || {
+            engine_fs::virtual_fs::write_file_atomically(&path, text.as_bytes())
+                .map_err(|error| error.to_string())
+                // Also logged: while the editor quits no document hears of it.
+                .inspect_err(|error| tracing::error!("audio: {}: {error}", path.display()))
+        });
+        // Held until the file has it or refused it: closing the last view does
+        // not lose which.
+        let document = cx.entity();
+        cx.spawn(async move |_, cx| {
+            let written = written
+                .await
+                .unwrap_or_else(|_| Err("the save did not finish".to_owned()));
+            document.update(cx, |document, cx| document.saved(content, written, cx));
+        })
+        .detach();
+        self.changed(cx);
+    }
+
+    /// The write of `content` ended.
+    fn saved(&mut self, content: C, written: Result<(), String>, cx: &mut Context<Self>) {
+        self.writing -= 1;
+        match written {
+            Ok(()) if self.content == content => {
                 lock(&self.history).mark_saved();
                 (self.others, self.failed) = (false, None);
             }
-            Err(error) => self.failed = Some(error.to_string()),
+            // Changed since: the file has an older state than the one shown.
+            Ok(()) => (self.others, self.failed) = (true, None),
+            Err(error) => self.failed = Some(error),
         }
         self.changed(cx);
     }
@@ -369,7 +405,11 @@ impl<C: Content> Document<C> {
         let name = self.name().unwrap_or_default();
         self.reading = Some(cx.in_task(
             TaskDescription::new(format!("Read {name}"), "audio", TaskDuration::Short),
-            move |_| C::read(&path),
+            move |_| {
+                // What a save is still writing is what the file holds.
+                editor_task_queue::writes::wait();
+                C::read(&path)
+            },
             |this, read, cx| {
                 this.reading = None;
                 match read {
@@ -465,6 +505,41 @@ pub(crate) mod tests {
         }
     }
 
+    /// Run until every save has reached its document.
+    pub fn until_written<C: Content>(document: &Entity<Document<C>>, cx: &mut VisualTestContext) {
+        let give_up = Instant::now() + Duration::from_secs(30);
+        loop {
+            cx.run_until_parked();
+            if document.read_with(cx, |document, _| document.writing == 0) {
+                return;
+            }
+            assert!(Instant::now() < give_up, "the file is not written");
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    fn opened<'a>(
+        path: &Path,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Document<MixerFile>>, &'a mut VisualTestContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            ui::init(cx);
+            ui::themes::init(cx);
+        });
+        let text = MixerFile::default().to_text();
+        engine_fs::virtual_fs::write_file(path, text.as_bytes()).unwrap();
+        let cx = cx.add_empty_window();
+        let document = cx.update(|window, cx| Document::<MixerFile>::open(path, window, cx));
+        until_read(&document, cx);
+        (document, cx)
+    }
+
+    /// The volume of the second bus in the file.
+    fn in_file(path: &Path) -> f32 {
+        audio_component::mixer::read(path).unwrap().buses[1].volume
+    }
+
     fn set_volume(
         document: &mut Document<MixerFile>,
         to: f32,
@@ -505,6 +580,89 @@ pub(crate) mod tests {
         document.read_with(cx, |document, _| {
             assert_eq!(document.content(), &file);
             assert!(!document.is_changed() && !document.can_undo());
+        });
+    }
+
+    #[gpui::test]
+    fn a_save_is_written_off_the_ui_thread_and_unsaved_until_it_is(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Game.mixer");
+        let (document, cx) = opened(&path, cx);
+        // Holds the writer, so the save cannot be done yet.
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        drop(editor_task_queue::writes::write(
+            "Hold the writer",
+            move || gate.recv(),
+        ));
+
+        document.update(cx, |document, cx| {
+            set_volume(document, -20.0, cx);
+            document.save(cx);
+            assert!(document.is_changed(), "not saved before the file has it");
+        });
+        assert_eq!(in_file(&path), 0.0, "nothing was written on this thread");
+        // An edit meanwhile, then another save: the older lands first.
+        document.update(cx, |document, cx| {
+            set_volume(document, -12.0, cx);
+            document.save(cx);
+        });
+        open.send(()).unwrap();
+        until_written(&document, cx);
+        assert_eq!(in_file(&path), -12.0);
+        document.read_with(cx, |document, _| assert!(!document.is_changed()));
+    }
+
+    #[gpui::test]
+    fn what_is_edited_while_a_save_is_written_stays_unsaved(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Game.mixer");
+        let (document, cx) = opened(&path, cx);
+        document.update(cx, |document, cx| {
+            set_volume(document, -20.0, cx);
+            document.save(cx);
+            // Back to what the history calls saved, while the edit is written.
+            document.undo(cx);
+        });
+        until_written(&document, cx);
+        assert_eq!(in_file(&path), -20.0);
+        document.read_with(cx, |document, _| {
+            assert!(document.is_changed(), "the file differs from what is shown");
+        });
+    }
+
+    #[gpui::test]
+    fn a_save_that_fails_leaves_the_document_unsaved(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Game.mixer");
+        let (document, cx) = opened(&path, cx);
+        // A folder in the file's place: nothing can be written there.
+        engine_fs::virtual_fs::delete_path(&path).unwrap();
+        engine_fs::virtual_fs::create_dir_all(&path).unwrap();
+        document.update(cx, |document, cx| {
+            set_volume(document, -20.0, cx);
+            document.save(cx);
+        });
+        until_written(&document, cx);
+        document.read_with(cx, |document, _| {
+            assert!(document.is_changed() && document.trouble().is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn reverting_reads_what_a_save_is_still_writing(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Game.mixer");
+        let (document, cx) = opened(&path, cx);
+        document.update(cx, |document, cx| {
+            set_volume(document, -20.0, cx);
+            document.save(cx);
+            document.revert(cx);
+        });
+        until_read(&document, cx);
+        until_written(&document, cx);
+        document.read_with(cx, |document, _| {
+            assert_eq!(document.content().buses[1].volume, -20.0);
+            assert!(!document.is_changed());
         });
     }
 }
