@@ -12,6 +12,8 @@
 
 Each of the first four has `play` and `stop` Blueprint methods (the first also `set_source_channel`), a `priority` (default 1, music 20) and the `bus` of the mixer it plays into. A call queues a request in the world, which
 the `pulsar.audio.update` system takes on the next tick, so a sound outlives an object destroyed by the same script.
+`stop` turns `play_on_start` of an Audio Source or Ambient Sound off, so one that was stopped is still silent when the
+player comes back to it in a level that streams, or loads the game.
 The listener is the session's `ViewPose`. The editor's own, unplayed world is silent.
 
 ## Speakers in the world

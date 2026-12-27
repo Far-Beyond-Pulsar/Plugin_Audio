@@ -950,6 +950,21 @@ fn tell(world: &mut World, instance: Entity, name: &str, value: Value) {
     request(world, told);
 }
 
+/// A source that was stopped does not start with the game again. Its object may
+/// leave a level that streams and come back, which is a start like any other.
+fn stay_silent(world: &mut World, instance: Entity) {
+    if let Some(mut source) = world.get_mut::<AudioSourceComponent>(instance)
+        && source.play_on_start
+    {
+        source.play_on_start = false;
+    }
+    if let Some(mut zone) = world.get_mut::<AmbientSoundComponent>(instance)
+        && zone.play_on_start
+    {
+        zone.play_on_start = false;
+    }
+}
+
 macro_rules! sound_methods {
     ($component:ident, $name:expr) => {
         sound_methods!($component, $name, |_: &$component| 0.0);
@@ -1007,12 +1022,15 @@ macro_rules! sound_methods {
                 Ok(())
             }
 
-            /// Stop what this component is playing.
+            /// Stop what this component is playing. An Audio Source or an
+            /// Ambient Sound then has `play_on_start` off: it is silent until
+            /// it is played, also in a game that is saved and loaded.
             #[world_method(category = "Audio")]
             fn stop(world: &mut World, entity: Entity) -> Result<(), String> {
                 let fade = world.get::<$component>(entity).map_or(0.0, $fade_out);
                 let player = Player::Component(entity);
                 request(world, AudioRequest::Stop { player, fade });
+                stay_silent(world, entity);
                 Ok(())
             }
         }
@@ -1117,6 +1135,45 @@ mod tests {
             "{taken:?}"
         );
         assert!(take_requests(&mut world).is_empty());
+    }
+
+    #[test]
+    fn a_loop_that_was_stopped_neither_leaves_nor_starts_again() {
+        use crate::reach;
+
+        let mut world = World::new();
+        let (radio, wind) = (world.spawn(), world.spawn());
+        let source = AudioSourceComponent {
+            looping: true,
+            ..AudioSourceComponent::default()
+        };
+        let zone = AmbientSoundComponent {
+            radius: 50.0,
+            ..AmbientSoundComponent::default()
+        };
+        assert!(reach::of_source(&source).is_some() && reach::of_zone(&zone).is_some());
+        world.insert(radio, source);
+        world.insert(wind, zone);
+        AudioSourceComponent::stop(&mut world, radio).unwrap();
+        AmbientSoundComponent::stop(&mut world, wind).unwrap();
+
+        let stops = take_requests(&mut world);
+        assert!(
+            matches!(
+                &stops[..],
+                [AudioRequest::Stop { .. }, AudioRequest::Stop { .. }]
+            ),
+            "{stops:?}"
+        );
+        let source = world.get::<AudioSourceComponent>(radio).unwrap();
+        let zone = world.get::<AmbientSoundComponent>(wind).unwrap();
+        // One that comes back starts by this alone.
+        assert!(!source.play_on_start && !zone.play_on_start);
+        assert_eq!(
+            (reach::of_source(source), reach::of_zone(zone)),
+            (None, None),
+            "it stays in the world"
+        );
     }
 
     #[cfg(feature = "playback")]
