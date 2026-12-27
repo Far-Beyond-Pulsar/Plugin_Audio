@@ -2,8 +2,9 @@
 
 use audio_component::{
     AmbientSoundComponent, AudioSourceComponent, FootstepComponent, ImpactSoundComponent,
-    MusicComponent, SoundEffectComponent, VoiceChatComponent,
+    MusicComponent, SoundEffectComponent, VoiceChatComponent, reach,
 };
+use engine_backend::scene::level_streaming::StreamingRole;
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use pulsar_component_lifecycle::ActorTable;
 use pulsar_world_registry::System;
@@ -49,30 +50,37 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         .class::<AudioSourceComponent>(ClassSpec {
             systems: SYSTEMS,
             actor: lifecycle::<AudioSourceComponent>(),
+            streams_metres: Some(reach::of_source),
             ..ClassSpec::default()
         })
         .class::<AmbientSoundComponent>(ClassSpec {
             actor: lifecycle::<AmbientSoundComponent>(),
+            streams_metres: Some(reach::of_zone),
             ..ClassSpec::default()
         })
         .class::<SoundEffectComponent>(ClassSpec {
             actor: lifecycle::<SoundEffectComponent>(),
+            role: Some(StreamingRole::Behaviour),
             ..ClassSpec::default()
         })
         .class::<MusicComponent>(ClassSpec {
             actor: lifecycle::<MusicComponent>(),
+            role: Some(StreamingRole::Behaviour),
             ..ClassSpec::default()
         })
         .class::<ImpactSoundComponent>(ClassSpec {
             actor: impacts(),
+            streams: Some(reach::nothing),
             ..ClassSpec::default()
         })
         .class::<FootstepComponent>(ClassSpec {
             actor: lifecycle::<FootstepComponent>(),
+            streams: Some(reach::nothing),
             ..ClassSpec::default()
         })
         .class::<VoiceChatComponent>(ClassSpec {
             actor: lifecycle::<VoiceChatComponent>(),
+            role: Some(StreamingRole::Behaviour),
             ..ClassSpec::default()
         });
 

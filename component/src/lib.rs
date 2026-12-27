@@ -62,6 +62,7 @@ pub mod natives;
 pub mod noises;
 #[cfg(all(feature = "playback", any(target_os = "android", target_os = "ios")))]
 mod phone;
+pub mod reach;
 #[cfg(feature = "playback")]
 pub mod recorded;
 #[cfg(feature = "playback")]
