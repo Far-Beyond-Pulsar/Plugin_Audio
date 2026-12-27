@@ -129,6 +129,10 @@ pub struct AudioSourceComponent {
     /// while it loops. 0 is not noticed.
     #[property(min = 0.0, max = 1000.0, step = 0.5, category = "Falloff")]
     pub noise_reach: f32,
+    /// A script stopped it, so it does not start with the game until it is
+    /// played. Only `play` and `stop` write it, and the editor does not show it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_stopped: bool,
 }
 
 impl Default for AudioSourceComponent {
@@ -147,6 +151,7 @@ impl Default for AudioSourceComponent {
             max_distance: 30.0,
             ignores_walls: false,
             noise_reach: 0.0,
+            is_stopped: false,
         }
     }
 }
@@ -185,6 +190,10 @@ pub struct AmbientSoundComponent {
     /// Distance past the radius over which the bed fades to silence.
     #[property(min = 0.01, max = 10000.0, step = 0.5, category = "Zone")]
     pub zone_fade: f32,
+    /// A script stopped it, so it does not start with the game until it is
+    /// played. Only `play` and `stop` write it, and the editor does not show it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_stopped: bool,
 }
 
 impl Default for AmbientSoundComponent {
@@ -199,6 +208,7 @@ impl Default for AmbientSoundComponent {
             priority: 1.0,
             radius: 0.0,
             zone_fade: 8.0,
+            is_stopped: false,
         }
     }
 }
@@ -950,19 +960,31 @@ fn tell(world: &mut World, instance: Entity, name: &str, value: Value) {
     request(world, told);
 }
 
-/// A source that was stopped does not start with the game again. Its object may
-/// leave a level that streams and come back, which is a start like any other.
-fn stay_silent(world: &mut World, instance: Entity) {
-    if let Some(mut source) = world.get_mut::<AudioSourceComponent>(instance)
-        && source.play_on_start
-    {
-        source.play_on_start = false;
+/// Remember whether a source that starts with the game was stopped. Its object
+/// may leave a level that streams and come back, or be loaded from a save, and
+/// each is a start like any other.
+fn set_stopped(world: &mut World, instance: Entity, is_stopped: bool) {
+    // Written only when it changes, so that nothing counts as changed by play
+    // that is not.
+    if let Some(mut source) = world.get_mut::<AudioSourceComponent>(instance) {
+        let is_stopped = is_stopped && source.play_on_start;
+        if source.is_stopped != is_stopped {
+            source.is_stopped = is_stopped;
+        }
     }
-    if let Some(mut zone) = world.get_mut::<AmbientSoundComponent>(instance)
-        && zone.play_on_start
-    {
-        zone.play_on_start = false;
+    if let Some(mut zone) = world.get_mut::<AmbientSoundComponent>(instance) {
+        let is_stopped = is_stopped && zone.play_on_start;
+        if zone.is_stopped != is_stopped {
+            zone.is_stopped = is_stopped;
+        }
     }
+}
+
+/// Whether a script stopped the source or zone and has not played it since.
+pub(crate) fn is_stopped(world: &World, instance: Entity) -> bool {
+    let source = world.get::<AudioSourceComponent>(instance);
+    let zone = world.get::<AmbientSoundComponent>(instance);
+    source.is_some_and(|source| source.is_stopped) || zone.is_some_and(|zone| zone.is_stopped)
 }
 
 macro_rules! sound_methods {
@@ -974,7 +996,7 @@ macro_rules! sound_methods {
         impl $component {
             /// Play this component's sound from the start.
             #[world_method(category = "Audio")]
-            fn play(world: &mut World, entity: Entity) -> Result<(), String> {
+            pub fn play(world: &mut World, entity: Entity) -> Result<(), String> {
                 let component = world
                     .get::<$component>(entity)
                     .ok_or_else(|| format!("{} is missing", $name))?;
@@ -985,6 +1007,7 @@ macro_rules! sound_methods {
                     return Err(format!("{} has no sound_asset", $name));
                 }
                 let sound = component.sound(world, entity);
+                set_stopped(world, entity, false);
                 request(
                     world,
                     AudioRequest::Play {
@@ -1023,14 +1046,15 @@ macro_rules! sound_methods {
             }
 
             /// Stop what this component is playing. An Audio Source or an
-            /// Ambient Sound then has `play_on_start` off: it is silent until
-            /// it is played, also in a game that is saved and loaded.
+            /// Ambient Sound that starts with the game then stays silent until
+            /// it is played, also when the game is loaded or its object is
+            /// disabled and enabled.
             #[world_method(category = "Audio")]
-            fn stop(world: &mut World, entity: Entity) -> Result<(), String> {
+            pub fn stop(world: &mut World, entity: Entity) -> Result<(), String> {
                 let fade = world.get::<$component>(entity).map_or(0.0, $fade_out);
                 let player = Player::Component(entity);
                 request(world, AudioRequest::Stop { player, fade });
-                stay_silent(world, entity);
+                set_stopped(world, entity, true);
                 Ok(())
             }
         }
@@ -1138,42 +1162,65 @@ mod tests {
     }
 
     #[test]
-    fn a_loop_that_was_stopped_neither_leaves_nor_starts_again() {
-        use crate::reach;
+    fn a_save_says_that_a_loop_was_stopped_until_it_is_played() {
+        fn saved<T: pulsar_scenedb::Component + Serialize>(
+            world: &World,
+            instance: Entity,
+        ) -> serde_json::Value {
+            serde_json::to_value(world.get::<T>(instance).unwrap()).unwrap()
+        }
 
         let mut world = World::new();
         let (radio, wind) = (world.spawn(), world.spawn());
         let source = AudioSourceComponent {
-            looping: true,
+            sound_asset: "song.ogg".into(),
             ..AudioSourceComponent::default()
         };
         let zone = AmbientSoundComponent {
-            radius: 50.0,
+            sound_asset: "wind.ogg".into(),
             ..AmbientSoundComponent::default()
         };
-        assert!(reach::of_source(&source).is_some() && reach::of_zone(&zone).is_some());
         world.insert(radio, source);
         world.insert(wind, zone);
+        let states = |world: &World| {
+            [
+                saved::<AudioSourceComponent>(world, radio),
+                saved::<AmbientSoundComponent>(world, wind),
+            ]
+        };
+        let authored = states(&world);
+        for state in &authored {
+            assert!(state.get("is_stopped").is_none(), "{state}");
+        }
+
         AudioSourceComponent::stop(&mut world, radio).unwrap();
         AmbientSoundComponent::stop(&mut world, wind).unwrap();
+        for state in states(&world) {
+            assert_eq!(state["is_stopped"], true);
+            assert_eq!(state["play_on_start"], true, "as its author set it");
+        }
 
-        let stops = take_requests(&mut world);
-        assert!(
-            matches!(
-                &stops[..],
-                [AudioRequest::Stop { .. }, AudioRequest::Stop { .. }]
-            ),
-            "{stops:?}"
-        );
-        let source = world.get::<AudioSourceComponent>(radio).unwrap();
-        let zone = world.get::<AmbientSoundComponent>(wind).unwrap();
-        // One that comes back starts by this alone.
-        assert!(!source.play_on_start && !zone.play_on_start);
-        assert_eq!(
-            (reach::of_source(source), reach::of_zone(zone)),
-            (None, None),
-            "it stays in the world"
-        );
+        AudioSourceComponent::play(&mut world, radio).unwrap();
+        AmbientSoundComponent::play(&mut world, wind).unwrap();
+        assert_eq!(states(&world), authored, "play left nothing to save");
+
+        // Of a level or a save from before there was such a state.
+        let [source, _] = authored;
+        let source: AudioSourceComponent = serde_json::from_value(source).unwrap();
+        assert!(!source.is_stopped);
+    }
+
+    #[test]
+    fn a_stop_leaves_a_source_alone_that_waits_for_a_script() {
+        let mut world = World::new();
+        let bell = world.spawn();
+        let source = AudioSourceComponent {
+            play_on_start: false,
+            ..AudioSourceComponent::default()
+        };
+        world.insert(bell, source);
+        AudioSourceComponent::stop(&mut world, bell).unwrap();
+        assert!(!is_stopped(&world, bell));
     }
 
     #[cfg(feature = "playback")]
