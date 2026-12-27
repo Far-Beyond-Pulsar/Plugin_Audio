@@ -162,13 +162,14 @@ impl MusicPanel {
     /// Follow the document: what is wrong with it, its waves, and what plays.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let music = self.music(cx).clone();
-        self.problems = check(&music);
+        let reading = self.tab.document.read(cx).is_reading();
+        self.problems = if reading { Vec::new() } else { check(&music) };
         self.waves.read(
             music.files().into_iter(),
             |this: &mut Self| &mut this.waves,
             cx,
         );
-        if !self.selected.is_in(&music) {
+        if !reading && !self.selected.is_in(&music) {
             self.selected = Selected::Piece;
         }
         self.tab
@@ -265,13 +266,18 @@ mod tests {
             ui::themes::init(cx);
         });
         let mut made = None;
+        // The file is read by a worker thread.
+        cx.executor().allow_parking();
         let (_, cx) = cx.add_window_view(|window, cx| {
             let panel = cx.new(|cx| MusicPanel::new(path, window, cx));
             made = Some(panel.clone());
             ui::Root::new(panel.into(), window, cx)
         });
+        let panel = made.unwrap();
+        let document = panel.read_with(cx, |panel, _| panel.tab.document.clone());
+        crate::document::tests::until_read(&document, cx);
         draw(cx);
-        (made.unwrap(), cx)
+        (panel, cx)
     }
 
     fn draw(cx: &mut VisualTestContext) {

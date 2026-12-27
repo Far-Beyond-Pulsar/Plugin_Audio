@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use editor_task_queue::{TaskDescription, TaskDuration};
 use gpui::*;
 use plugin_editor_api::undo::lock;
 use plugin_editor_api::{SharedHistory, UndoEntry};
@@ -18,12 +19,13 @@ use ui::button::{Button, ButtonVariants as _};
 use ui::collab::{Change, ModelShare, SharedModel, share_model};
 use ui::confirm::Confirmation;
 use ui::{Disableable as _, IconName, Sizable as _};
+use ui_common::in_task::InTask as _;
 
 /// Changes to one thing that are closer together are undone together: a drag.
 const TOGETHER: Duration = Duration::from_millis(900);
 
 /// What a document holds.
-pub trait Content: Clone + PartialEq + Default + 'static {
+pub trait Content: Clone + PartialEq + Default + Send + 'static {
     /// What is tried out in the editor and is not saved.
     type Trial: Default;
     /// The parts of [`shared`](Self::shared) that others get.
@@ -78,6 +80,10 @@ pub struct Document<C: Content> {
     share: Option<Rc<ModelShare>>,
     /// Someone else's edits that are not saved.
     others: bool,
+    /// The file is being read. Nothing is changed or saved until it is, so
+    /// that what arrives overwrites no edit. A newer read replaces this one,
+    /// and closing the document drops it.
+    reading: Option<Task<()>>,
 }
 
 /// The open documents, by file.
@@ -106,12 +112,9 @@ impl<C: Content> Document<C> {
             })
             .detach();
             let mut document = Self::of(C::default());
-            match C::read(path) {
-                Ok(content) => document.content = content,
-                Err(error) => document.unreadable = Some(error),
-            }
             document.path = Some(path.to_path_buf());
             document.share = Some(Rc::new(share_model(C::SHARED, window, cx)));
+            document.read_file(cx);
             document
         });
         let open = cx.default_global::<Open<C>>();
@@ -131,7 +134,14 @@ impl<C: Content> Document<C> {
             failed: None,
             share: None,
             others: false,
+            reading: None,
         }
+    }
+
+    /// Whether the content is not here yet: what [`content`](Self::content)
+    /// gives is a placeholder, or what is being given up.
+    pub fn is_reading(&self) -> bool {
+        self.reading.is_some()
     }
 
     pub fn content(&self) -> &C {
@@ -164,7 +174,7 @@ impl<C: Content> Document<C> {
     }
 
     pub fn can_edit(&self) -> bool {
-        self.path.is_some() && self.unreadable.is_none()
+        self.path.is_some() && self.unreadable.is_none() && self.reading.is_none()
     }
 
     pub fn is_changed(&self) -> bool {
@@ -348,16 +358,30 @@ impl<C: Content> Document<C> {
 
     /// Read the file again, without what was not saved.
     pub fn revert(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = &self.path else {
+        self.read_file(cx);
+    }
+
+    /// Take what the file holds, read in a task, in place of the content.
+    fn read_file(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
             return;
         };
-        match C::read(path) {
-            Ok(content) => (self.content, self.unreadable) = (content, None),
-            Err(error) => self.unreadable = Some(error),
-        }
-        lock(&self.history).clear();
-        (self.others, self.failed) = (false, None);
-        self.changed(cx);
+        let name = self.name().unwrap_or_default();
+        self.reading = Some(cx.in_task(
+            TaskDescription::new(format!("Read {name}"), "audio", TaskDuration::Short),
+            move |_| C::read(&path),
+            |this, read, cx| {
+                this.reading = None;
+                match read {
+                    Ok(content) => (this.content, this.unreadable) = (content, None),
+                    Err(error) => this.unreadable = Some(error),
+                }
+                lock(&this.history).clear();
+                (this.others, this.failed) = (false, None);
+                this.changed(cx);
+            },
+        ));
+        cx.notify();
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
@@ -417,4 +441,70 @@ pub fn without_ids(mut value: Value, lists: &[&str]) -> Value {
         }
     }
     value
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    // GPUI's glob brings a `test` of its own.
+    use core::prelude::v1::test;
+
+    use audio_component::mixer::MixerFile;
+
+    use super::*;
+
+    /// Run until the file is read: a worker thread does it.
+    pub fn until_read<C: Content>(document: &Entity<Document<C>>, cx: &mut VisualTestContext) {
+        let give_up = Instant::now() + Duration::from_secs(30);
+        loop {
+            cx.run_until_parked();
+            if !document.read_with(cx, |document, _| document.is_reading()) {
+                return;
+            }
+            assert!(Instant::now() < give_up, "the file is not read");
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    fn set_volume(
+        document: &mut Document<MixerFile>,
+        to: f32,
+        cx: &mut Context<Document<MixerFile>>,
+    ) {
+        document.edit("bus.1.volume", cx, |mixer| mixer.buses[1].volume = to);
+    }
+
+    #[gpui::test]
+    fn a_file_is_read_in_a_task_when_opened_and_when_reverted(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            ui::init(cx);
+            ui::themes::init(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Game.mixer");
+        let mut file = MixerFile::default();
+        file.buses[1].volume = -6.0;
+        engine_fs::virtual_fs::write_file(&path, file.to_text().as_bytes()).unwrap();
+        let cx = cx.add_empty_window();
+        let document = cx.update(|window, cx| Document::<MixerFile>::open(&path, window, cx));
+
+        // Nothing was read on this thread, and the placeholder is left alone.
+        document.update(cx, |document, cx| {
+            assert!(document.is_reading() && !document.can_edit());
+            set_volume(document, -20.0, cx);
+            assert!(!document.is_changed());
+        });
+        until_read(&document, cx);
+        document.update(cx, |document, cx| {
+            assert_eq!(document.content(), &file);
+            set_volume(document, -20.0, cx);
+            document.revert(cx);
+            assert!(document.is_reading() && !document.can_edit());
+        });
+        until_read(&document, cx);
+        document.read_with(cx, |document, _| {
+            assert_eq!(document.content(), &file);
+            assert!(!document.is_changed() && !document.can_undo());
+        });
+    }
 }

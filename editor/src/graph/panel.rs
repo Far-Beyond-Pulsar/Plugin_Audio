@@ -43,6 +43,8 @@ pub struct GraphPanel {
     framed: Option<(Vec2, (Vec2, f32))>,
     /// Nobody had put the nodes anywhere: they are once they were drawn.
     unplaced: bool,
+    /// The file was not read yet when it was last looked at.
+    awaited: bool,
     _changes: [Subscription; 3],
 }
 
@@ -122,10 +124,12 @@ fn theme(cx: &App) -> Theme {
 impl GraphPanel {
     pub fn new(path: &Path, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let tab = Tab::<SoundGraph>::new(path, window, cx);
-        let graph = tab.document.read(cx).content();
+        let document = tab.document.read(cx);
+        let graph = document.content();
+        let awaited = document.is_reading();
         let (shown, unplaced) = (
             canvas::show(graph, &Marks::default()),
-            edit::is_unplaced(graph),
+            !awaited && edit::is_unplaced(graph),
         );
         let profile = Arc::new(SoundProfile {
             catalog: canvas::catalog(),
@@ -148,6 +152,7 @@ impl GraphPanel {
             canvas,
             framed: None,
             unplaced,
+            awaited,
             _changes: changes,
         };
         panel.refresh(cx);
@@ -202,13 +207,20 @@ impl GraphPanel {
 
     /// Follow the document: what is wrong with it, and the canvas.
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        let reading = self.tab.document.read(cx).is_reading();
+        // It arrived: see whether it is arranged, and show all of it.
+        if self.awaited && !reading {
+            self.awaited = false;
+            self.unplaced = edit::is_unplaced(self.graph(cx));
+            self.framed = None;
+        }
         let graph = self.graph(cx);
         let is_gone = match &self.selected {
             Selected::Output => false,
             Selected::Node(id) => !graph.nodes.contains_key(id),
             Selected::Parameter(at) => *at >= graph.parameters.len(),
         };
-        let problems = check(graph);
+        let problems = if reading { Vec::new() } else { check(graph) };
         self.problems = problems;
         if is_gone {
             self.selected = Selected::Output;
@@ -467,13 +479,18 @@ mod tests {
             ui::themes::init(cx);
         });
         let mut made = None;
+        // The file is read by a worker thread.
+        cx.executor().allow_parking();
         let (_, cx) = cx.add_window_view(|window, cx| {
             let panel = cx.new(|cx| GraphPanel::new(path, window, cx));
             made = Some(panel.clone());
             ui::Root::new(panel.into(), window, cx)
         });
+        let panel = made.unwrap();
+        let document = panel.read_with(cx, |panel, _| panel.tab.document.clone());
+        crate::document::tests::until_read(&document, cx);
         draw(cx);
-        (made.unwrap(), cx)
+        (panel, cx)
     }
 
     fn draw(cx: &mut VisualTestContext) {

@@ -19,6 +19,7 @@ use ui::dock::{Panel, PanelEvent};
 use ui::tab::{Tab as TabButton, TabBar};
 use ui::{ActiveTheme as _, IconName, Sizable as _, StyledExt as _, TitleBar, h_flex, v_flex};
 
+use super::document::ProjectMixer;
 use crate::document::{self, Document};
 use crate::fields::{Fields, decibels};
 
@@ -97,6 +98,8 @@ pub struct MixerPanel {
     /// It is the Audio Mixer window and not a file's tab.
     is_window: bool,
     failed: Option<String>,
+    /// The window looks for the project's mixer. Closing it drops this.
+    finding: Option<Task<()>>,
     focus: FocusHandle,
     confirm: ConfirmHost,
     _changes: Subscription,
@@ -112,8 +115,23 @@ impl MixerPanel {
 
     /// The Audio Mixer window: the project's own mixer.
     pub fn of_project(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let document = Document::of_project(window, cx);
-        Self::new(document, true, cx)
+        let document = cx.new(|_| Document::of(MixerFile::default()));
+        let mut panel = Self::new(document, true, cx);
+        panel.finding = Some(Self::in_task_in_window(
+            "Find the project's mixer",
+            window,
+            cx,
+            ProjectMixer::find,
+            |this, found, window, cx| {
+                this.finding = None;
+                let document = match found {
+                    ProjectMixer::File(path) => Document::open(&path, window, cx),
+                    ProjectMixer::None(mixer) => cx.new(|_| Document::of(mixer)),
+                };
+                this.show_document(document, cx);
+            },
+        ));
+        panel
     }
 
     fn new(document: Entity<Document<MixerFile>>, is_window: bool, cx: &mut Context<Self>) -> Self {
@@ -138,6 +156,7 @@ impl MixerPanel {
             page: Page::Bus,
             is_window,
             failed: None,
+            finding: None,
             focus: cx.focus_handle(),
             confirm: ConfirmHost::new(cx),
             _follow: follow,
@@ -168,35 +187,55 @@ impl MixerPanel {
 
     /// Give the project a mixer, in a task, and show it here.
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (sent, made) = smol::channel::bounded(1);
+        Self::in_task_in_window(
+            "Make the project's mixer",
+            window,
+            cx,
+            Document::<MixerFile>::create,
+            |this, made, window, cx| match made {
+                Ok(path) => {
+                    let document = Document::open(&path, window, cx);
+                    this.show_document(document, cx);
+                }
+                Err(error) => {
+                    this.failed = Some(t!("Audio.Mixer.NotMade", why = error).to_string());
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+    }
+
+    /// As `in_task`, for what needs the window to apply the result.
+    fn in_task_in_window<R: Send + 'static>(
+        title: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> R + Send + 'static,
+        apply: impl FnOnce(&mut Self, R, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Task<()> {
+        let (sent, result) = smol::channel::bounded(1);
         editor_task_queue::global().submit(
-            TaskDescription::new("Make the project's mixer", "audio", TaskDuration::Short),
+            TaskDescription::new(title, "audio", TaskDuration::Short),
             move |_| {
-                let _ = sent.send_blocking(Document::<MixerFile>::create());
+                let _ = sent.send_blocking(work());
                 Ok::<(), String>(())
             },
         );
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(made) = made.recv().await else {
+            let Ok(result) = result.recv().await else {
                 return;
             };
-            let _ = this.update_in(cx, |this, window, cx| {
-                match made {
-                    Ok(path) => {
-                        let document = Document::open(&path, window, cx);
-                        this._changes = cx.observe(&document, |_, _, cx| cx.notify());
-                        this.document = document;
-                        this.fields = Fields::default();
-                        this.failed = None;
-                    }
-                    Err(error) => {
-                        this.failed = Some(t!("Audio.Mixer.NotMade", why = error).to_string());
-                    }
-                }
-                cx.notify();
-            });
+            let _ = this.update_in(cx, |this, window, cx| apply(this, result, window, cx));
         })
-        .detach();
+    }
+
+    fn show_document(&mut self, document: Entity<Document<MixerFile>>, cx: &mut Context<Self>) {
+        self._changes = cx.observe(&document, |_, _, cx| cx.notify());
+        self.document = document;
+        self.fields = Fields::default();
+        self.failed = None;
+        cx.notify();
     }
 
     pub(super) fn show_bus(&mut self, bus: usize, cx: &mut Context<Self>) {
@@ -333,6 +372,11 @@ impl MixerPanel {
     /// What has to be said about the file.
     fn banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let document = self.document.read(cx);
+        if self.finding.is_some() || document.is_reading() {
+            let said = t!("Audio.Document.Reading").to_string();
+            let banner = h_flex().flex_none().px_3().py_2().text_sm();
+            return Some(banner.child(said).into_any_element());
+        }
         let trouble = self.failed.clone().or_else(|| document.trouble());
         let has_none = document.path().is_none();
         let said = trouble
@@ -493,13 +537,18 @@ mod tests {
             ui::themes::init(cx);
         });
         let mut made = None;
+        // The file is read by a worker thread.
+        cx.executor().allow_parking();
         let (_, cx) = cx.add_window_view(|window, cx| {
             let panel = cx.new(|cx| MixerPanel::of_file(path, window, cx));
             made = Some(panel.clone());
             ui::Root::new(panel.into(), window, cx)
         });
+        let panel = made.unwrap();
+        let document = panel.read_with(cx, |panel, _| panel.document.clone());
+        crate::document::tests::until_read(&document, cx);
         draw(cx);
-        (made.unwrap(), cx)
+        (panel, cx)
     }
 
     fn draw(cx: &mut VisualTestContext) {
