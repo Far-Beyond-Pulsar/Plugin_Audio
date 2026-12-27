@@ -12,8 +12,8 @@
 
 Each of the first four has `play` and `stop` Blueprint methods (the first also `set_source_channel`), a `priority` (default 1, music 20) and the `bus` of the mixer it plays into. A call queues a request in the world, which
 the `pulsar.audio.update` system takes on the next tick, so a sound outlives an object destroyed by the same script.
-`stop` turns `play_on_start` of an Audio Source or Ambient Sound off, so one that was stopped is still silent when the
-player comes back to it in a level that streams, or loads the game.
+An Audio Source or Ambient Sound that was stopped stays silent until it is played, also when the player comes back to it
+in a level that streams, or loads the game.
 The listener is the session's `ViewPose`. The editor's own, unplayed world is silent.
 
 ## Speakers in the world
@@ -365,6 +365,8 @@ that nobody minds it:
 | Audio Source | 0 | as it starts, and each second while it loops: an alarm, a dropped radio |
 
 An Audio Source with a Noise Reach stays in a level that streams, however far the players are: a guard may be near it.
+Its whole object stays with it, so give a Noise Reach only to what NPCs should notice, and put the sound on an object of
+its own if the rest is heavy.
 Whose noises an NPC minds is up to the NPC plugin: those of its own team it does not.
 
 - **`component/src/moves.rs`** follows all that for those who play it and for those who listen, on a dedicated server too.
