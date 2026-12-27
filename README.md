@@ -364,6 +364,7 @@ that nobody minds it:
 | Impact Sound | 20 | each hit from `Min Speed` on: that far from 5 m/s, less for softer ones; the 32 loudest in a tick |
 | Audio Source | 0 | as it starts, and each second while it loops: an alarm, a dropped radio |
 
+An Audio Source with a Noise Reach stays in a level that streams, however far the players are: a guard may be near it.
 Whose noises an NPC minds is up to the NPC plugin: those of its own team it does not.
 
 - **`component/src/moves.rs`** follows all that for those who play it and for those who listen, on a dedicated server too.
