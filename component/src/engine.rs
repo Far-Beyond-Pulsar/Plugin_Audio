@@ -35,6 +35,7 @@ use crate::asset::Asset;
 use crate::channel_map;
 use crate::cue::{self, Graph, Loading, Read};
 use crate::graph::{self, SoundGraph};
+use crate::mixer;
 use crate::music::{self, Music};
 use crate::score::{self, Score};
 use crate::settings::{HeardOn, SpeakerSetup};
@@ -789,16 +790,13 @@ impl Drop for AudioEngine {
 
 // ── Files ───────────────────────────────────────────────────────────────────
 
-/// The file an authored reference names.
+/// The file an authored reference names, or where the project would have it
+/// when there is none.
 fn resolve(asset: &str) -> PathBuf {
-    let path = Path::new(asset);
-    if path.is_absolute() {
-        return path.to_path_buf();
-    }
-    match engine_state::get_project_path() {
-        Some(project) => Path::new(&project).join(path),
-        None => path.to_path_buf(),
-    }
+    mixer::find(asset).unwrap_or_else(|| {
+        let project = engine_state::get_project_path().unwrap_or_default();
+        Path::new(&project).join(asset)
+    })
 }
 
 /// Open the sound file `asset` names, through the virtual file system
