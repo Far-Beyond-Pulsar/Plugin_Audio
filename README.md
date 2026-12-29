@@ -38,6 +38,9 @@ recordings are played: 16 surfaces to walk on, and 9 kinds of thing that hit or 
   the object is. `Surface` says what the object is made of when its physics material does not.
 - **Footstep** goes on a character. A step is due each `Stride` it has walked, longer in a run, and when it lands.
   Steps are louder the faster it goes. One that is carried, by a lift or a train, or put elsewhere makes none.
+- **Whose feet**: steps are heard where `pulsar_treads` is told that a foot came down. The character controller of the
+  physics plugin tells of its feet, and an animation can do the same at the exact frame. A character of neither is
+  followed here by its `Stride`, and told of to everyone else. The ground can be in any direction: planets work.
 - No recording is played twice in a row by one character, and each time the pitch is a little different.
 - `Sound Asset` on either plays a file of the game's instead, whatever the surface is, or a sound graph, which is told
   the surface.

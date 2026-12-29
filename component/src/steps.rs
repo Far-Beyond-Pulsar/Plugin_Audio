@@ -1,24 +1,26 @@
-//! Footsteps: when a character's foot comes down, how hard, and on what.
+//! Footsteps: how hard a character's foot comes down, and on what.
 //!
-//! A step is due each time the character has walked its stride over the
-//! ground, and when it lands. What it stands on is asked of the simulation
-//! with a ray: each tick for those near enough for the player to hear, and in
-//! turns for the others, while there are characters that listen.
+//! That it does, and where, is said by the engine's treads
+//! ([`pulsar_treads`]): the character controller tells of its own feet. A
+//! character that something else moves has none, so its steps are followed
+//! here, by the same rule ([`strides`]), and told to everyone else too. What
+//! it stands on is asked of the simulation with a ray: each tick for those
+//! near enough for the player to hear, and in turns for the others, while
+//! there are characters that listen.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use glam::{DVec2, DVec3, Vec3};
+use glam::{DVec3, Vec3};
+use physics_api::character::CharacterController;
 use physics_api::world::{Filter, Physics, Ray};
-use pulsar_scene_model::attachments;
+use pulsar_scene_model::motion::Stance;
 use pulsar_scenedb::{Entity, World};
+use pulsar_treads::strides::{Build, STANDS, Strides, WALK, Went};
+use pulsar_treads::{Kind, Tread};
 
 use crate::component::{FootstepComponent, position_of};
 use crate::surface::Surface;
 
-/// Metres a second of a walk: what a stride is authored for.
-const WALK: f32 = 1.4;
-/// Slower than this it does not walk: it is pushed, or turns.
-const STANDS: f32 = 0.25;
 /// Metres over its feet that a character looks for the ground from, and as
 /// far below them it still stands on it: down a stair, or on a slope.
 const OVER: f32 = 0.4;
@@ -29,39 +31,50 @@ const LANDS: f64 = 0.05;
 /// there.
 const PUT: f64 = 3.0;
 const FASTEST: f64 = 40.0;
-/// Metres a second of a fall that is heard as it ends.
-const FELL: f32 = 1.5;
+/// What a character weighs that has no body, newtons: 80 kg.
+const WEIGHT: f32 = 785.0;
 /// Those followed in one tick, at most, that only characters may hear. Of more,
 /// each has its turn.
 const TURN: usize = 256;
 
 /// One character with a Footstep component.
-#[derive(Default)]
 struct Walker {
+    object: Entity,
     at: Option<DVec3>,
     /// What it stood on, and where that was.
     ground: Option<(Entity, DVec3)>,
-    /// Metres since its last step.
-    walked: f32,
-    /// While it is in the air: how fast it fell, at most.
-    falls: Option<f32>,
+    strides: Strides,
     /// Seconds since it was followed last.
     since: f32,
+}
+
+impl Walker {
+    fn new(object: Entity) -> Self {
+        Self {
+            object,
+            at: None,
+            ground: None,
+            strides: Strides::default(),
+            since: 0.0,
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct Walkers {
     of: HashMap<Entity, Walker>,
+    /// The Footstep component of each object.
+    on: HashMap<Entity, Entity>,
     turn: u64,
+    /// The treads that were heard.
+    heard: Option<u64>,
 }
 
-/// What is below a character.
+/// What is below a foot.
 #[derive(Debug)]
 pub struct Ground {
     pub object: Option<Entity>,
     pub at: DVec3,
-    /// Metres from its feet down to it.
-    gap: f64,
     /// What its physics material says.
     pub surface: Surface,
 }
@@ -78,19 +91,24 @@ pub struct Step {
     pub is_near: bool,
 }
 
-fn below(physics: &dyn Physics, object: Entity, at: DVec3) -> Option<Ground> {
-    let feet = physics.bulk(object).map_or(at.y, |bulk| bulk.bottom);
-    let eye = DVec3::new(at.x, feet + f64::from(OVER), at.z);
-    let ray = Ray::new(eye, Vec3::NEG_Y, OVER + UNDER);
+/// What is under `feet` of `object`, which stands with `up` up, and how far.
+fn below(
+    physics: &dyn Physics,
+    object: Entity,
+    (feet, up): (DVec3, Vec3),
+) -> Option<(Ground, f64)> {
+    let ray = Ray::new(feet + (up * OVER).as_dvec3(), -up, OVER + UNDER);
     let filter = Filter {
         ignore: &[object],
         ..Filter::default()
     };
-    physics.raycast(&ray, &filter).map(|hit| Ground {
-        object: hit.object,
-        at: hit.point,
-        gap: feet - hit.point.y,
-        surface: Surface::named(hit.surface),
+    physics.raycast(&ray, &filter).map(|hit| {
+        let ground = Ground {
+            object: hit.object,
+            at: hit.point,
+            surface: Surface::named(hit.surface),
+        };
+        (ground, (feet - hit.point).dot(up.as_dvec3()))
     })
 }
 
@@ -99,116 +117,170 @@ pub fn force(speed: f32) -> f32 {
     (0.5 * (speed / WALK).powf(0.6)).min(1.0)
 }
 
-/// Metres from one step to the next at `speed`, of `stride` in a walk: who
-/// runs takes longer ones, though not as much longer as they are faster.
-fn stride(stride: f32, speed: f32) -> f32 {
-    stride.max(0.1) * (speed / WALK).sqrt().clamp(0.6, 2.2)
+/// How a character of these steps walks.
+fn build(steps: &FootstepComponent) -> Build {
+    Build {
+        stride: steps.stride.max(0.1),
+        ..Build::default()
+    }
 }
 
 impl Walker {
-    /// Follow it to `at` in `seconds`. A step it takes: how fast it goes, or
-    /// falls, and where.
+    /// Follow it to `at` in `seconds`. The feet it puts down go to `treads`.
     fn follow(
         &mut self,
         world: &World,
         physics: &dyn Physics,
-        object: Entity,
         (at, seconds): (DVec3, f32),
-        step: f32,
-    ) -> Option<(f32, Ground)> {
-        let mut moved = at - self.at.replace(at)?;
+        build: &Build,
+        treads: &mut Vec<Tread>,
+    ) {
+        let object = self.object;
+        let Some(before) = self.at.replace(at) else {
+            return;
+        };
+        let mut moved = at - before;
         // A position that is not a number counts as being put elsewhere.
         let is_walked = moved.length() <= PUT.max(FASTEST * f64::from(seconds));
         if !is_walked || seconds.is_nan() || seconds <= 0.0 {
             *self = Self {
                 at: Some(at),
-                ..Self::default()
+                ..Self::new(object)
             };
-            return None;
+            return;
         }
-        let speed_of = |moved: DVec3| (DVec2::new(moved.x, moved.z).length() as f32) / seconds;
+        let up = Stance::around(world, object) * Vec3::Y;
+        // Its lowest point, where physics knows its shape and it stands level.
+        let level = (up == Vec3::Y).then(|| physics.bulk(object)).flatten();
+        let feet = level.map_or(at, |bulk| DVec3::new(at.x, bulk.bottom, at.z));
+        let fell = self.strides.falls();
         let rests = moved.length() as f32 / seconds < STANDS;
-        if rests && self.falls.is_none() {
-            // The first step of a walk comes at once.
-            self.walked = f32::INFINITY;
-            return None;
-        }
-        let falls = self.falls.is_some() && moved.y < 0.0;
-        let ground = below(physics, object, at).filter(|ground| !falls || ground.gap < LANDS);
-        let Some(ground) = ground else {
-            let down = (-moved.y) as f32 / seconds;
-            self.falls = Some(self.falls.unwrap_or(0.0).max(down));
-            self.ground = None;
-            return None;
+        // Who rests stands: nobody has to look.
+        let ground = if rests && !fell {
+            None
+        } else {
+            let sinks = fell && moved.dot(up.as_dvec3()) < 0.0;
+            let found = below(physics, object, (feet, up));
+            let Some((ground, _)) = found.filter(|(_, gap)| !sinks || *gap < LANDS) else {
+                self.ground = None;
+                let went = Went {
+                    at: feet,
+                    up,
+                    by: moved.as_vec3(),
+                    seconds,
+                    stands: false,
+                };
+                self.strides.follow(build, &went, |_| {});
+                return;
+            };
+            Some(ground)
         };
-        // What carries it, a lift or a train, does not make it walk.
-        let carrier = ground
-            .object
-            .map(|object| (object, DVec3::from(position_of(world, object))));
-        let before = std::mem::replace(&mut self.ground, carrier);
-        let is_new = match (carrier, before) {
-            (Some((object, now)), Some((last, then))) if object == last => {
-                moved -= now - then;
-                false
+        if let Some(ground) = &ground {
+            // What carries it, a lift or a train, does not make it walk.
+            let carrier = ground
+                .object
+                .map(|object| (object, DVec3::from(position_of(world, object))));
+            match (carrier, std::mem::replace(&mut self.ground, carrier)) {
+                (Some((object, now)), Some((last, then))) if object == last => moved -= now - then,
+                // Whether that moves is seen in the next tick.
+                (Some(_), _) if !fell => return,
+                _ => {}
             }
-            // Whether that moves is seen in the next tick.
-            (Some(_), _) => true,
-            (None, _) => false,
+        }
+        let went = Went {
+            at: ground.map_or(feet, |ground| ground.at),
+            up,
+            by: moved.as_vec3(),
+            seconds,
+            stands: true,
         };
-        let speed = speed_of(moved);
-        if let Some(fell) = self.falls.take()
-            && fell > FELL
-        {
-            self.walked = 0.0;
-            return Some((WALK + fell, ground));
-        }
-        if is_new {
-            return None;
-        }
-        if speed < STANDS {
-            self.walked = f32::INFINITY;
-            return None;
-        }
-        self.walked += speed * seconds;
-        if self.walked < stride(step, speed) {
-            return None;
-        }
-        self.walked = 0.0;
-        Some((speed, ground))
+        self.strides.follow(build, &went, |down| {
+            treads.push(down.tread(object, up, build, WEIGHT));
+        });
     }
 }
 
 impl Walkers {
-    /// `instance` began, or was written.
-    pub fn add(&mut self, instance: Entity) {
-        self.of.entry(instance).or_default();
+    /// `instance`, on `object`, began or was written: how it walks is told to
+    /// whoever moves it.
+    pub fn add(&mut self, world: &mut World, object: Entity, instance: Entity) {
+        pulsar_treads::listen(world);
+        self.of
+            .entry(instance)
+            .or_insert_with(|| Walker::new(object));
+        self.on.insert(object, instance);
+        self.told(world, object, instance);
     }
 
-    pub fn remove(&mut self, instance: Entity) {
-        self.of.remove(&instance);
+    /// Tells whoever moves `object` how it walks, if that changed.
+    pub fn told(&self, world: &mut World, object: Entity, instance: Entity) {
+        if !self.of.contains_key(&instance) {
+            return;
+        }
+        let Some(build) = world.get::<FootstepComponent>(instance).map(build) else {
+            return;
+        };
+        if world.get::<Build>(object) != Some(&build) {
+            world.insert(object, build);
+        }
     }
 
-    /// The steps of the last `seconds` of the game: of those the player may
-    /// hear, who are where `is_near` says, by how far their steps are heard,
-    /// and of the others too, while characters are `listening`.
+    pub fn remove(&mut self, world: &mut World, instance: Entity) {
+        let Some(walker) = self.of.remove(&instance) else {
+            return;
+        };
+        if self.on.get(&walker.object) == Some(&instance) {
+            self.on.remove(&walker.object);
+            if world.is_alive(walker.object) {
+                world.remove::<Build>(walker.object);
+            }
+        }
+    }
+
+    /// The steps since the last call, `seconds` of the game ago: of those the
+    /// player may hear, who are where `is_near` says, by how far their steps
+    /// are heard, and of the others too, while characters are `listening`.
     pub fn follow(
         &mut self,
-        world: &World,
+        world: &mut World,
         seconds: f32,
         is_near: impl Fn(DVec3, f32) -> bool,
         listening: bool,
     ) -> Vec<Step> {
         if self.of.is_empty() {
+            self.heard = None;
             return Vec::new();
         }
+        // What was before the first of them is not theirs.
+        let end = pulsar_treads::of(world).map_or(0, |treads| treads.end());
+        let mut heard = self.heard.unwrap_or(end);
+        let treads = self.walk(world, seconds, &is_near, listening);
+        pulsar_treads::press(world, treads);
+        let steps = self.hear(world, &mut heard, is_near, listening);
+        self.heard = Some(heard);
+        steps
+    }
+
+    /// The feet of those that no controller moves.
+    fn walk(
+        &mut self,
+        world: &World,
+        seconds: f32,
+        is_near: &impl Fn(DVec3, f32) -> bool,
+        listening: bool,
+    ) -> Vec<Tread> {
+        let mut treads = Vec::new();
         let Some(physics) = physics_api::world::of(world) else {
-            return Vec::new();
+            return treads;
         };
+        let controllers = CharacterController::resolve();
         let turns = self.of.len().div_ceil(TURN) as u64;
         self.turn = self.turn.wrapping_add(1);
         let turn = self.turn % turns;
-        let mut taken = Vec::new();
         for (&instance, walker) in &mut self.of {
+            if controllers.is_some_and(|of| of.on(world, walker.object).is_some()) {
+                continue;
+            }
             let Some(steps) = world.get::<FootstepComponent>(instance) else {
                 continue;
             };
@@ -224,16 +296,60 @@ impl Walkers {
             if !is_near && u64::from(instance.index()) % turns != turn {
                 continue;
             }
-            let object = attachments::object_of(world, instance);
             let since = std::mem::take(&mut walker.since);
-            let step = walker.follow(world, physics, object, (at, since), steps.stride);
-            taken.extend(step.map(|(speed, ground)| Step {
+            walker.follow(world, physics, (at, since), &build(steps), &mut treads);
+        }
+        treads
+    }
+
+    /// The treads since `heard` that are feet of theirs.
+    fn hear(
+        &self,
+        world: &World,
+        heard: &mut u64,
+        is_near: impl Fn(DVec3, f32) -> bool,
+        listening: bool,
+    ) -> Vec<Step> {
+        let mut taken = Vec::new();
+        let (Some(treads), Some(physics)) =
+            (pulsar_treads::of(world), physics_api::world::of(world))
+        else {
+            return taken;
+        };
+        // Both feet of a landing are heard as one.
+        let mut landed = HashSet::new();
+        treads.read(heard, |tread| {
+            let Some(&instance) = self.on.get(&tread.who) else {
+                return;
+            };
+            let Some(steps) = world.get::<FootstepComponent>(instance) else {
+                return;
+            };
+            let is_near = is_near(tread.at, steps.max_distance);
+            let is_heard = is_near || listening && steps.noise_reach > 0.0;
+            if tread.kind != Kind::Foot
+                || !steps.enabled
+                || !is_heard
+                || tread.lands && !landed.insert(instance)
+            {
+                return;
+            }
+            let ground = below(physics, tread.who, (tread.at, tread.up));
+            let ground = ground.map_or(
+                Ground {
+                    object: None,
+                    at: tread.at,
+                    surface: Surface::default(),
+                },
+                |(ground, _)| ground,
+            );
+            taken.push(Step {
                 instance,
-                speed,
+                speed: tread.speed + if tread.lands { WALK } else { 0.0 },
                 ground,
                 is_near,
-            }));
-        }
+            });
+        });
         taken
     }
 }
@@ -349,7 +465,7 @@ mod tests {
             };
             world.insert(physics, PhysicsHere(Arc::new(level)));
             let mut walkers = Walkers::default();
-            walkers.add(character);
+            walkers.add(&mut world, character, character);
             Self {
                 world,
                 walkers,
@@ -379,7 +495,7 @@ mod tests {
                     *dice += 7;
                     *dice
                 };
-                let (world, last) = (&self.world, &mut self.last);
+                let (world, last) = (&mut self.world, &mut self.last);
                 let steps = (self.walkers).follow(world, TICK as f32, |_, _| true, false);
                 sounds.extend(played::sounds(world, &steps, last, &mut dice));
             }
@@ -450,5 +566,57 @@ mod tests {
             steps[0].volume
         };
         assert!(fall(3.0) > fall(0.3));
+    }
+
+    /// A controller moves it: only what that says is heard, wherever its
+    /// transform goes.
+    #[test]
+    fn the_feet_that_others_tell_of_are_heard() {
+        let mut walk = Walk::new(FootstepComponent {
+            stride: 0.5,
+            ..FootstepComponent::default()
+        });
+        let build = *walk.world.get::<Build>(walk.character).unwrap();
+        assert_eq!(build.stride, 0.5);
+        walk.go(0.1, |_| [0.0; 3]);
+        let foot = |foot, lands| Tread {
+            who: walk.character,
+            part: foot,
+            kind: Kind::Foot,
+            at: DVec3::X,
+            went: Vec3::ZERO,
+            up: Vec3::Y,
+            forward: Vec3::X,
+            size: build.foot,
+            load: WEIGHT,
+            slides: Vec3::ZERO,
+            speed: 3.0,
+            lands,
+        };
+        let one = [foot(0, false)];
+        pulsar_treads::press(&mut walk.world, one);
+        let heard = walk.go(0.1, |_| [0.0; 3]);
+        assert_eq!(heard.len(), 1);
+        assert_eq!(recording(&heard[0]).bank, Bank::StepGravel);
+        // Both feet of a landing make one sound; a wheel makes none.
+        let wheel = Tread {
+            kind: Kind::Wheel,
+            ..one[0]
+        };
+        let both = [
+            Tread {
+                part: 0,
+                lands: true,
+                ..one[0]
+            },
+            Tread {
+                part: 1,
+                lands: true,
+                ..one[0]
+            },
+            wheel,
+        ];
+        pulsar_treads::press(&mut walk.world, both);
+        assert_eq!(walk.go(0.1, |_| [0.0; 3]).len(), 1);
     }
 }

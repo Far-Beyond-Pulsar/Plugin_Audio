@@ -215,7 +215,6 @@ fn ended(cx: &mut ActorCx<'_>) {
         return;
     };
     if let Some(moves) = cx.session().resource_mut::<Moves>() {
-        moves.walkers.remove(instance);
         moves.started.remove(&instance);
         moves.looping.remove(&instance);
     }
@@ -294,16 +293,27 @@ impl WorldActor for FootstepComponent {
         self.enabled
     }
 
-    fn begin_play(_: &mut World, cx: &mut ActorCx<'_>, instance: Entity) {
+    fn construct(world: &mut World, cx: &mut ActorCx<'_>, instance: Entity) {
+        let object = cx.entity;
+        if let Some(moves) = cx.session().resource_mut::<Moves>() {
+            moves.walkers.told(world, object, instance);
+        }
+    }
+
+    fn begin_play(world: &mut World, cx: &mut ActorCx<'_>, instance: Entity) {
+        let object = cx.entity;
         if let Some(moves) = of(cx) {
-            moves.walkers.add(instance);
+            moves.walkers.add(world, object, instance);
         }
         // Its first step comes at once.
         #[cfg(feature = "playback")]
         crate::system::opened(cx);
     }
 
-    fn end_play(_: &mut World, cx: &mut ActorCx<'_>) {
+    fn end_play(world: &mut World, cx: &mut ActorCx<'_>) {
+        if let (Some(instance), Some(moves)) = (cx.instance, cx.session().resource_mut::<Moves>()) {
+            moves.walkers.remove(world, instance);
+        }
         ended(cx);
     }
 }
