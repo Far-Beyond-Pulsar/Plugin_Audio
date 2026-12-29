@@ -457,7 +457,7 @@ impl AudioSession {
             }
         }
         self.take_voices(world, listener, seconds);
-        self.send_voice(world);
+        self.send_voice(world, capture.is_some());
         let ended = self.follow(world, listener, seconds);
         self.tell_beats(world);
         let starting = std::mem::take(&mut self.starting);
@@ -738,7 +738,7 @@ impl AudioSession {
     }
 
     /// Send what the player here says, and tell who talks.
-    fn send_voice(&mut self, world: &mut World) {
+    fn send_voice(&mut self, world: &mut World, is_movie: bool) {
         let none = Wanted::default();
         let wanted = wanted(world).unwrap_or(&none);
         let tries = wanted.tries_microphone && !wanted.is_mute;
@@ -755,9 +755,9 @@ impl AudioSession {
             hears_game: self.engine.stage() != Stage::Headphones,
             is_cleaned: self.config.clean_voices,
         });
-        // Nobody talks into a movie: a mix for the caller opens no microphone.
-        let open = self.listening == Listening::Device;
-        if self.microphone.is_none() && wants.is_some() && open {
+        // Nobody talks into a movie.
+        let opens = self.listening != Listening::Nobody && !is_movie;
+        if self.microphone.is_none() && wants.is_some() && opens {
             self.microphone = Some(Microphone::new(self.engine.mixer().clone()));
         }
         let mut talking: BTreeMap<_, _> = self.talkers.talking().collect();
