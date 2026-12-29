@@ -209,6 +209,7 @@ fn a_played_world_hands_its_clips_to_its_session() {
             None,
             &config,
             &mut mixing,
+            Instant::now(),
         );
         voices.control(KEY).is_some()
     });
@@ -220,6 +221,7 @@ fn a_played_world_hands_its_clips_to_its_session() {
         None,
         &config,
         &mut mixing,
+        Instant::now(),
     );
     assert!(voices.control(KEY).is_none());
     // The session stopped ticking: the world is the editor's again.

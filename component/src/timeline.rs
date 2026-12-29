@@ -67,6 +67,8 @@ struct Clip {
     local_time: f64,
     weight: f32,
     rate: f32,
+    /// The factor game time runs at, which `rate` is in seconds of.
+    pace: f32,
     mode: EvalMode,
     /// Which update it was: a voice is compared with the timeline once a
     /// sample.
@@ -86,12 +88,17 @@ struct State {
     /// When a session that plays this world, and so its clips, last ticked.
     hosted: Option<Instant>,
     preview: Option<Preview>,
+    /// A movie captures the sound: the session hosts the clips however long a
+    /// frame takes, and baked clips are heard (into the file).
+    captured: bool,
 }
 
 impl State {
     fn is_hosted(&self, now: Instant) -> bool {
-        self.hosted
-            .is_some_and(|at| now.saturating_duration_since(at) < HOSTED)
+        self.captured
+            || self
+                .hosted
+                .is_some_and(|at| now.saturating_duration_since(at) < HOSTED)
     }
 
     /// Make the clips heard by the driver's own engine.
@@ -168,6 +175,11 @@ pub(crate) fn host(world: &World) -> bool {
     !state.clips.is_empty()
 }
 
+/// A movie captures the sound of `world` ([`crate::capture`]).
+pub(crate) fn capture(world: &World) {
+    lock(&world.extension::<Clips>()).captured = true;
+}
+
 /// Make the clips of `world` heard through a session's engine, once a tick.
 pub(crate) fn play(
     world: &World,
@@ -176,10 +188,13 @@ pub(crate) fn play(
     listener: Option<&ViewPose>,
     config: &AudioConfig,
     mixing: &mut Mixing,
+    now: Instant,
 ) {
     let clips = world.extension::<Clips>();
-    let state = lock(&clips);
-    voices.sync(engine, &state.clips, Instant::now(), |clip| {
+    let mut state = lock(&clips);
+    let pace = crate::pace::time_scale(world);
+    state.clips.values_mut().for_each(|clip| clip.pace = pace);
+    voices.sync(engine, &state.clips, now, |clip| {
         let (placed, bus) = heard(world, clip, listener, config);
         (placed, mixing.id(&bus))
     });
@@ -204,7 +219,11 @@ impl AudioTimeline {
                 local_time: sample.local_time,
                 weight: sample.weight,
                 rate: sample.rate,
-                mode: sample.mode,
+                pace: 1.0,
+                mode: match sample.mode {
+                    EvalMode::Baking if state.captured => EvalMode::Playing,
+                    mode => mode,
+                },
                 stamp,
             };
             state.clips.insert(sample.key, clip);

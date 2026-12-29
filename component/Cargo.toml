@@ -18,6 +18,7 @@ playback = [
     "dep:quasar-dsp",
     "dep:quasar-voice",
     "dep:pulsar_timeline",
+    "dep:pulsar_movie",
     "dep:cpal",
     "dep:alsa",
     "dep:objc2-core-audio",
@@ -76,6 +77,8 @@ quasar-dsp = { workspace = true, optional = true }
 quasar-voice = { workspace = true, optional = true }
 # The sequencer's audio tracks.
 pulsar_timeline = { workspace = true, optional = true }
+# The sound of a rendered movie.
+pulsar_movie = { workspace = true, optional = true }
 # How noises spread, for characters that listen.
 audio_api = { workspace = true }
 # How sound gets around what is solid, and what is.

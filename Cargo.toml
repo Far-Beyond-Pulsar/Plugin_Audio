@@ -11,7 +11,7 @@ name = "audio_plugin"
 
 [features]
 default = ["gpu", "playback"]
-playback = ["audio_component/playback", "dep:pulsar_timeline"]
+playback = ["audio_component/playback", "dep:pulsar_timeline", "dep:pulsar_movie"]
 # What draws the plugin's components. A dedicated server builds the plugin
 # without it: the components are there, with nothing to show them.
 gpu = [
@@ -46,6 +46,7 @@ engine_fs = { workspace = true, optional = true }
 pulsar_settings = { workspace = true }
 # The engine seams the plugin registers into.
 pulsar_timeline = { workspace = true, optional = true }
+pulsar_movie = { workspace = true, optional = true }
 engine_backend = { path = "../../../crates/core/engine_backend", default-features = false }
 pulsar_world_registry = { workspace = true }
 pulsar_component_lifecycle = { workspace = true }

@@ -25,6 +25,7 @@
 //! - What plays and why it is not heard ([`live`]), for the editor.
 //! - The project's audio settings ([`settings`]).
 //! - The clips on a sequence's audio tracks (`timeline`).
+//! - The sound of a rendered movie ([`capture`]).
 //! - The editor's speaker icons ([`icons`]), one image per kind of source.
 //! - The hearing model ([`spatial`]), and what walls and the place around
 //!   the listener do to a sound (`space`, found by the `quasar_space` crate).
@@ -35,6 +36,8 @@
 //! (`audio_plugin`) submits the classes, the functions and the system.
 
 pub mod asset;
+#[cfg(feature = "playback")]
+pub mod capture;
 #[cfg(feature = "playback")]
 mod channel_map;
 #[cfg(all(feature = "playback", windows))]
@@ -61,6 +64,8 @@ pub mod moves;
 pub mod music;
 pub mod natives;
 pub mod noises;
+#[cfg(feature = "playback")]
+mod pace;
 #[cfg(all(feature = "playback", any(target_os = "android", target_os = "ios")))]
 mod phone;
 pub mod reach;

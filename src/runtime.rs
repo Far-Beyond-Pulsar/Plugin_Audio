@@ -144,6 +144,14 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         extensions: audio_component::timeline::EXTENSIONS,
         driver: &audio_component::timeline::DRIVER,
     });
+    // The sound of a rendered movie, mixed without a device.
+    #[cfg(feature = "playback")]
+    p.add(pulsar_movie::MovieSoundRegistration {
+        origin: p.origin(),
+        id: "pulsar.audio.movie",
+        create: audio_component::capture::MovieAudio::create,
+    });
+
     // A sound that was written is measured and drawn again.
     #[cfg(feature = "playback")]
     p.add(

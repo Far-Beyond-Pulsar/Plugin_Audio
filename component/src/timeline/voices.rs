@@ -50,7 +50,8 @@ pub(super) enum Manner {
 }
 
 pub(super) fn manner(clip: &Clip) -> Manner {
-    let rate = clip.rate;
+    // Per second of the clock: the timeline's seconds are game time.
+    let rate = clip.rate * clip.pace;
     match clip.mode {
         EvalMode::Baking => Manner::Silent,
         _ if !rate.is_finite() || !clip.local_time.is_finite() => Manner::Silent,
