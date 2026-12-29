@@ -75,6 +75,8 @@ quasar-audio = { workspace = true, optional = true }
 quasar-dsp = { workspace = true, optional = true }
 # What players say to each other: cleaned, packed, and played as it comes in.
 quasar-voice = { workspace = true, optional = true }
+# The lightning that thunders.
+pulsar_air = { workspace = true }
 # The sequencer's audio tracks.
 pulsar_timeline = { workspace = true, optional = true }
 # The sound of a rendered movie.

@@ -140,6 +140,8 @@ pub struct AudioConfig {
     pub walls: bool,
     /// How much of the place they are in is heard: 1 is as it would be.
     pub reverb: f32,
+    /// How loud the thunder of the weather's lightning is: 1 is as it would be.
+    pub thunder: f32,
     /// The most sounds whose nearest walls are heard one by one: the loudest.
     pub reflections: usize,
     /// Take the noise out of what players say, and make them all as loud.
@@ -161,6 +163,7 @@ impl Default for AudioConfig {
             stereo_panning: true,
             walls: true,
             reverb: 1.0,
+            thunder: 1.0,
             reflections: 8,
             clean_voices: true,
             clip_cache_bytes: 256 << 20,
@@ -217,6 +220,9 @@ impl AudioConfig {
             reverb: get("reverb")
                 .and_then(|v| v.as_float().ok())
                 .map_or(defaults.reverb, |v| v.clamp(0.0, 2.0) as f32),
+            thunder: get("thunder")
+                .and_then(|v| v.as_float().ok())
+                .map_or(defaults.thunder, |v| v.clamp(0.0, 2.0) as f32),
             reflections: int("reflections", defaults.reflections).min(MOST_REFLECTED),
             clean_voices: get("clean_voices")
                 .and_then(|v| v.as_bool().ok())
@@ -394,6 +400,22 @@ pub fn register(cfg: &'static ConfigManager) {
             .validator(Validator::float_range(0.0, 2.0)),
         )
         .setting(
+            "thunder",
+            SchemaEntry::new(
+                "How loud the thunder of the weather's lightning is. It arrives later, lower and \
+                 quieter the farther away the lightning is. 1 is natural, 0 is none",
+                f64::from(defaults.thunder),
+            )
+            .label("Thunder")
+            .page("Spatial")
+            .field_type(FieldType::Slider {
+                min: 0.0,
+                max: 2.0,
+                step: 0.05,
+            })
+            .validator(Validator::float_range(0.0, 2.0)),
+        )
+        .setting(
             "reflections",
             SchemaEntry::new(
                 "The loudest positional sources are also heard from the walls, floor and ceiling \
@@ -503,6 +525,7 @@ mod tests {
             ("stereo_panning", ConfigValue::Bool(false)),
             ("walls", ConfigValue::Bool(false)),
             ("reverb", ConfigValue::Float(0.5)),
+            ("thunder", ConfigValue::Float(0.5)),
             ("reflections", ConfigValue::Int(4)),
             ("clean_voices", ConfigValue::Bool(false)),
             ("max_voices", ConfigValue::Int(16)),

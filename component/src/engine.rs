@@ -920,6 +920,10 @@ fn load(asset: &Asset, listening: Listening, offline: bool) -> Result<Loaded, St
         }
         Asset::File(file) => open(file)?,
         Asset::Own(recording) => recording.open()?,
+        Asset::Thunder(thunder) => {
+            let sound = thunder.sound();
+            return Ok(Loaded::Whole(Arc::new(Clip::new(&[&sound]))));
+        }
         // It is played as it comes in.
         Asset::Voice(_) => return Err(format!("'{asset}': it is no file")),
     };
