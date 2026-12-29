@@ -36,6 +36,8 @@
 "Positional sources are heard through doorways and around corners, duller and from where the sound comes in, and only weakly through walls. Off, walls let everything through. A source can be left out on its own": "Positional sources are heard through doorways and around corners, duller and from where the sound comes in, and only weakly through walls. Off, walls let everything through. A source can be left out on its own"
 "Reverb": "Reverb"
 "How much positional sources echo in the place the view is in. Its size, its walls and its openings say for how long. 1 is natural, 0 is none": "How much positional sources echo in the place the view is in. Its size, its walls and its openings say for how long. 1 is natural, 0 is none"
+"Thunder": "Thunder"
+"How loud the thunder of the weather's lightning is. It arrives later, lower and quieter the farther away the lightning is. 1 is natural, 0 is none": "How loud the thunder of the weather's lightning is. It arrives later, lower and quieter the farther away the lightning is. 1 is natural, 0 is none"
 "Sounds with Reflections": "Sounds with Reflections"
 "The loudest positional sources are also heard from the walls, floor and ceiling next to them, each a moment later and from its own side, so one hears how close a wall is. This is how many of them. The rest only have the reverb, which sets how loud these are too": "The loudest positional sources are also heard from the walls, floor and ceiling next to them, each a moment later and from its own side, so one hears how close a wall is. This is how many of them. The rest only have the reverb, which sets how loud these are too"
 "None": "None"

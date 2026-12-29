@@ -36,6 +36,8 @@
 "Positional sources are heard through doorways and around corners, duller and from where the sound comes in, and only weakly through walls. Off, walls let everything through. A source can be left out on its own": "Räumliche Quellen sind durch Türöffnungen und um Ecken dumpfer und aus der Richtung zu hören, aus der der Klang hereinkommt, durch Wände nur schwach. Aus: Wände lassen alles durch. Eine einzelne Quelle kann ausgenommen werden"
 "Reverb": "Hall"
 "How much positional sources echo in the place the view is in. Its size, its walls and its openings say for how long. 1 is natural, 0 is none": "Wie stark räumliche Quellen an dem Ort widerhallen, an dem sich die Ansicht befindet. Seine Größe, Wände und Öffnungen bestimmen, wie lange. 1 ist natürlich, 0 ist aus"
+"Thunder": "Donner"
+"How loud the thunder of the weather's lightning is. It arrives later, lower and quieter the farther away the lightning is. 1 is natural, 0 is none": "Wie laut der Donner der Blitze des Wetters ist. Er kommt umso später, tiefer und leiser an, je weiter der Blitz entfernt ist. 1 ist natürlich, 0 ist keiner"
 "Sounds with Reflections": "Klänge mit Reflexionen"
 "The loudest positional sources are also heard from the walls, floor and ceiling next to them, each a moment later and from its own side, so one hears how close a wall is. This is how many of them. The rest only have the reverb, which sets how loud these are too": "Die lautesten räumlichen Quellen sind auch von den Wänden, dem Boden und der Decke neben ihnen zu hören, jeweils einen Moment später und von der eigenen Seite, sodass man hört, wie nah eine Wand ist. Dies legt fest, wie viele davon. Die übrigen haben nur den Hall, der auch die Lautstärke der Reflexionen bestimmt"
 "None": "Keine"

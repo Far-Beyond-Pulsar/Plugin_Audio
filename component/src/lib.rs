@@ -27,6 +27,7 @@
 //! - The editor's speaker icons ([`icons`]), one image per kind of source.
 //! - The hearing model ([`spatial`]), and what walls and the place around
 //!   the listener do to a sound (`space`, found by the `quasar_space` crate).
+//! - The thunder of the weather's lightning (`thunder`).
 //! - How noises spread, for characters that listen ([`noises`]). A server
 //!   that plays nothing has it too.
 //!
@@ -78,6 +79,8 @@ pub mod surface;
 #[cfg(feature = "playback")]
 pub mod system;
 pub mod talk;
+#[cfg(feature = "playback")]
+mod thunder;
 #[cfg(feature = "playback")]
 mod worn;
 

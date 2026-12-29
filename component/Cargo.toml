@@ -73,6 +73,8 @@ quasar-audio = { workspace = true, optional = true }
 quasar-dsp = { workspace = true, optional = true }
 # What players say to each other: cleaned, packed, and played as it comes in.
 quasar-voice = { workspace = true, optional = true }
+# The lightning that thunders.
+pulsar_air = { workspace = true }
 # How noises spread, for characters that listen.
 audio_api = { workspace = true }
 # How sound gets around what is solid, and what is.

@@ -36,6 +36,8 @@
 "Positional sources are heard through doorways and around corners, duller and from where the sound comes in, and only weakly through walls. Off, walls let everything through. A source can be left out on its own": "As fontes posicionais são ouvidas por portas e ao redor de cantos, mais abafadas e de onde o som entra, e só fracamente através de paredes. Desativado, as paredes deixam tudo passar. Uma fonte pode ser excluída individualmente"
 "Reverb": "Reverberação"
 "How much positional sources echo in the place the view is in. Its size, its walls and its openings say for how long. 1 is natural, 0 is none": "Quanto as fontes posicionais ecoam no lugar onde a visão está. O tamanho, as paredes e as aberturas definem por quanto tempo. 1 é natural, 0 é nenhum"
+"Thunder": "Trovão"
+"How loud the thunder of the weather's lightning is. It arrives later, lower and quieter the farther away the lightning is. 1 is natural, 0 is none": "Volume do trovão dos raios do clima. Ele chega mais tarde, mais grave e mais fraco quanto mais longe está o raio. 1 é natural, 0 é nenhum"
 "Sounds with Reflections": "Sons com reflexões"
 "The loudest positional sources are also heard from the walls, floor and ceiling next to them, each a moment later and from its own side, so one hears how close a wall is. This is how many of them. The rest only have the reverb, which sets how loud these are too": "As fontes posicionais mais altas também são ouvidas das paredes, do chão e do teto próximos, cada uma um instante depois e do seu próprio lado, permitindo perceber a proximidade de uma parede. Aqui se define quantas. As demais têm apenas a reverberação, que também define o volume dessas reflexões"
 "None": "Nenhum"

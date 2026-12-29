@@ -36,6 +36,8 @@
 "Positional sources are heard through doorways and around corners, duller and from where the sound comes in, and only weakly through walls. Off, walls let everything through. A source can be left out on its own": "定位声源可经门洞和转角传来，声音较闷，方向为声音传入处；穿过墙壁时只能微弱听到。关闭时，墙壁不阻隔任何声音。单个声源可单独排除"
 "Reverb": "混响"
 "How much positional sources echo in the place the view is in. Its size, its walls and its openings say for how long. 1 is natural, 0 is none": "定位声源在视角所处场所中的回响强度。回响时长由场所的大小、墙壁和开口决定。1 为自然，0 为无"
+"Thunder": "雷声"
+"How loud the thunder of the weather's lightning is. It arrives later, lower and quieter the farther away the lightning is. 1 is natural, 0 is none": "天气闪电的雷声有多响。闪电越远，雷声到达越晚、越低沉、越轻。1 为自然，0 为无"
 "Sounds with Reflections": "带反射的声音数"
 "The loudest positional sources are also heard from the walls, floor and ceiling next to them, each a moment later and from its own side, so one hears how close a wall is. This is how many of them. The rest only have the reverb, which sets how loud these are too": "最响的定位声源还会从附近的墙壁、地面和天花板传来，各自稍有延迟并来自相应方向，从而能听出墙有多近。此项设置这类声源的数量。其余声源只有混响，反射音的响度也由混响决定"
 "None": "无"

@@ -43,6 +43,7 @@ use crate::settings::{AudioConfig, HeardOn};
 use crate::space::{self, Space, Walls, Way};
 use crate::spatial::{distance, placed, zone_level};
 use crate::talk::played::{Talkers, own_voice};
+use crate::thunder::OnItsWay;
 use crate::{steps, strikes};
 
 struct Playing {
@@ -392,6 +393,7 @@ impl AudioSession {
         world: &mut World,
         requests: Vec<AudioRequest>,
         moved: Moved,
+        thunder: Vec<Sound>,
         listener: Option<&ViewPose>,
     ) {
         self.apply_settings(engine_state::settings::global_config());
@@ -413,6 +415,12 @@ impl AudioSession {
             self.take_request(request, listener);
         }
         self.take_moves(world, moved, listener);
+        for mut sound in thunder {
+            sound.volume *= self.config.thunder;
+            if sound.volume > 0.0 {
+                self.start(Player::Nobody, sound, listener);
+            }
+        }
         self.take_voices(world, listener, seconds);
         self.send_voice(world);
         let ended = self.follow(world, listener, seconds);
@@ -999,12 +1007,24 @@ pub fn update(ctx: &mut SystemContext<'_>) {
     let moves = scope.resource_mut::<Moves>();
     let moved = moves.map(|moves| moves.take(ctx.world, &requests, ctx.delta_seconds, is_near));
     let moved = moved.unwrap_or_default();
-    let is_quiet = requests.is_empty() && moved.is_empty();
+    let (mut thunder, mut later) = (Vec::new(), Vec::new());
+    if let (Some(ear), false) = (listener, scope.kind() == SessionKind::Headless) {
+        let seconds = f64::from(ctx.delta_seconds);
+        let on_its_way = scope.get_or_insert_with(OnItsWay::default);
+        (thunder, later) = on_its_way.go_on(ctx.world, ear, seconds);
+    }
+    let is_quiet = requests.is_empty() && moved.is_empty() && thunder.is_empty();
     if scope.resource::<AudioSession>().is_none() && is_quiet {
         return;
     }
     profiling::profile_scope!("Audio::Update");
-    AudioSession::of(scope).tick(ctx.world, requests, moved, listener);
+    let session = AudioSession::of(scope);
+    if session.config.thunder > 0.0 {
+        for thunder in &later {
+            session.engine.preload(thunder);
+        }
+    }
+    session.tick(ctx.world, requests, moved, thunder, listener);
 }
 
 #[cfg(test)]
@@ -1088,6 +1108,7 @@ mod tests {
                 &mut self.world,
                 requests,
                 Moved::default(),
+                Vec::new(),
                 Some(&self.listener),
             );
             let mut heard = vec![[0.0; 2]; 4 * BLOCK];
