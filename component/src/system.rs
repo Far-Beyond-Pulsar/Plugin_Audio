@@ -44,6 +44,7 @@ use crate::space::{self, Space, Walls, Way};
 use crate::spatial::{distance, placed, zone_level};
 use crate::talk::played::{Talkers, own_voice};
 use crate::thunder::OnItsWay;
+use crate::timeline;
 use crate::{steps, strikes};
 
 struct Playing {
@@ -98,6 +99,8 @@ struct AudioSession {
     trod: HashMap<Entity, Recording>,
     /// What scripts told all sounds.
     parameters: Parameters,
+    /// What plays for the sequences' audio tracks.
+    clips: timeline::Voices,
     /// What they told the sounds of a component, also those it has yet to
     /// play.
     told: HashMap<Entity, Parameters>,
@@ -105,6 +108,8 @@ struct AudioSession {
     graphs: u64,
     /// What [`roll`] rolls.
     dice: u64,
+    /// [`crate::pace`] of the world at the last tick.
+    time_pitch: f32,
 }
 
 /// When the next beat, bar and end of a section are in the music that began
@@ -146,7 +151,7 @@ impl Playing {
             starting: with.starting,
             seconds: ears.seconds,
             parameter: &parameter,
-            pitch: finite(sound.pitch, 1.0),
+            pitch: finite(sound.pitch, 1.0) * ears.time_pitch,
             priority: finite(sound.priority, 0.0),
             bus: self.bus,
             channel: sound.channel,
@@ -189,6 +194,8 @@ struct Ears<'a> {
     important: f32,
     /// Since the last tick.
     seconds: f32,
+    /// What game time's factor multiplies every pitch by.
+    time_pitch: f32,
 }
 
 impl Ears<'_> {
@@ -310,7 +317,7 @@ fn finite(value: f32, otherwise: f32) -> f32 {
 }
 
 /// `placed`, silent or centred where it is not of numbers.
-fn sane(placed: Placed) -> Placed {
+pub(crate) fn sane(placed: Placed) -> Placed {
     Placed {
         level: finite(placed.level, 0.0),
         to: placed.to.map(|side| finite(side, 0.0)),
@@ -346,7 +353,10 @@ fn source(world: &World, instance: Entity) -> Option<(Sound, bool)> {
 
 impl AudioSession {
     fn new(listening: Listening) -> Self {
-        let engine = AudioEngine::start(listening);
+        Self::with(AudioEngine::start(listening), listening)
+    }
+
+    fn with(engine: AudioEngine, listening: Listening) -> Self {
         Self {
             live: LiveSession::new(engine.mixer().clone(), Arc::clone(engine.output())),
             engine,
@@ -374,10 +384,25 @@ impl AudioSession {
             tried: Vec::new(),
             trod: HashMap::new(),
             parameters: Parameters::new(),
+            clips: timeline::Voices::default(),
             told: HashMap::new(),
             graphs: graph::changes(),
             dice: 0,
+            time_pitch: 1.0,
         }
+    }
+
+    /// The session of a world a movie captures: mixing offline, whatever it
+    /// was made as before the capture was known.
+    fn captured(scope: &mut SessionScope) -> &mut Self {
+        let offline = || Self::with(AudioEngine::offline(), Listening::Caller);
+        let session: &mut Self = scope.get_or_insert_with(offline);
+        if session.listening != Listening::Caller {
+            let changed = std::mem::take(&mut session.changed);
+            *session = offline();
+            session.changed = changed;
+        }
+        session
     }
 
     fn of(scope: &mut SessionScope) -> &mut Self {
@@ -395,7 +420,9 @@ impl AudioSession {
         moved: Moved,
         thunder: Vec<Sound>,
         listener: Option<&ViewPose>,
+        capture: Option<crate::capture::Step>,
     ) {
+        self.time_pitch = crate::pace::pitch_of(crate::pace::time_scale(world));
         self.apply_settings(engine_state::settings::global_config());
         if let Some(wanted) = take_wanted(world) {
             self.heard_on = wanted.heard_on;
@@ -405,7 +432,15 @@ impl AudioSession {
         let heard_on = self.heard_on.unwrap_or(self.config.heard_on);
         self.engine.set_heard_on(heard_on);
         self.engine.tick();
-        let seconds = self.last_tick.elapsed().as_secs_f32();
+        // What plays is mixed up to the movie's time before anything new
+        // starts, at that time.
+        if let Some(step) = capture {
+            crate::capture::mix(world, &self.engine, step);
+        }
+        let seconds = capture.map_or_else(
+            || self.last_tick.elapsed().as_secs_f32(),
+            |step| step.seconds(),
+        );
         self.last_tick = Instant::now();
         self.enter_place(seconds, listener);
         self.beats = Beats::of(&self.playing);
@@ -430,6 +465,12 @@ impl AudioSession {
             self.engine.play_together(starting);
         }
         self.tell_space(world, listener);
+        if self.listening != Listening::Nobody {
+            let (voices, engine) = (&mut self.clips, &self.engine);
+            let (config, mixing) = (&self.config, &mut self.mixing);
+            let now = capture.map_or_else(Instant::now, |step| step.now);
+            timeline::play(world, voices, engine, listener, config, mixing, now);
+        }
         crate::component::ended(world, &ended);
         if self.live.is_watched() {
             self.live.tell(self.snapshot(world, listener));
@@ -625,6 +666,7 @@ impl AudioSession {
     /// Go on with those of `playing` that `which` has.
     fn go_on(&mut self, which: std::ops::Range<usize>, listener: Option<&ViewPose>, seconds: f32) {
         let mut ears = Ears {
+            time_pitch: self.time_pitch,
             config: &self.config,
             listener,
             space: self.space.as_mut(),
@@ -713,7 +755,9 @@ impl AudioSession {
             hears_game: self.engine.stage() != Stage::Headphones,
             is_cleaned: self.config.clean_voices,
         });
-        if self.microphone.is_none() && wants.is_some() && self.listening != Listening::Nobody {
+        // Nobody talks into a movie: a mix for the caller opens no microphone.
+        let open = self.listening == Listening::Device;
+        if self.microphone.is_none() && wants.is_some() && open {
             self.microphone = Some(Microphone::new(self.engine.mixer().clone()));
         }
         let mut talking: BTreeMap<_, _> = self.talkers.talking().collect();
@@ -932,6 +976,7 @@ pub(crate) fn ended(cx: &mut ActorCx<'_>, instance: Entity) {
 /// or with a microphone that is still held open.
 /// Sounds of objects that persist (the game instance's) play on.
 pub fn level_ended(world: &mut World, scope: &mut SessionScope) {
+    timeline::level_ended(world);
     let is_held = |wanted: &Wanted| wanted.talks || wanted.tries_microphone;
     if wanted(world).is_some_and(|wanted| !wanted.mixes.is_empty() || is_held(wanted)) {
         want(world, |wanted| {
@@ -998,8 +1043,12 @@ pub fn update(ctx: &mut SystemContext<'_>) {
         return;
     }
     let requests = take_requests(ctx.world);
+    let has_clips = timeline::host(ctx.world);
+    let capture = crate::capture::step(ctx.world);
     let scope = ctx.runtime.scope_mut();
-    let listener = scope.resource::<ViewPose>().copied();
+    let listener = capture
+        .and_then(|step| step.listener)
+        .or_else(|| scope.resource::<ViewPose>().copied());
     let listener = listener.as_ref();
     let is_near = |at: DVec3, within: f32| {
         listener.is_none_or(|listener| distance(listener, at.to_array()) <= within)
@@ -1008,23 +1057,27 @@ pub fn update(ctx: &mut SystemContext<'_>) {
     let moved = moves.map(|moves| moves.take(ctx.world, &requests, ctx.delta_seconds, is_near));
     let moved = moved.unwrap_or_default();
     let (mut thunder, mut later) = (Vec::new(), Vec::new());
-    if let (Some(ear), false) = (listener, scope.kind() == SessionKind::Headless) {
+    let is_heard = scope.kind() != SessionKind::Headless || capture.is_some();
+    if let (Some(ear), true) = (listener, is_heard) {
         let seconds = f64::from(ctx.delta_seconds);
         let on_its_way = scope.get_or_insert_with(OnItsWay::default);
         (thunder, later) = on_its_way.go_on(ctx.world, ear, seconds);
     }
-    let is_quiet = requests.is_empty() && moved.is_empty() && thunder.is_empty();
-    if scope.resource::<AudioSession>().is_none() && is_quiet {
+    let is_quiet = requests.is_empty() && moved.is_empty() && thunder.is_empty() && !has_clips;
+    if scope.resource::<AudioSession>().is_none() && is_quiet && capture.is_none() {
         return;
     }
     profiling::profile_scope!("Audio::Update");
-    let session = AudioSession::of(scope);
+    let session = match capture {
+        Some(_) => AudioSession::captured(scope),
+        None => AudioSession::of(scope),
+    };
     if session.config.thunder > 0.0 {
         for thunder in &later {
             session.engine.preload(thunder);
         }
     }
-    session.tick(ctx.world, requests, moved, thunder, listener);
+    session.tick(ctx.world, requests, moved, thunder, listener, capture);
 }
 
 #[cfg(test)]
@@ -1110,6 +1163,7 @@ mod tests {
                 Moved::default(),
                 Vec::new(),
                 Some(&self.listener),
+                None,
             );
             let mut heard = vec![[0.0; 2]; 4 * BLOCK];
             self.session.engine.render(&mut heard);
