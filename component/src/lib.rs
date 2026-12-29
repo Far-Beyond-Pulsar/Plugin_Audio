@@ -24,6 +24,7 @@
 //!   file. What a running session makes of it is `mixing`'s.
 //! - What plays and why it is not heard ([`live`]), for the editor.
 //! - The project's audio settings ([`settings`]).
+//! - The clips on a sequence's audio tracks (`timeline`).
 //! - The editor's speaker icons ([`icons`]), one image per kind of source.
 //! - The hearing model ([`spatial`]), and what walls and the place around
 //!   the listener do to a sound (`space`, found by the `quasar_space` crate).
@@ -78,6 +79,8 @@ pub mod surface;
 #[cfg(feature = "playback")]
 pub mod system;
 pub mod talk;
+#[cfg(feature = "playback")]
+pub mod timeline;
 #[cfg(feature = "playback")]
 mod worn;
 

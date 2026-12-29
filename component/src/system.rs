@@ -43,6 +43,7 @@ use crate::settings::{AudioConfig, HeardOn};
 use crate::space::{self, Space, Walls, Way};
 use crate::spatial::{distance, placed, zone_level};
 use crate::talk::played::{Talkers, own_voice};
+use crate::timeline;
 use crate::{steps, strikes};
 
 struct Playing {
@@ -97,6 +98,8 @@ struct AudioSession {
     trod: HashMap<Entity, Recording>,
     /// What scripts told all sounds.
     parameters: Parameters,
+    /// What plays for the sequences' audio tracks.
+    clips: timeline::Voices,
     /// What they told the sounds of a component, also those it has yet to
     /// play.
     told: HashMap<Entity, Parameters>,
@@ -309,7 +312,7 @@ fn finite(value: f32, otherwise: f32) -> f32 {
 }
 
 /// `placed`, silent or centred where it is not of numbers.
-fn sane(placed: Placed) -> Placed {
+pub(crate) fn sane(placed: Placed) -> Placed {
     Placed {
         level: finite(placed.level, 0.0),
         to: placed.to.map(|side| finite(side, 0.0)),
@@ -373,6 +376,7 @@ impl AudioSession {
             tried: Vec::new(),
             trod: HashMap::new(),
             parameters: Parameters::new(),
+            clips: timeline::Voices::default(),
             told: HashMap::new(),
             graphs: graph::changes(),
             dice: 0,
@@ -422,6 +426,11 @@ impl AudioSession {
             self.engine.play_together(starting);
         }
         self.tell_space(world, listener);
+        if self.listening != Listening::Nobody {
+            let (voices, engine) = (&mut self.clips, &self.engine);
+            let (config, mixing) = (&self.config, &mut self.mixing);
+            timeline::play(world, voices, engine, listener, config, mixing);
+        }
         crate::component::ended(world, &ended);
         if self.live.is_watched() {
             self.live.tell(self.snapshot(world, listener));
@@ -924,6 +933,7 @@ pub(crate) fn ended(cx: &mut ActorCx<'_>, instance: Entity) {
 /// or with a microphone that is still held open.
 /// Sounds of objects that persist (the game instance's) play on.
 pub fn level_ended(world: &mut World, scope: &mut SessionScope) {
+    timeline::level_ended(world);
     let is_held = |wanted: &Wanted| wanted.talks || wanted.tries_microphone;
     if wanted(world).is_some_and(|wanted| !wanted.mixes.is_empty() || is_held(wanted)) {
         want(world, |wanted| {
@@ -990,6 +1000,7 @@ pub fn update(ctx: &mut SystemContext<'_>) {
         return;
     }
     let requests = take_requests(ctx.world);
+    let has_clips = timeline::host(ctx.world);
     let scope = ctx.runtime.scope_mut();
     let listener = scope.resource::<ViewPose>().copied();
     let listener = listener.as_ref();
@@ -999,7 +1010,7 @@ pub fn update(ctx: &mut SystemContext<'_>) {
     let moves = scope.resource_mut::<Moves>();
     let moved = moves.map(|moves| moves.take(ctx.world, &requests, ctx.delta_seconds, is_near));
     let moved = moved.unwrap_or_default();
-    let is_quiet = requests.is_empty() && moved.is_empty();
+    let is_quiet = requests.is_empty() && moved.is_empty() && !has_clips;
     if scope.resource::<AudioSession>().is_none() && is_quiet {
         return;
     }

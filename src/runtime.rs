@@ -135,6 +135,25 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         },
     );
 
+    // The clips on a sequence's audio tracks.
+    #[cfg(feature = "playback")]
+    p.add(pulsar_timeline::DriverRegistration {
+        origin: p.origin(),
+        name: audio_component::timeline::NAME,
+        label: "Audio",
+        extensions: audio_component::timeline::EXTENSIONS,
+        driver: &audio_component::timeline::DRIVER,
+    });
+    // A sound that was written is measured and drawn again.
+    #[cfg(feature = "playback")]
+    p.add(
+        engine_backend::scene::game_hooks::AssetChangedRegistration {
+            origin: p.origin(),
+            name: "audio.timeline",
+            on_changed: |_, path| usize::from(audio_component::timeline::file_changed(path)),
+        },
+    );
+
     // The `audio::` functions of scripts and Blueprints.
     p.add(pulsar_world_registry::ScriptFunctionsRegistration {
         origin: p.origin(),
@@ -211,6 +230,11 @@ mod tests {
                     .any(|s| s.category == "component.class" && s.label.contains(class)),
                 "{class} missing: {ours:?}"
             );
+        }
+        #[cfg(feature = "playback")]
+        {
+            let driver = pulsar_timeline::driver_for("sounds/a.ogg");
+            assert_eq!(driver.map(|driver| driver.name), Some("audio"));
         }
         for summary in &ours {
             assert_eq!(
