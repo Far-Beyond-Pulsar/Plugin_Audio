@@ -348,7 +348,8 @@ pub(crate) mod tests {
         fn raycast(&self, ray: &Ray, _: &Filter) -> Option<Hit> {
             let distance = ray.origin.y as f32;
             let gravel = ray.origin.x >= 0.0;
-            (0.0..=ray.length).contains(&distance).then(|| Hit {
+            let is_met = ray.direction.y < 0.0 && (0.0..=ray.length).contains(&distance);
+            is_met.then(|| Hit {
                 found: Found {
                     object: self.floor,
                     component: None,

@@ -38,6 +38,8 @@ recordings are played: 16 surfaces to walk on, and 9 kinds of thing that hit or 
   the object is. `Surface` says what the object is made of when its physics material does not.
 - **Footstep** goes on a character. A step is due each `Stride` it has walked, longer in a run, and when it lands.
   Steps are louder the faster it goes. One that is carried, by a lift or a train, or put elsewhere makes none.
+- In snow, mud or sand, and on ice, that lies on the ground (`pulsar_treads::soft`), a step sounds of that, whatever is
+  below it. In a puddle it sounds as on the dry ground: there is no recording of a splash.
 - **Whose feet**: steps are heard where `pulsar_treads` is told that a foot came down. The character controller of the
   physics plugin tells of its feet, and an animation can do the same at the exact frame. A character of neither is
   followed here by its `Stride`, and told of to everyone else. The ground can be in any direction: planets work.

@@ -15,6 +15,7 @@ use physics_api::character::CharacterController;
 use physics_api::world::{Filter, Physics, Ray};
 use pulsar_scene_model::motion::Stance;
 use pulsar_scenedb::{Entity, World};
+use pulsar_treads::soft::{Foot, SoftGrounds};
 use pulsar_treads::strides::{Build, STANDS, Strides, WALK, Went};
 use pulsar_treads::{Kind, Tread};
 
@@ -77,6 +78,31 @@ pub struct Ground {
     pub at: DVec3,
     /// What its physics material says.
     pub surface: Surface,
+    /// What lies on it, where the foot is in that and not on it.
+    pub lies: Option<Surface>,
+}
+
+/// How high, in metres, something is over the ground that is a roof.
+const ROOFS: f32 = 200.0;
+
+/// The snow, mud, sand or ice that `tread` came down on.
+fn laid(grounds: &SoftGrounds, physics: &dyn Physics, tread: &Tread) -> Option<Surface> {
+    let [length, width] = tread.size;
+    let foot = Foot {
+        place: tread.at,
+        normal: tread.up,
+        pascals: tread.load / (length * width).max(1.0e-3),
+    };
+    let sky = || {
+        let from = tread.at + (tread.up * OVER).as_dvec3();
+        let filter = Filter {
+            ignore: &[tread.who],
+            ..Filter::default()
+        };
+        (physics.raycast(&Ray::new(from, tread.up, ROOFS), &filter)).is_none()
+    };
+    let soft = grounds.at(&foot, &sky)?;
+    Some(Surface::named(soft.surface)).filter(|surface| *surface != Surface::Default)
 }
 
 /// A foot that came down.
@@ -107,6 +133,7 @@ fn below(
             object: hit.object,
             at: hit.point,
             surface: Surface::named(hit.surface),
+            lies: None,
         };
         (ground, (feet - hit.point).dot(up.as_dvec3()))
     })
@@ -316,6 +343,7 @@ impl Walkers {
         else {
             return taken;
         };
+        let grounds = SoftGrounds::of(world);
         // Both feet of a landing are heard as one.
         let mut landed = HashSet::new();
         treads.read(heard, |tread| {
@@ -340,9 +368,12 @@ impl Walkers {
                     object: None,
                     at: tread.at,
                     surface: Surface::default(),
+                    lies: None,
                 },
                 |(ground, _)| ground,
             );
+            let lies = laid(&grounds, physics, tread);
+            let ground = Ground { lies, ..ground };
             taken.push(Step {
                 instance,
                 speed: tread.speed + if tread.lands { WALK } else { 0.0 },
@@ -388,8 +419,10 @@ pub mod played {
             let Some(steps) = world.get::<FootstepComponent>(*instance) else {
                 continue;
             };
-            let surface = ground.object.map_or(ground.surface, |object| {
-                surface_of(world, object, ground.surface)
+            let surface = ground.lies.unwrap_or_else(|| {
+                ground.object.map_or(ground.surface, |object| {
+                    surface_of(world, object, ground.surface)
+                })
             });
             let mut parameters = Parameters::new();
             let asset = if steps.sound_asset.is_empty() {
@@ -570,6 +603,44 @@ mod tests {
 
     /// A controller moves it: only what that says is heard, wherever its
     /// transform goes.
+    /// It says what a foot is in, and nothing where the ground is bare or wet.
+    #[test]
+    fn a_step_in_snow_is_of_snow() {
+        use pulsar_treads::soft::{Sky, Soft, SoftGround};
+
+        struct Lies(&'static str);
+        impl SoftGround for Lies {
+            fn at(&self, foot: &Foot, sky: Sky<'_>) -> Option<Soft> {
+                assert!((20_000.0..80_000.0).contains(&foot.pascals));
+                Some(Soft {
+                    surface: if sky() { self.0 } else { "" },
+                    ..Soft::default()
+                })
+            }
+        }
+        let walk = Walk::new(FootstepComponent::default());
+        let physics = physics_api::world::of(&walk.world).unwrap();
+        let tread = Tread {
+            who: walk.character,
+            part: 0,
+            kind: Kind::Foot,
+            at: DVec3::ZERO,
+            went: Vec3::ZERO,
+            up: Vec3::Y,
+            forward: Vec3::X,
+            size: [0.26, 0.1],
+            load: WEIGHT,
+            slides: Vec3::ZERO,
+            speed: 1.4,
+            lands: false,
+        };
+        let on = |surface| laid(&SoftGrounds(vec![Arc::new(Lies(surface))]), physics, &tread);
+        assert_eq!(on("snow"), Some(Surface::Snow));
+        assert_eq!(on("ice"), Some(Surface::Ice));
+        assert_eq!((on(""), on("water")), (None, None));
+        assert_eq!(laid(&SoftGrounds::default(), physics, &tread), None);
+    }
+
     #[test]
     fn the_feet_that_others_tell_of_are_heard() {
         let mut walk = Walk::new(FootstepComponent {
