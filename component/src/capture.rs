@@ -11,7 +11,7 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use pulsar_movie::sound::{frame_at, Listener, MovieSound, SAMPLE_RATE};
+use pulsar_movie::sound::{Listener, MovieSound, SAMPLE_RATE, frame_at};
 use pulsar_scenedb::World;
 use pulsar_world_registry::ViewPose;
 
