@@ -93,7 +93,7 @@ fn laid(grounds: &SoftGrounds, physics: &dyn Physics, tread: &Tread) -> Option<S
         normal: tread.up,
         pascals: tread.load / (length * width).max(1.0e-3),
     };
-    let sky = || {
+    let is_open = || {
         let from = tread.at + (tread.up * OVER).as_dvec3();
         let filter = Filter {
             ignore: &[tread.who],
@@ -101,7 +101,7 @@ fn laid(grounds: &SoftGrounds, physics: &dyn Physics, tread: &Tread) -> Option<S
         };
         (physics.raycast(&Ray::new(from, tread.up, ROOFS), &filter)).is_none()
     };
-    let soft = grounds.at(&foot, &sky)?;
+    let soft = grounds.at(&foot, &is_open)?;
     Some(Surface::named(soft.surface)).filter(|surface| *surface != Surface::Default)
 }
 
@@ -606,14 +606,14 @@ mod tests {
     /// It says what a foot is in, and nothing where the ground is bare or wet.
     #[test]
     fn a_step_in_snow_is_of_snow() {
-        use pulsar_treads::soft::{Sky, Soft, SoftGround};
+        use pulsar_treads::soft::{IsOpen, Soft, SoftGround};
 
         struct Lies(&'static str);
         impl SoftGround for Lies {
-            fn at(&self, foot: &Foot, sky: Sky<'_>) -> Option<Soft> {
+            fn at(&self, foot: &Foot, is_open: IsOpen<'_>) -> Option<Soft> {
                 assert!((20_000.0..80_000.0).contains(&foot.pascals));
                 Some(Soft {
-                    surface: if sky() { self.0 } else { "" },
+                    surface: if is_open() { self.0 } else { "" },
                     ..Soft::default()
                 })
             }
