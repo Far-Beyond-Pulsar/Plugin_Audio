@@ -250,6 +250,23 @@ rest of the echo is as loud as without them, all together.
 Finding them takes 0.05 ms for a sound, and up to 0.15 ms between many thin walls, on the thread that searches the level.
 Mixing the walls of 16 sounds is about 1% of a core.
 
+## Thunder
+
+The lightning of the simulated weather is heard, with nothing to place. The audio system asks `pulsar_air::lightning` for
+the flashes within 22 km of the view and plays each when its sound arrives, 3 seconds later for each kilometre. It comes
+from where the lightning is, through the walls of the house one is in, on the bus `Ambience`.
+
+There is no recording. **`component/src/thunder.rs`** makes each one, on the loaders' threads, while the sound is on its
+way: a crooked way through the air in pieces of 3 m, of which each sends out the same short shock, added up as they arrive
+(Ribner and Roy, "Acoustics of thunder", 1982). It rolls for some seconds,
+because its pieces are kilometres apart. A close bolt cracks before it does so, and a far one is lower, because the air
+takes the treble. It is made for the place the view had when the lightning
+was seen.
+
+- Project settings, page **Spatial**: `Thunder` (0 is none, 1 is natural).
+- Not heard: what hills throw back.
+- A script that wants a sound of its own for a strike listens to the sky's `lightning_struck`.
+
 ## On headphones and on speakers around the room
 
 Sounds with a place in the world are heard from all around on headphones: behind, above and below as well as from the

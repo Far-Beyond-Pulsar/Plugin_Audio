@@ -1,10 +1,12 @@
-//! Which sound is played: a file, a recording of the engine's own, or what a
-//! player says.
+//! Which sound is played: a file, a recording of the engine's own, thunder, or
+//! what a player says.
 
 use std::fmt;
 
 #[cfg(feature = "playback")]
 use crate::recorded::Recording;
+#[cfg(feature = "playback")]
+use crate::thunder::Thunder;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Asset {
@@ -12,6 +14,8 @@ pub enum Asset {
     File(String),
     #[cfg(feature = "playback")]
     Own(Recording),
+    #[cfg(feature = "playback")]
+    Thunder(Thunder),
     /// Of the player with this number.
     #[cfg(feature = "playback")]
     Voice(i64),
@@ -42,6 +46,8 @@ impl fmt::Display for Asset {
             Self::File(file) => file.fmt(f),
             #[cfg(feature = "playback")]
             Self::Own(recording) => recording.fmt(f),
+            #[cfg(feature = "playback")]
+            Self::Thunder(thunder) => thunder.fmt(f),
             #[cfg(feature = "playback")]
             Self::Voice(player) => write!(f, "Voice of player {player}"),
         }

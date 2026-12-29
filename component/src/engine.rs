@@ -294,6 +294,9 @@ struct Shared {
     last_tick: AtomicU64,
     started: Instant,
     listening: Listening,
+    /// Mixed faster or slower than real time ([`AudioEngine::offline`]):
+    /// every sound is decoded whole, so a mix never outruns a stream.
+    offline: bool,
     hearing: Mutex<Hearing>,
     output: Arc<OutputMonitor>,
     /// To the loaders. `None` once closing: they end.
@@ -531,6 +534,18 @@ pub struct AudioEngine {
 impl AudioEngine {
     /// Start the audio threads.
     pub fn start(listening: Listening) -> Self {
+        Self::start_with(listening, false)
+    }
+
+    /// An engine whose caller mixes at its own pace (a movie): no device, and
+    /// a mix that is a function of what was asked for, not of how long it
+    /// took. Call [`wait_loaded`](Self::wait_loaded) before each
+    /// [`render`](Self::render).
+    pub fn offline() -> Self {
+        Self::start_with(Listening::Caller, true)
+    }
+
+    fn start_with(listening: Listening, offline: bool) -> Self {
         let (mixer, handle) = Mixer::new(MOST_PLAYING);
         let (files, wanted) = channel();
         let shared = Arc::new(Shared {
@@ -541,6 +556,7 @@ impl AudioEngine {
             last_tick: AtomicU64::new(NEVER),
             started: Instant::now(),
             listening,
+            offline,
             hearing: Mutex::default(),
             output: Arc::default(),
             files: Mutex::new(Some(files)),
@@ -748,6 +764,26 @@ impl AudioEngine {
         self.shared.handle.is_held()
     }
 
+    /// Block until every sound that was asked for is read (and so has been
+    /// started). An error names how many never were.
+    pub fn wait_loaded(&self, timeout: Duration) -> Result<(), String> {
+        let give_up = Instant::now() + timeout;
+        loop {
+            let loading = lock(&self.shared.sounds)
+                .entries
+                .values()
+                .filter(|entry| matches!(entry.loaded, Loaded::Loading(_)))
+                .count();
+            if loading == 0 {
+                return Ok(());
+            }
+            if Instant::now() > give_up {
+                return Err(format!("{loading} sounds are still being read"));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// The next frames of the mix, left and right in turn, for
     /// [`Listening::Caller`].
     pub fn render(&self, out: &mut [[f32; 2]]) {
@@ -840,7 +876,7 @@ fn load_thread(
             return;
         }
         profiling::profile_scope!("Audio::Load");
-        let loaded = load(&asset, shared.listening).unwrap_or_else(|error| {
+        let loaded = load(&asset, shared.listening, shared.offline).unwrap_or_else(|error| {
             tracing::warn!("audio: cannot play {error}");
             Loaded::Failed
         });
@@ -868,7 +904,7 @@ fn load_thread(
     }
 }
 
-fn load(asset: &Asset, listening: Listening) -> Result<Loaded, String> {
+fn load(asset: &Asset, listening: Listening, offline: bool) -> Result<Loaded, String> {
     let reader = match asset {
         Asset::File(file) if graph::is_graph(file) => {
             let named = |error: String| format!("'{file}': {error}");
@@ -884,6 +920,10 @@ fn load(asset: &Asset, listening: Listening) -> Result<Loaded, String> {
         }
         Asset::File(file) => open(file)?,
         Asset::Own(recording) => recording.open()?,
+        Asset::Thunder(thunder) => {
+            let sound = thunder.sound();
+            return Ok(Loaded::Whole(Arc::new(Clip::new(&[&sound]))));
+        }
         // It is played as it comes in.
         Asset::Voice(_) => return Err(format!("'{asset}': it is no file")),
     };
@@ -892,7 +932,7 @@ fn load(asset: &Asset, listening: Listening) -> Result<Loaded, String> {
         // A length the file does not tell counts as a second.
         return Ok(Loaded::Unheard(info.frames.unwrap_or(RATE.into())));
     }
-    if info.seconds().is_none_or(|seconds| seconds > WHOLE_SECONDS) {
+    if !offline && info.seconds().is_none_or(|seconds| seconds > WHOLE_SECONDS) {
         return Ok(Loaded::Long(info.channels, info.frames));
     }
     let clip = reader

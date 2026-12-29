@@ -36,6 +36,8 @@
 "Positional sources are heard through doorways and around corners, duller and from where the sound comes in, and only weakly through walls. Off, walls let everything through. A source can be left out on its own": "定位音源は出入口や角を回り込んで、こもった音で音の入ってくる方向から聞こえ、壁越しにはかすかにしか聞こえません。オフの場合、壁はすべての音を通します。音源ごとに対象外にすることもできます"
 "Reverb": "リバーブ"
 "How much positional sources echo in the place the view is in. Its size, its walls and its openings say for how long. 1 is natural, 0 is none": "視点がある場所で定位音源がどれだけ響くか。響く長さは、その場所の広さ、壁、開口部で決まります。1が自然、0でなしです"
+"Thunder": "雷鳴"
+"How loud the thunder of the weather's lightning is. It arrives later, lower and quieter the farther away the lightning is. 1 is natural, 0 is none": "天候の稲妻による雷鳴の大きさ。稲妻が遠いほど、遅く、低く、小さく届きます。1 が自然、0 はなし"
 "Sounds with Reflections": "反射音を付けるサウンド数"
 "The loudest positional sources are also heard from the walls, floor and ceiling next to them, each a moment later and from its own side, so one hears how close a wall is. This is how many of them. The rest only have the reverb, which sets how loud these are too": "特に大きい定位音源は、そばの壁、床、天井からも、少し遅れてそれぞれの方向から聞こえるため、壁の近さがわかります。その対象となる数です。残りの音源にはリバーブのみがかかり、反射音の大きさもリバーブで決まります"
 "None": "なし"
