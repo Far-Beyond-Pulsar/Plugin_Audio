@@ -334,8 +334,8 @@ fn open_device(
         other => return Err(format!("'{name}' gives {other} samples")),
     };
     let line = line(config.sample_rate());
-    let stream = build(&device, config.config(), line, failed.clone())
-        .map_err(|error| error.to_string())?;
+    let stream =
+        build(&device, config.config(), line, failed.clone()).map_err(|error| error.to_string())?;
     stream.play().map_err(|error| error.to_string())?;
     tracing::info!(
         "audio: listening to '{name}', {} channels at {} Hz",

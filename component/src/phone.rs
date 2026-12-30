@@ -59,7 +59,8 @@ mod system {
                     )?
                     .i()?;
                 if granted != 0 && is_first {
-                    let list = env.new_object_array(1, jni_str!("java/lang/String"), &permission)?;
+                    let list =
+                        env.new_object_array(1, jni_str!("java/lang/String"), &permission)?;
                     env.call_method(
                         activity,
                         jni_str!("requestPermissions"),
