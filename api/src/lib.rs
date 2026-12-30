@@ -1,3 +1,5 @@
+//! [`voices`] is the other way round: sounds another plugin drives.
+//!
 //! How a noise spreads through the level: around corners, through doors and
 //! portals, and through walls by what they are made of, as it does for the
 //! player.
@@ -19,6 +21,10 @@
 //! too. It also says there which noises the level's own sounds make
 //! ([`Noises::take_made`]): steps, hits, and what plays. While [`Noises::is_answered`] says no, there is no audio plugin, and
 //! whoever asks does without.
+
+pub mod voices;
+
+pub use voices::{Told, Voice, Voices};
 
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};

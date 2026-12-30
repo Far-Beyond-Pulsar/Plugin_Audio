@@ -3,7 +3,7 @@ name = "audio_api"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "The audio plugin's contract other plugins read: how a noise spreads through the level, for whoever listens to it. No statics, no registrations."
+description = "The audio plugin's contract other plugins read: how a noise spreads through the level, for whoever listens to it, and the sounds another plugin drives. No statics, no registrations."
 
 [dependencies]
 pulsar_scenedb = { workspace = true }

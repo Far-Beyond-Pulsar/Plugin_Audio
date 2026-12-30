@@ -149,6 +149,15 @@ tick after their beat: what is seen may be a frame late, what is heard is not.
 
 An input a Blueprint leaves empty is 0, so the play nodes take only what means something at 0.
 
+## Sounds another plugin drives
+
+A plugin whose sounds follow its own numbers, such as an engine that turns faster, tells them to the voices of
+`audio_api` (`voices::is_answered`, then `voices::tell`), and only what changed: `Told::Loop` starts a loop or sets
+how loud and how high it goes on, `Told::Stop` ends it and `Told::Once` plays a file once. A voice is a component
+instance and a number for its part. It follows that object, on the bus and with the distances of the object's Audio
+Source if it has one, whose volume and pitch multiply what is told. Without the audio plugin, and on a server that
+plays nothing, nobody answers.
+
 ## The mixer
 
 A `.mixer` file (JSON, `component/src/mixer.rs`) named by the project's `Mixer` audio setting. A project with none has
@@ -392,6 +401,7 @@ Whose noises an NPC minds is up to the NPC plugin: those of its own team it does
 - **`api/` (`audio_api`)** is what a plugin with characters asks: it keeps a `Noises` in the world, asks there with a
   place and how far the noise carries, and gets its `Ways` some frames later, to read from any thread. Without the audio
   plugin nobody answers, and `Noises::is_answered` says so. `Noises::take_made` gives what the level's sounds made.
+  Driven voices (`voices`) make no noise for those who listen yet.
 - **`component/src/noises.rs`** answers, on a thread of its own (`Pulsar-Audio-Noises`) that the first noise starts. One
   search from the noise serves everyone, and a noise from where one just was needs none. A dedicated server has it too.
 - A noise is followed around corners for up to 64 m of straight distance; further away it is heard by the straight line.
