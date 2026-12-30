@@ -99,7 +99,7 @@ pub struct Wants {
 }
 
 enum Event {
-    Failed(cpal::StreamError),
+    Failed(cpal::Error),
     /// The player chose another one.
     Chosen,
     Close,
@@ -333,14 +333,14 @@ fn open_device(
         Format::U32 => build_stream::<u32>,
         other => return Err(format!("'{name}' gives {other} samples")),
     };
-    let line = line(config.sample_rate().0);
-    let stream = build(&device, &config.config(), line, failed.clone())
-        .map_err(|error| error.to_string())?;
+    let line = line(config.sample_rate());
+    let stream =
+        build(&device, config.config(), line, failed.clone()).map_err(|error| error.to_string())?;
     stream.play().map_err(|error| error.to_string())?;
     tracing::info!(
         "audio: listening to '{name}', {} channels at {} Hz",
         config.channels(),
-        config.sample_rate().0
+        config.sample_rate()
     );
     Ok(Device {
         _stream: stream,
@@ -352,10 +352,10 @@ fn open_device(
 
 fn build_stream<T: cpal::SizedSample>(
     device: &cpal::Device,
-    config: &cpal::StreamConfig,
+    config: cpal::StreamConfig,
     mut line: Line,
     failed: Sender<Event>,
-) -> Result<cpal::Stream, cpal::BuildStreamError>
+) -> Result<cpal::Stream, cpal::Error>
 where
     f32: cpal::FromSample<T>,
 {
@@ -373,7 +373,9 @@ where
             line.take(&mono);
         },
         move |error| {
-            let _ = failed.send(Event::Failed(error));
+            if crate::microphones::is_over(&error) {
+                let _ = failed.send(Event::Failed(error));
+            }
         },
         None,
     )

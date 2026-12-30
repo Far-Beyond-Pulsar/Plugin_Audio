@@ -7,7 +7,8 @@ pub use system::*;
 #[cfg(target_os = "android")]
 mod system {
     use jni::objects::{JObject, JObjectArray, JValue};
-    use jni::{JNIEnv, JavaVM};
+    use jni::vm::JavaVM;
+    use jni::{Env, jni_sig, jni_str};
 
     const MICROPHONE: &str = "android.permission.RECORD_AUDIO";
     /// `AudioManager.GET_DEVICES_OUTPUTS`.
@@ -18,24 +19,22 @@ mod system {
 
     /// Do `work` with the game's activity.
     fn with_activity<T>(
-        work: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> jni::errors::Result<T>,
+        work: impl FnOnce(&mut Env<'_>, &JObject<'_>) -> jni::errors::Result<T>,
     ) -> jni::errors::Result<T> {
         let context = ndk_context::android_context();
         // SAFETY: the game's host put both there before any other thread was
         // (`pulsar_game::android`), and they stay as long as it runs. The
         // object is only borrowed: a `JObject` deletes nothing.
-        let (vm, activity) = unsafe {
-            (
-                JavaVM::from_raw(context.vm().cast())?,
-                JObject::from_raw(context.context().cast()),
-            )
-        };
-        let mut env = vm.attach_current_thread()?;
-        let done = env.with_local_frame(32, |env| work(env, &activity));
-        if done.is_err() && env.exception_check()? {
-            env.exception_clear()?;
-        }
-        done
+        let vm = unsafe { JavaVM::from_raw(context.vm().cast()) };
+        vm.attach_current_thread(|env| {
+            // SAFETY: as above.
+            let activity = unsafe { JObject::from_raw(env, context.context().cast()) };
+            let done = env.with_local_frame(32, |env| work(env, &activity));
+            if done.is_err() && env.exception_check() {
+                env.exception_clear();
+            }
+            done
+        })
     }
 
     /// The player's leave to listen.
@@ -54,17 +53,18 @@ mod system {
                 let granted = env
                     .call_method(
                         activity,
-                        "checkSelfPermission",
-                        "(Ljava/lang/String;)I",
+                        jni_str!("checkSelfPermission"),
+                        jni_sig!("(Ljava/lang/String;)I"),
                         &[JValue::Object(&permission)],
                     )?
                     .i()?;
                 if granted != 0 && is_first {
-                    let list = env.new_object_array(1, "java/lang/String", &permission)?;
+                    let list =
+                        env.new_object_array(1, jni_str!("java/lang/String"), &permission)?;
                     env.call_method(
                         activity,
-                        "requestPermissions",
-                        "([Ljava/lang/String;I)V",
+                        jni_str!("requestPermissions"),
+                        jni_sig!("([Ljava/lang/String;I)V"),
                         &[JValue::Object(&list), JValue::Int(1)],
                     )?;
                 }
@@ -84,24 +84,26 @@ mod system {
             let manager = env
                 .call_method(
                     activity,
-                    "getSystemService",
-                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                    jni_str!("getSystemService"),
+                    jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
                     &[JValue::Object(&name)],
                 )?
                 .l()?;
             let devices = env
                 .call_method(
                     &manager,
-                    "getDevices",
-                    "(I)[Landroid/media/AudioDeviceInfo;",
+                    jni_str!("getDevices"),
+                    jni_sig!("(I)[Landroid/media/AudioDeviceInfo;"),
                     &[JValue::Int(OUTPUTS)],
                 )?
                 .l()?;
-            let devices = JObjectArray::from(devices);
-            for at in 0..env.get_array_length(&devices)? {
-                let device = env.get_object_array_element(&devices, at)?;
-                let kind = env.call_method(&device, "getType", "()I", &[])?.i()?;
-                env.delete_local_ref(device)?;
+            let devices = env.cast_local::<JObjectArray>(devices)?;
+            for at in 0..devices.len(env)? {
+                let device = devices.get_element(env, at)?;
+                let kind = env
+                    .call_method(&device, jni_str!("getType"), jni_sig!("()I"), &[])?
+                    .i()?;
+                env.delete_local_ref(device);
                 if WORN.contains(&kind) {
                     return Ok(true);
                 }

@@ -1162,7 +1162,7 @@ fn default_device() -> Result<(cpal::Device, String), String> {
     let device = cpal::default_host()
         .default_output_device()
         .ok_or("the system has none")?;
-    let name = device.name().unwrap_or_else(|_| "unnamed".to_owned());
+    let name = crate::microphones::name_of(&device);
     Ok((device, name))
 }
 
@@ -1218,7 +1218,7 @@ fn open_device(shared: &Arc<Shared>, failed: &Sender<DeviceEvent>) -> Result<Dev
     tracing::info!(
         "audio: playing on '{name}', {} channels at {} Hz",
         config.channels(),
-        config.sample_rate().0
+        config.sample_rate()
     );
     Ok(Device {
         playing: Playing::Channels {
@@ -1254,13 +1254,13 @@ fn start_stream(
         other => return Err(format!("'{name}' takes {other} samples")),
     };
     let channels = usize::from(config.channels());
-    let reported = channel_map::of_default_output(name, channels, config.sample_rate().0);
+    let reported = channel_map::of_default_output(name, channels, config.sample_rate());
     let (mut speakers, order) = route(name, channels, reported.as_deref(), &wanted.order);
     // Chosen, and the device opens more: its front two play.
     if wanted.channels == Channels::Exactly(2) {
         speakers = Stage::Speakers;
     }
-    let stream = build(device, &config.config(), order, shared, failed.clone())
+    let stream = build(device, config.config(), order, shared, failed.clone())
         .map_err(|error| error.to_string())?;
     shared.hear(|hearing| hearing.speakers = speakers);
     stream.play().map_err(|error| error.to_string())?;
@@ -1319,7 +1319,7 @@ fn pick(
         Format::I32,
         Format::I16,
     ];
-    let rates = [default.sample_rate(), cpal::SampleRate(48_000)];
+    let rates = [default.sample_rate(), 48_000];
     counts.iter().find_map(|&count| {
         rates.iter().find_map(|&rate| {
             formats.iter().find_map(|&format| {
@@ -1383,13 +1383,13 @@ const CONVERT: usize = 1024;
 
 fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
     device: &cpal::Device,
-    config: &cpal::StreamConfig,
+    config: cpal::StreamConfig,
     order: Option<ChannelRemap>,
     shared: &Arc<Shared>,
     failed: Sender<DeviceEvent>,
-) -> Result<cpal::Stream, cpal::BuildStreamError> {
+) -> Result<cpal::Stream, cpal::Error> {
     let channels = usize::from(config.channels.max(1));
-    let mut player = Player::new(shared, config.sample_rate.0, channels);
+    let mut player = Player::new(shared, config.sample_rate, channels);
     if let Some(order) = order {
         player.set_order(order);
     }
@@ -1399,7 +1399,7 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
         move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
             profiling::profile_scope!("Audio::Mix");
             let at = info.timestamp();
-            player.measure(at.playback.duration_since(&at.callback));
+            player.measure(at.playback.checked_duration_since(at.callback));
             for piece in out.chunks_mut(mixed.len().max(1)) {
                 let mixed = &mut mixed[..piece.len()];
                 player.fill(mixed);
@@ -1409,7 +1409,9 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
             }
         },
         move |error| {
-            let _ = failed.send(DeviceEvent::Failed(error.to_string()));
+            if crate::microphones::is_over(&error) {
+                let _ = failed.send(DeviceEvent::Failed(error.to_string()));
+            }
         },
         None,
     )
@@ -1799,7 +1801,7 @@ pub(crate) mod tests {
     #[test]
     fn queued_errors_are_answered_by_one_reopening() {
         let (send, events) = channel();
-        let failed = || DeviceEvent::Failed(cpal::StreamError::DeviceNotAvailable.to_string());
+        let failed = || DeviceEvent::Failed(cpal::ErrorKind::DeviceNotAvailable.to_string());
         for _ in 0..3 {
             send.send(failed()).unwrap();
         }
@@ -1835,22 +1837,22 @@ pub(crate) mod tests {
 
     #[test]
     fn the_layout_chosen_is_picked_from_what_the_device_takes() {
-        use cpal::{SampleFormat, SampleRate, SupportedBufferSize};
+        use cpal::{SampleFormat, SupportedBufferSize};
         let offered: Vec<_> = [2, 6, 8]
             .into_iter()
             .map(|channels| {
                 cpal::SupportedStreamConfigRange::new(
                     channels,
-                    SampleRate(8_000),
-                    SampleRate(96_000),
+                    8_000,
+                    96_000,
                     SupportedBufferSize::Unknown,
                     SampleFormat::F32,
                 )
             })
             .collect();
-        let default = offered[0].with_sample_rate(SampleRate(44_100));
+        let default = offered[0].with_sample_rate(44_100);
         let most = pick(&offered, &default, &[8, 6]).unwrap();
-        assert_eq!((most.channels(), most.sample_rate().0), (8, 44_100));
+        assert_eq!((most.channels(), most.sample_rate()), (8, 44_100));
         assert_eq!(pick(&offered, &default, &[4]), None);
         assert_eq!(
             Channels::wanted(SpeakerSetup::Surround51, true, true),

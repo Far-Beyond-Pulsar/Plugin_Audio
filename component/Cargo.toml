@@ -89,7 +89,7 @@ audio_api = { workspace = true }
 quasar-space = { workspace = true }
 pulsar_solids = { workspace = true }
 # The output device.
-cpal = { version = "0.16", optional = true }
+cpal = { version = "0.18", optional = true }
 # The editor's speaker icons: their rows and the join that places them.
 view-icons-api = { workspace = true, optional = true }
 helio-scene-join = { workspace = true, optional = true }
@@ -119,7 +119,7 @@ windows = { workspace = true, optional = true, features = [
 
 # Asking for the microphone, and whether the output is worn on the head.
 [target.'cfg(target_os = "android")'.dependencies]
-jni = { version = "0.21", optional = true }
+jni = { version = "0.22", optional = true }
 ndk-context = { version = "0.1", optional = true }
 
 [target.'cfg(target_os = "ios")'.dependencies]
@@ -133,7 +133,7 @@ objc2-avf-audio = { version = "0.3", optional = true, default-features = false, 
 # Which speaker each channel of the output is: `cpal` does not say. The
 # versions are those `cpal` uses.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd"))'.dependencies]
-alsa = { version = "0.9", optional = true }
+alsa = { version = "0.11", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-audio = { version = "0.3.1", optional = true, default-features = false, features = [
