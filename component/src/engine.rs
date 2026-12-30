@@ -299,6 +299,8 @@ struct Shared {
     offline: bool,
     hearing: Mutex<Hearing>,
     output: Arc<OutputMonitor>,
+    /// Opens the output ([`open_device`]; a test's stands in for it).
+    open_output: Opener,
     /// To the loaders. `None` once closing: they end.
     files: Mutex<Option<Sender<Asset>>>,
     closing: AtomicBool,
@@ -368,6 +370,9 @@ impl Channels {
 }
 
 const NEVER: u64 = u64::MAX;
+
+/// Opens an output, which tells through the sender when it fails.
+type Opener = fn(&Arc<Shared>, &Sender<DeviceEvent>) -> Result<Device, String>;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -534,7 +539,7 @@ pub struct AudioEngine {
 impl AudioEngine {
     /// Start the audio threads.
     pub fn start(listening: Listening) -> Self {
-        Self::start_with(listening, false)
+        Self::start_with(listening, false, open_device)
     }
 
     /// An engine whose caller mixes at its own pace (a movie): no device, and
@@ -542,10 +547,10 @@ impl AudioEngine {
     /// took. Call [`wait_loaded`](Self::wait_loaded) before each
     /// [`render`](Self::render).
     pub fn offline() -> Self {
-        Self::start_with(Listening::Caller, true)
+        Self::start_with(Listening::Caller, true, open_device)
     }
 
-    fn start_with(listening: Listening, offline: bool) -> Self {
+    fn start_with(listening: Listening, offline: bool, open_output: Opener) -> Self {
         let (mixer, handle) = Mixer::new(MOST_PLAYING);
         let (files, wanted) = channel();
         let shared = Arc::new(Shared {
@@ -559,6 +564,7 @@ impl AudioEngine {
             offline,
             hearing: Mutex::default(),
             output: Arc::default(),
+            open_output,
             files: Mutex::new(Some(files)),
             closing: AtomicBool::new(false),
         });
@@ -1451,7 +1457,7 @@ fn device_thread(
                 shared.hear(|hearing| hearing.is_worn = is_worn);
             }
             if device.is_none() {
-                match open_device(shared, failed) {
+                match (shared.open_output)(shared, failed) {
                     Ok(open) => {
                         device = Some(open);
                         reopen.opened(Instant::now());
@@ -1746,6 +1752,28 @@ pub(crate) mod tests {
         until("it ends", || sound.is_finished());
         assert!(began.elapsed() >= Duration::from_millis(290));
         assert_eq!(lock(&engine.shared.sounds).bytes, 0, "nothing is decoded");
+    }
+
+    /// A machine with no output: the game goes on, a sound ends when it would
+    /// have, and the output is not asked for over and over.
+    #[test]
+    fn with_no_device_a_sound_still_takes_its_time() {
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let asset = tone(dir.path(), "tone.wav", 0.3);
+        let engine = AudioEngine::start_with(Listening::Device, false, |_, _| {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            Err("the system has none".to_owned())
+        });
+        engine.preload(&asset.as_str().into());
+        until("it loads", || is_loaded(&engine, &asset));
+        let began = Instant::now();
+        let sound = play(&engine, &asset, false);
+        until("it ends", || sound.is_finished());
+        // Less a block or two, which the clock may have been behind by.
+        assert!(began.elapsed() >= Duration::from_millis(270));
+        assert_eq!(engine.latency(), None, "there is no output");
+        assert_eq!(ASKED.load(Ordering::Relaxed), 1);
     }
 
     #[test]
