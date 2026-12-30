@@ -29,8 +29,26 @@ pub fn find(name: &str) -> Option<(cpal::Device, String)> {
     all().find(|(_, other)| other == name)
 }
 
-fn name_of(device: &cpal::Device) -> String {
-    device.name().unwrap_or_else(|_| "unnamed".to_owned())
+/// What the system calls `device`: the name ALSA opens it by, where that is used.
+pub(crate) fn name_of(device: &cpal::Device) -> String {
+    let name = if cfg!(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd"
+    )) {
+        device.id().map(|id| id.id().to_owned())
+    } else {
+        device.description().map(|about| about.name().to_owned())
+    };
+    name.unwrap_or_else(|_| "unnamed".to_owned())
+}
+
+/// Whether a stream that reports `error` has to be opened again. It goes on
+/// after a gap in the sound, and without the priority it asked for.
+pub(crate) fn is_over(error: &cpal::Error) -> bool {
+    use cpal::ErrorKind::{RealtimeDenied, Xrun};
+    !matches!(error.kind(), RealtimeDenied | Xrun)
 }
 
 fn all() -> impl Iterator<Item = (cpal::Device, String)> {
