@@ -371,9 +371,6 @@ impl Channels {
 
 const NEVER: u64 = u64::MAX;
 
-/// Opens an output, which tells through the sender when it fails.
-type Opener = fn(&Arc<Shared>, &Sender<DeviceEvent>) -> Result<Device, String>;
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -983,6 +980,9 @@ fn stream_thread(new: &Receiver<(Asset, StreamFeeder)>, ctx: &TaskContext) {
 }
 
 // ── The device ──────────────────────────────────────────────────────────────
+
+/// Opens an output, which tells through the sender when it fails.
+type Opener = fn(&Arc<Shared>, &Sender<DeviceEvent>) -> Result<Device, String>;
 
 /// An open output. Dropping it closes the device.
 struct Device {
