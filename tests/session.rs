@@ -148,6 +148,46 @@ fn a_loop_plays_from_its_beginning_to_its_end_in_the_world() {
 }
 
 #[test]
+fn what_was_stopped_is_silent_after_a_load_until_it_is_played() {
+    let dir = tempfile::tempdir().unwrap();
+    let asset = sound(dir.path(), "song.wav", 1.5);
+    let mut game = Game::new();
+    let (_, radio) = game.source("radio", |c| c.sound_asset = asset.as_str().into());
+    let saved = |game: &Game| {
+        let radio = game.world.get::<AudioSourceComponent>(radio);
+        radio.unwrap().clone()
+    };
+    let load = |saved: AudioSourceComponent| {
+        let mut game = Game::new();
+        let (_, radio) = game.source("radio", |c| *c = saved);
+        (game, radio)
+    };
+    game.until(1);
+    AudioSourceComponent::stop(&mut game.world, radio).unwrap();
+    game.until(0);
+    let stopped = saved(&game);
+    AudioSourceComponent::play(&mut game.world, radio).unwrap();
+    game.until(1);
+    let played = saved(&game);
+
+    let (mut game, _) = load(played);
+    game.until(1);
+    // One that plays once would be heard twice if both the change and the
+    // request started it.
+    for looping in [true, false] {
+        let saved = AudioSourceComponent {
+            looping,
+            ..stopped.clone()
+        };
+        let (mut game, radio) = load(saved);
+        game.stays(0);
+        AudioSourceComponent::play(&mut game.world, radio).unwrap();
+        game.until(1);
+        game.stays(1);
+    }
+}
+
+#[test]
 fn a_one_shot_plays_out_after_its_object_is_gone_but_not_after_its_level() {
     let dir = tempfile::tempdir().unwrap();
     let asset = sound(dir.path(), "boom.wav", 1.5);

@@ -2,17 +2,18 @@
 //! takes the object out of the world where nobody hears it.
 //!
 //! Only what loops from the start leaves. A sound that plays once would play
-//! again on each return, and one that a script starts would lose its place.
+//! again on each return, and one that a script starts would lose its place. A
+//! noise stays: whoever listens for it may be far from every player.
 
 use std::any::Any;
 
 use crate::component::{AmbientSoundComponent, AudioSourceComponent};
 
-/// As far as the players or a listening character hear it.
+/// As far as the players hear it. `None` for one that characters notice.
 pub fn of_source(source: &dyn Any) -> Option<f32> {
     let source = source.downcast_ref::<AudioSourceComponent>()?;
-    let returns = source.looping && source.play_on_start;
-    returns.then(|| source.max_distance.max(source.noise_reach))
+    let returns = source.looping && source.play_on_start && source.noise_reach <= 0.0;
+    returns.then_some(source.max_distance)
 }
 
 /// To where the zone has faded out. One without a radius is everywhere.
@@ -41,10 +42,10 @@ mod tests {
         };
         assert_eq!(of_source(&hum), Some(60.0));
         let noticed = AudioSourceComponent {
-            noise_reach: 200.0,
+            noise_reach: 30.0,
             ..hum.clone()
         };
-        assert_eq!(of_source(&noticed), Some(200.0));
+        assert_eq!(of_source(&noticed), None, "a guard may be near it");
         let once = AudioSourceComponent {
             looping: false,
             ..hum.clone()

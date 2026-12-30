@@ -129,7 +129,8 @@ impl Moves {
                     && !source.sound_asset.is_empty()
                     && attachments::is_enabled(world, instance)
             });
-            if starts && self.started.insert(instance) {
+            // One that was stopped counts as started, as in the audio system.
+            if starts && self.started.insert(instance) && !is_stopped(world, instance) {
                 starting.push(instance);
             }
         }
@@ -563,6 +564,13 @@ pub(crate) mod tests {
         );
         let player = Player::Component(alarm);
         request(&mut game.world, AudioRequest::Stop { player, fade: 0.0 });
+        assert!(game.seconds(2.5).is_empty());
+
+        // As it comes back with its object, or from a save.
+        game.begin(AudioSourceComponent {
+            is_stopped: true,
+            ..sound(true, true, 50.0)
+        });
         assert!(game.seconds(2.5).is_empty());
 
         let bell = game.begin(sound(false, false, 30.0));

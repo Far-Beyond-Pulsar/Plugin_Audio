@@ -893,7 +893,10 @@ impl AudioSession {
             let Some((sound, play_on_start)) = source(world, instance) else {
                 continue;
             };
-            if play_on_start && self.started.insert(instance) {
+            // One that was stopped counts as started too: to play it writes
+            // that it is not stopped any more, and it would start twice.
+            let is_first = play_on_start && self.started.insert(instance);
+            if is_first && !crate::component::is_stopped(world, instance) {
                 self.start(Player::Component(instance), sound, listener);
             } else {
                 self.engine.preload(&sound.asset);
