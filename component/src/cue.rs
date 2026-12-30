@@ -1630,7 +1630,16 @@ pub(crate) mod tests {
             }})
             .to_string(),
         );
-        let mut cue = Cue::of(Arc::new(Graph::new(&graph.unwrap())));
+        let graph = Graph::new(&graph.unwrap());
+        // The ticks below take no time, so a file still being looked for would
+        // be one long try.
+        until("its file is looked for", || {
+            graph
+                .files()
+                .iter()
+                .all(|file| player.engine.is_ready(file))
+        });
+        let mut cue = Cue::of(Arc::new(graph));
         let mut tries = Vec::new();
         for _ in 0..3 * RATE as usize / TICK {
             assert!(player.tick(&mut cue));
