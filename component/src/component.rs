@@ -507,6 +507,9 @@ pub enum Player {
     Component(Entity),
     /// A script, by the handle [`play`] gave it.
     Handle(i64),
+    /// A voice another plugin drives ([`audio_api::Voices`]): it follows its
+    /// object too.
+    Voice(audio_api::Voice),
     /// A player of the session who talks, by their number.
     Talker(PlayerId),
     /// Nobody: it plays out where it is.

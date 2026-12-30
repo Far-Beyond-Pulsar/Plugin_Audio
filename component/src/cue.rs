@@ -690,6 +690,11 @@ impl Cue {
         }
     }
 
+    /// It was told to end.
+    pub fn is_stopping(&self) -> bool {
+        self.stops
+    }
+
     pub fn is_over(&self) -> bool {
         self.over
     }

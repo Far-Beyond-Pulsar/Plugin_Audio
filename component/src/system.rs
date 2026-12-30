@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
+use audio_api::{Told, Voice as DrivenVoice, Voices};
 use glam::DVec3;
 use pulsar_class::replication::local_player;
 use pulsar_component_lifecycle::ActorCx;
@@ -29,6 +30,7 @@ use quasar_audio::{
 };
 use quasar_voice::Opens;
 
+use crate::asset::Asset;
 use crate::component::*;
 use crate::cue::{self, Cue, roll};
 use crate::engine::{AudioEngine, Listening, PlayCommand};
@@ -104,6 +106,11 @@ struct AudioSession {
     /// What they told the sounds of a component, also those it has yet to
     /// play.
     told: HashMap<Entity, Parameters>,
+    /// What another plugin's voices are told this tick.
+    driven: Vec<Told>,
+    /// What the Audio Source of each looping voice's object makes of its
+    /// volume and pitch.
+    sources: HashMap<DrivenVoice, (f32, f32)>,
     /// [`graph::changes`] when the sound graphs were read.
     graphs: u64,
     /// What [`roll`] rolls.
@@ -332,6 +339,26 @@ fn sane_air(air: Air) -> Air {
     }
 }
 
+/// The sound `file` as a voice of `instance` plays it: on the bus and with the
+/// distances of its object's Audio Source, and what that one makes of volume
+/// and pitch.
+fn voiced(world: &World, instance: Entity, file: &str) -> (Sound, (f32, f32)) {
+    let object = attachments::object_of(world, instance);
+    let sources = attachments::enabled_components_of::<AudioSourceComponent>(world, object);
+    let fallback;
+    let source = match sources.first() {
+        Some((_, source)) => *source,
+        None => {
+            fallback = AudioSourceComponent::default();
+            &fallback
+        }
+    };
+    let mut sound = source.sound(world, instance);
+    sound.asset = file.into();
+    (sound.channel, sound.looping) = (0, false);
+    (sound, (source.volume, source.pitch))
+}
+
 /// The sound of an enabled source, and whether it starts with the game.
 fn source(world: &World, instance: Entity) -> Option<(Sound, bool)> {
     if !attachments::is_enabled(world, instance) {
@@ -386,6 +413,8 @@ impl AudioSession {
             parameters: Parameters::new(),
             clips: timeline::Voices::default(),
             told: HashMap::new(),
+            driven: Vec::new(),
+            sources: HashMap::new(),
             graphs: graph::changes(),
             dice: 0,
             time_pitch: 1.0,
@@ -449,6 +478,7 @@ impl AudioSession {
         for request in requests {
             self.take_request(request, listener);
         }
+        self.take_driven(world, listener);
         self.take_moves(world, moved, listener);
         for mut sound in thunder {
             sound.volume *= self.config.thunder;
@@ -526,6 +556,7 @@ impl AudioSession {
                 channel: sound.channel,
                 object: match playing.player {
                     Player::Component(instance) => name_of(world, instance),
+                    Player::Voice(voice) => name_of(world, voice.on),
                     Player::Talker(player) => {
                         let character = self.talkers.character(player);
                         character.and_then(|character| name_of(world, character))
@@ -917,6 +948,72 @@ impl AudioSession {
         }
     }
 
+    /// Play what another plugin's voices are told ([`audio_api::Voices`]).
+    fn take_driven(&mut self, world: &World, listener: Option<&ViewPose>) {
+        if self.driven.is_empty() {
+            return;
+        }
+        let mut driven = std::mem::take(&mut self.driven);
+        // The loops by voice, so that what plays is gone over once. Of two
+        // words to a voice the later holds.
+        let mut loops = HashMap::new();
+        for told in driven.drain(..) {
+            match told {
+                Told::Loop {
+                    voice,
+                    sound,
+                    volume,
+                    pitch,
+                } => {
+                    loops.insert(voice, (sound, finite(volume, 0.0), finite(pitch, 1.0)));
+                }
+                Told::Stop { voice } => {
+                    loops.remove(&voice);
+                    self.sources.remove(&voice);
+                    self.stop(Player::Voice(voice), NO_CLICK);
+                }
+                Told::Once {
+                    voice,
+                    sound,
+                    volume,
+                    pitch,
+                } => {
+                    let (mut sound, (loud, high)) = voiced(world, voice.on, &sound);
+                    sound.volume = finite(volume, 0.0) * loud;
+                    sound.pitch = finite(pitch, 1.0) * high;
+                    self.start(Player::Voice(voice), sound, listener);
+                }
+            }
+        }
+        self.driven = driven;
+        for playing in &mut self.playing {
+            let Player::Voice(voice) = playing.player else {
+                continue;
+            };
+            if !playing.sound.looping || playing.cue.is_stopping() {
+                continue;
+            }
+            let Some((sound, volume, pitch)) = loops.get(&voice) else {
+                continue;
+            };
+            if matches!(&playing.sound.asset, Asset::File(file) if **file == **sound) {
+                let (loud, high) = self.sources.get(&voice).copied().unwrap_or((1.0, 1.0));
+                (playing.sound.volume, playing.sound.pitch) = (volume * loud, pitch * high);
+                loops.remove(&voice);
+            } else {
+                // Another file: the new one takes over.
+                playing.cue.stop(NO_CLICK);
+            }
+        }
+        for (voice, (sound, volume, pitch)) in loops {
+            let (mut sound, (loud, high)) = voiced(world, voice.on, &sound);
+            (sound.looping, sound.fade_in) = (true, NO_CLICK);
+            (sound.volume, sound.pitch) = (volume * loud, pitch * high);
+            self.sources.insert(voice, (loud, high));
+            self.start(Player::Voice(voice), sound, listener);
+        }
+    }
+
     fn of_handle(&mut self, handle: i64) -> impl Iterator<Item = &mut Playing> {
         self.playing
             .iter_mut()
@@ -927,9 +1024,20 @@ impl AudioSession {
     /// Returns the handles whose sounds have ended.
     fn follow(&mut self, world: &World, listener: Option<&ViewPose>, seconds: f32) -> Vec<i64> {
         for playing in &mut self.playing {
-            if let Player::Component(instance) = playing.player
-                && let Place::Point { position, .. } | Place::Zone { position, .. } =
-                    &mut playing.sound.place
+            let instance = match playing.player {
+                Player::Component(instance) => instance,
+                // What drives it says when it ends; one whose component is
+                // gone ends here.
+                Player::Voice(voice) => {
+                    if playing.sound.looping && !world.is_alive(voice.on) {
+                        playing.cue.stop(0.0);
+                    }
+                    voice.on
+                }
+                _ => continue,
+            };
+            if let Place::Point { position, .. } | Place::Zone { position, .. } =
+                &mut playing.sound.place
                 && world.is_alive(instance)
             {
                 *position = position_of(world, instance);
@@ -939,7 +1047,7 @@ impl AudioSession {
         let over = self.playing.extract_if(.., |playing| playing.cue.is_over());
         over.filter_map(|playing| match playing.player {
             Player::Handle(handle) => Some(handle),
-            Player::Component(_) | Player::Talker(_) | Player::Nobody => None,
+            Player::Component(_) | Player::Voice(_) | Player::Talker(_) | Player::Nobody => None,
         })
         .collect()
     }
@@ -986,6 +1094,7 @@ pub fn level_ended(world: &mut World, scope: &mut SessionScope) {
     }
     let gone = |world: &World, player: Player| match player {
         Player::Component(instance) => !world.is_alive(instance),
+        Player::Voice(voice) => !world.is_alive(voice.on),
         Player::Handle(_) | Player::Talker(_) | Player::Nobody => true,
     };
     let mut never_started = Vec::new();
@@ -1063,7 +1172,19 @@ pub fn update(ctx: &mut SystemContext<'_>) {
         let on_its_way = scope.get_or_insert_with(OnItsWay::default);
         (thunder, later) = on_its_way.go_on(ctx.world, ear, seconds);
     }
-    let is_quiet = requests.is_empty() && moved.is_empty() && thunder.is_empty() && !has_clips;
+    let mut driven = Vec::new();
+    let voices = ctx.world.query::<&Voices>().next();
+    let voices = voices.map(|(at, voices)| (at, voices.is_told() || !voices.is_answered()));
+    if let Some((at, true)) = voices
+        && let Some(mut voices) = ctx.world.get_mut::<Voices>(at)
+    {
+        voices.answer(&mut driven);
+    }
+    let is_quiet = requests.is_empty()
+        && moved.is_empty()
+        && thunder.is_empty()
+        && driven.is_empty()
+        && !has_clips;
     if scope.resource::<AudioSession>().is_none() && is_quiet && capture.is_none() {
         return;
     }
@@ -1077,6 +1198,7 @@ pub fn update(ctx: &mut SystemContext<'_>) {
             session.engine.preload(thunder);
         }
     }
+    session.driven = driven;
     session.tick(ctx.world, requests, moved, thunder, listener, capture);
 }
 
@@ -1225,6 +1347,41 @@ mod tests {
             assert!(game.session.engine.stats().mixed <= 16, "{n}");
         }
         assert!(loops.iter().all(|handle| is_playing(&game.world, *handle)));
+    }
+
+    #[test]
+    fn a_driven_voice_loops_follows_its_numbers_and_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let asset: Arc<str> = tone(dir.path(), "engine.wav", 0.5).into();
+        let mut game = Game::new();
+        let car = game.world.spawn();
+        let voice = DrivenVoice { on: car, part: 0 };
+        let tell = |game: &mut Game, told| {
+            game.session.driven.push(told);
+            game.tick();
+        };
+        let turn = |sound: &Arc<str>, volume, pitch| Told::Loop {
+            voice,
+            sound: sound.clone(),
+            volume,
+            pitch,
+        };
+        let parts = |game: &Game| {
+            let parts = game.session.playing.iter();
+            let parts = parts.filter(|playing| playing.player == Player::Voice(voice));
+            parts
+                .map(|playing| (playing.sound.volume, playing.sound.pitch))
+                .collect::<Vec<_>>()
+        };
+        tell(&mut game, turn(&asset, 0.5, 1.0));
+        assert_eq!(parts(&game), [(0.5, 1.0)]);
+        tell(&mut game, turn(&asset, 0.8, 2.0));
+        assert_eq!(parts(&game), [(0.8, 2.0)], "the same one, not another");
+        tell(&mut game, Told::Stop { voice });
+        until("it ends", || {
+            game.tick();
+            parts(&game).is_empty()
+        });
     }
 
     #[test]
