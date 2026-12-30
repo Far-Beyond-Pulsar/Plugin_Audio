@@ -86,7 +86,7 @@ impl Document<MixerFile> {
                 engine_fs::virtual_fs::create_dir_all(folder).map_err(|e| e.to_string())?;
             }
             let text = mixer::of_a_project_without_one().to_text();
-            engine_fs::virtual_fs::write_file(&path, text.as_bytes()).map_err(|e| e.to_string())?;
+            engine_fs::virtual_fs::save_file(&path, text.as_bytes()).map_err(|e| e.to_string())?;
         }
         audio_component::settings::choose_mixer(engine_state::settings::global_config(), NEW)?;
         engine_state::settings::ProjectSettings::new(project)
