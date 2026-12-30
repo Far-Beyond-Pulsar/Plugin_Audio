@@ -441,6 +441,8 @@ here.
   loop, volume), the sound graph and music editors (`editor/src/graph`, `editor/src/music`), and the mixer (`editor/src/mixer`): one panel, shown by
   the Audio Mixer window and by a `.mixer` file's tab. All who show one file share its document
   (`editor/src/document.rs`), which keeps what can be undone and what a shared session edits.
+- **A sound file that is written** (imported again, or saved by another program) is read again when it is next played,
+  in every engine (`engine::file_changed`). What plays goes on as it was, and an open sound tab draws the new wave.
 
 In Quasar, `cargo run --release -p quasar-audio --example crowd` measures 1,000 sounds with 256 heard: 4% of one core of
 a 2.3 GHz Xeon at their own pitch, 7.5% when each has another. A third argument adds buses with every effect on: 6 of
