@@ -10,7 +10,7 @@ use ui::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex};
 use crate::document::{Content, Document};
 use crate::fields::{self, Fields, Range, group, range};
 
-const SMOOTH: Range = range(0.0, 5.0, 0.05, 2, "s");
+pub const SMOOTH: Range = range(0.0, 5.0, 0.05, 2, "s");
 
 /// A document that follows values of the game.
 pub trait Parametric: Content {

@@ -5,6 +5,10 @@
 //! layers and varies them, are nodes; what is connected to the output is
 //! heard. A game changes a sound that plays through its parameters.
 //!
+//! Every part of it keeps the fields that a newer engine or a tool wrote, as
+//! its `extra`. A node of a kind that is not known here has no such place: the
+//! whole file is refused, and stays as it is.
+//!
 //! This is the file, as the editor edits it, and what is wrong with it
 //! ([`check`]). How it is played is `cue`'s.
 
@@ -83,7 +87,6 @@ pub struct SoundGraph {
     pub parameters: Vec<Parameter>,
     pub output: Output,
     pub nodes: BTreeMap<String, Node>,
-    /// What a newer engine or a tool wrote, kept.
     #[serde(flatten)]
     pub extra: Map<String, Json>,
 }
@@ -105,6 +108,8 @@ pub struct Parameter {
     /// Of a text: what it can be, for the editor to offer.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Json>,
 }
 
 /// What is heard in the end.
@@ -117,6 +122,8 @@ pub struct Output {
     pub volume: f32,
     /// Where the editor shows it.
     pub at: [f32; 2],
+    #[serde(flatten)]
+    pub extra: Map<String, Json>,
 }
 
 /// The node that an input is connected to.
@@ -150,6 +157,8 @@ pub enum Kind {
         pitch: f32,
         #[serde(default)]
         looping: bool,
+        #[serde(flatten)]
+        extra: Map<String, Json>,
     },
     /// One of the recordings that come with the engine, another take each
     /// time.
@@ -160,6 +169,8 @@ pub enum Kind {
         volume: f32,
         #[serde(default)]
         pitch: f32,
+        #[serde(flatten)]
+        extra: Map<String, Json>,
     },
     /// One of its branches, by chance. A branch with nothing connected is
     /// silence.
@@ -169,21 +180,29 @@ pub enum Kind {
         /// The same one may come twice in a row.
         #[serde(default)]
         repeats: bool,
+        #[serde(flatten)]
+        extra: Map<String, Json>,
     },
     /// The next of its branches each time.
     Turns {
         #[serde(default)]
         branches: Vec<Plain>,
+        #[serde(flatten)]
+        extra: Map<String, Json>,
     },
     /// Its branches one after the other, without a gap.
     Row {
         #[serde(default)]
         branches: Vec<Plain>,
+        #[serde(flatten)]
+        extra: Map<String, Json>,
     },
     /// All its branches at once.
     Layers {
         #[serde(default)]
         branches: Vec<Layer>,
+        #[serde(flatten)]
+        extra: Map<String, Json>,
     },
     /// The branch that a text parameter names as it starts.
     Switch {
@@ -194,6 +213,8 @@ pub enum Kind {
         /// For everything else.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         otherwise: Input,
+        #[serde(flatten)]
+        extra: Map<String, Json>,
     },
     /// All its branches at once, each as loud as a number says at any time.
     Blend {
@@ -201,6 +222,8 @@ pub enum Kind {
         by: String,
         #[serde(default)]
         branches: Vec<Band>,
+        #[serde(flatten)]
+        extra: Map<String, Json>,
     },
     /// Its input a little different each time.
     Vary {
@@ -212,6 +235,8 @@ pub enum Kind {
         /// Up to so much higher or lower.
         #[serde(default)]
         pitch: f32,
+        #[serde(flatten)]
+        extra: Map<String, Json>,
     },
     /// The volume and the pitch of its input follow a number at any time.
     Follow {
@@ -222,6 +247,8 @@ pub enum Kind {
         /// In between it goes evenly from one to the next.
         #[serde(default)]
         points: Vec<Point>,
+        #[serde(flatten)]
+        extra: Map<String, Json>,
     },
     /// Its input some seconds later: from the first to the second of them.
     Delay {
@@ -229,6 +256,8 @@ pub enum Kind {
         from: Input,
         #[serde(default)]
         seconds: [f32; 2],
+        #[serde(flatten)]
+        extra: Map<String, Json>,
     },
     /// Its input again and again, picked anew each time.
     Repeat {
@@ -241,6 +270,8 @@ pub enum Kind {
         /// second of them.
         #[serde(default)]
         gap: [f32; 2],
+        #[serde(flatten)]
+        extra: Map<String, Json>,
     },
 }
 
@@ -249,6 +280,8 @@ pub enum Kind {
 pub struct Plain {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Input,
+    #[serde(flatten)]
+    pub extra: Map<String, Json>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -258,6 +291,8 @@ pub struct Chance {
     pub from: Input,
     /// Twice as much is picked twice as often.
     pub weight: f32,
+    #[serde(flatten)]
+    pub extra: Map<String, Json>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -266,6 +301,8 @@ pub struct Layer {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Input,
     pub volume: f32,
+    #[serde(flatten)]
+    pub extra: Map<String, Json>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -274,6 +311,8 @@ pub struct Case {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Input,
     pub is: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Json>,
 }
 
 /// Heard in full from the first to the second of `within`, and less up to
@@ -285,15 +324,19 @@ pub struct Band {
     pub from: Input,
     pub within: [f32; 2],
     pub fade: f32,
+    #[serde(flatten)]
+    pub extra: Map<String, Json>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Point {
     /// Of the parameter.
     pub at: f32,
     pub volume: f32,
     pub pitch: f32,
+    #[serde(flatten)]
+    pub extra: Map<String, Json>,
 }
 
 impl Default for SoundGraph {
@@ -316,6 +359,7 @@ impl Default for Parameter {
             range: None,
             smooth: 0.0,
             choices: Vec::new(),
+            extra: Map::new(),
         }
     }
 }
@@ -325,6 +369,7 @@ impl Default for Chance {
         Self {
             from: None,
             weight: 1.0,
+            extra: Map::new(),
         }
     }
 }
@@ -335,10 +380,10 @@ impl Kind {
         match self {
             Self::File { .. } | Self::Recording { .. } => Vec::new(),
             Self::Random { branches, .. } => branches.iter().map(|b| &b.from).collect(),
-            Self::Turns { branches } | Self::Row { branches } => {
+            Self::Turns { branches, .. } | Self::Row { branches, .. } => {
                 branches.iter().map(|b| &b.from).collect()
             }
-            Self::Layers { branches } => branches.iter().map(|b| &b.from).collect(),
+            Self::Layers { branches, .. } => branches.iter().map(|b| &b.from).collect(),
             Self::Switch {
                 branches,
                 otherwise,
@@ -360,10 +405,10 @@ impl Kind {
         match self {
             Self::File { .. } | Self::Recording { .. } => Vec::new(),
             Self::Random { branches, .. } => branches.iter_mut().map(|b| &mut b.from).collect(),
-            Self::Turns { branches } | Self::Row { branches } => {
+            Self::Turns { branches, .. } | Self::Row { branches, .. } => {
                 branches.iter_mut().map(|b| &mut b.from).collect()
             }
-            Self::Layers { branches } => branches.iter_mut().map(|b| &mut b.from).collect(),
+            Self::Layers { branches, .. } => branches.iter_mut().map(|b| &mut b.from).collect(),
             Self::Switch {
                 branches,
                 otherwise,
@@ -601,6 +646,55 @@ mod tests {
         }));
         assert_eq!(short.files().into_iter().collect::<Vec<_>>(), ["a.wav"]);
         assert!(SoundGraph::parse(r#"{"version": 2, "nodes": 5}"#).is_err());
+        // What it plays is not known: it is not read as something else.
+        let echo = r#"{"nodes": {"a": {"kind": "echo", "seconds": 1}}}"#;
+        assert!(SoundGraph::parse(echo).unwrap_err().contains("`echo`"));
+    }
+
+    #[test]
+    fn a_file_is_saved_to_the_letter_as_it_was() {
+        let text = r#"{
+  "version": 1,
+  "parameters": [
+    {
+      "name": "Speed",
+      "value": 2.1
+    }
+  ],
+  "output": {
+    "volume": 0.0,
+    "at": [
+      0.0,
+      0.1
+    ]
+  },
+  "nodes": {
+    "a": {
+      "at": [
+        0.0,
+        0.0
+      ],
+      "kind": "random",
+      "branches": [
+        {
+          "weight": 0.7
+        }
+      ],
+      "repeats": false
+    },
+    "b": {
+      "at": [
+        0.0,
+        0.0
+      ],
+      "kind": "turns",
+      "branches": [
+        {}
+      ]
+    }
+  }
+}"#;
+        assert_eq!(SoundGraph::parse(text).unwrap().to_text(), text);
     }
 
     #[test]

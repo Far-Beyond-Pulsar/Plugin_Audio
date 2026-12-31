@@ -6,6 +6,9 @@
 //! parameters ([`crate::graph::Parameter`]) decides which section is called
 //! for and which layers are heard; every change waits for its beat.
 //!
+//! Every part of it keeps the fields that a newer engine or a tool wrote, as
+//! its `extra`.
+//!
 //! This is the file, as the editor edits it, and what is wrong with it
 //! ([`check`]). How it is played is `score`'s.
 
@@ -54,7 +57,6 @@ pub struct Music {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<Rule>,
     pub sections: Vec<Section>,
-    /// What a newer engine or a tool wrote, kept.
     #[serde(flatten)]
     pub extra: Map<String, Json>,
 }
@@ -97,12 +99,14 @@ crate::mixer::name_type! {
     TimeName
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Blend {
     pub on: Time,
     /// Seconds a layer fades in or out over.
     pub fade: f32,
+    #[serde(flatten)]
+    pub extra: Map<String, Json>,
 }
 
 /// How it goes to another section.
@@ -124,6 +128,8 @@ pub struct Change {
     /// at its start.
     #[serde(skip_serializing_if = "is_false")]
     pub same_place: bool,
+    #[serde(flatten)]
+    pub extra: Map<String, Json>,
 }
 
 /// A [`Change`] between these two sections; from or to any without a name.
@@ -134,6 +140,7 @@ pub struct Rule {
     pub from: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
+    /// With what else the rule has, in its `extra`.
     #[serde(flatten)]
     pub change: Change,
 }
@@ -163,6 +170,8 @@ pub struct Section {
     /// What follows then.
     pub then: Then,
     pub layers: Vec<Layer>,
+    #[serde(flatten)]
+    pub extra: Map<String, Json>,
 }
 
 /// What follows a section that has played as often as it does.
@@ -188,6 +197,8 @@ pub struct Case {
     /// Of a number: from the first to the second.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub within: Option<[f32; 2]>,
+    #[serde(flatten)]
+    pub extra: Map<String, Json>,
 }
 
 /// Recordings that begin with the section.
@@ -205,6 +216,8 @@ pub struct Layer {
     /// How far beyond its numbers it is still heard, less and less.
     #[serde(skip_serializing_if = "is_zero")]
     pub beyond: f32,
+    #[serde(flatten)]
+    pub extra: Map<String, Json>,
 }
 
 fn is_zero(value: &f32) -> bool {
@@ -238,6 +251,7 @@ impl Default for Blend {
         Self {
             on: Time::Beat,
             fade: 1.0,
+            extra: Map::new(),
         }
     }
 }
@@ -251,6 +265,7 @@ impl Default for Change {
             fade_in: 0.0,
             through: None,
             same_place: false,
+            extra: Map::new(),
         }
     }
 }
@@ -268,6 +283,7 @@ impl Default for Section {
             times: 0,
             then: Then::Called,
             layers: Vec::new(),
+            extra: Map::new(),
         }
     }
 }
@@ -560,6 +576,58 @@ mod tests {
         assert_eq!(check(&read), []);
         assert_eq!((read.meter(0), read.meter(1)), ((96.0, 3), (80.0, 4)));
         assert!(Music::parse(r#"{"version": 2, "sections": 5}"#).is_err());
+    }
+
+    #[test]
+    fn a_file_is_saved_to_the_letter_as_it_was() {
+        let text = r#"{
+  "version": 1,
+  "tempo": 96.1,
+  "beats": 4,
+  "volume": 0.0,
+  "parameters": [],
+  "layers": {
+    "on": "beat",
+    "fade": 1.0
+  },
+  "change": {
+    "on": "bar",
+    "every": 1,
+    "fade_out": 0.5,
+    "fade_in": 0.0
+  },
+  "rules": [
+    {
+      "to": "A",
+      "on": "end",
+      "every": 1,
+      "fade_out": 0.1,
+      "fade_in": 0.0
+    }
+  ],
+  "sections": [
+    {
+      "name": "A",
+      "bars": 0,
+      "tail": 3.0,
+      "when": {
+        "by": "mood"
+      },
+      "times": 0,
+      "then": {
+        "section": "A"
+      },
+      "layers": [
+        {
+          "name": "",
+          "files": [],
+          "volume": 0.0
+        }
+      ]
+    }
+  ]
+}"#;
+        assert_eq!(Music::parse(text).unwrap().to_text(), text);
     }
 
     #[test]

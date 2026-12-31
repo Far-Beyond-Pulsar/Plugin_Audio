@@ -657,6 +657,9 @@ mod tests {
         }
         let now = panel.read_with(cx, |panel, cx| panel.document.read(cx).content().clone());
         assert_eq!((now.mixes.len(), now.ducking.len()), (2, 2));
+        let written = crate::format::as_saved(&now);
+        let checked = crate::format::tests::checked::<MixerFile>(&written).unwrap();
+        assert!(checked.works(), "{:?}", checked.problems);
         // Drawing it changed nothing else.
         assert_eq!(now.buses, mixer.buses);
     }

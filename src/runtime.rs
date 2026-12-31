@@ -215,6 +215,12 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         create: || std::sync::Arc::new(audio_editor::SoundProvider),
     });
 
+    // An assistant reads, checks and writes sound graphs, music and mixers.
+    #[cfg(feature = "editor")]
+    for format in audio_editor::formats(p.origin()) {
+        p.add(format);
+    }
+
     // Phones and Macs ask the players of a game with voice chat.
     #[cfg(feature = "editor")]
     p.add(pulsar_platforms::DeviceUseRegistration {
@@ -265,6 +271,13 @@ mod tests {
                     .any(|s| s.category == "component.class" && s.label.contains(class)),
                 "{class} missing: {ours:?}"
             );
+        }
+        #[cfg(feature = "editor")]
+        for title in ["Audio mixer", "Sound graph", "Music"] {
+            let is_there = ours
+                .iter()
+                .any(|s| s.category == "editor.asset_format" && s.label == title);
+            assert!(is_there, "{title} missing: {ours:?}");
         }
         #[cfg(feature = "playback")]
         {

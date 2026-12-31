@@ -200,7 +200,7 @@ impl Score {
             start: place(&music.start),
             layers: music::Blend {
                 fade: seconds(music.layers.fade),
-                ..music.layers
+                ..music.layers.clone()
             },
             change: shift(&music.change),
             rules: rules

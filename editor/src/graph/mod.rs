@@ -8,6 +8,7 @@
 
 mod canvas;
 mod edit;
+mod format;
 mod panel;
 mod properties;
 mod words;
@@ -35,6 +36,10 @@ impl Content for SoundGraph {
 
     fn read(path: &Path) -> Result<Self, String> {
         Self::read(path)
+    }
+
+    fn parse(text: &str) -> Result<Self, String> {
+        Self::parse(text)
     }
 
     fn to_text(&self) -> String {

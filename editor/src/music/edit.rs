@@ -92,12 +92,13 @@ pub fn counts(on: Time) -> bool {
 
 /// The case that something goes by `parameter`, as far as `before` did.
 pub fn follow(parameter: &Parameter, before: Option<&Case>) -> Case {
-    let before = before.filter(|case| key(&case.by) == key(&parameter.name));
-    if let Some(before) = before {
-        return before.clone();
+    let same = before.filter(|case| key(&case.by) == key(&parameter.name));
+    if let Some(same) = same {
+        return same.clone();
     }
     let mut case = Case {
         by: parameter.name.clone(),
+        extra: before.map(|case| case.extra.clone()).unwrap_or_default(),
         ..Case::default()
     };
     match &parameter.value {

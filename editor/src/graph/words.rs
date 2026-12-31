@@ -161,8 +161,8 @@ pub fn inputs(of: &Kind) -> Vec<String> {
                 .map(|branch| format!("{:.0} %", share(branch.weight)))
                 .collect()
         }
-        Kind::Turns { branches } | Kind::Row { branches } => numbered(branches.len()),
-        Kind::Layers { branches } => {
+        Kind::Turns { branches, .. } | Kind::Row { branches, .. } => numbered(branches.len()),
+        Kind::Layers { branches, .. } => {
             let branches = branches.iter().enumerate();
             branches
                 .map(|(at, branch)| match volume(branch.volume) {

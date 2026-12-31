@@ -4,6 +4,7 @@
 
 mod buses;
 mod document;
+mod format;
 mod mixes;
 mod names;
 mod panel;

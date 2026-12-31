@@ -280,6 +280,7 @@ impl Graph {
                 volume,
                 pitch,
                 looping,
+                ..
             } => {
                 if file.trim().is_empty() || crate::graph::is_made(file) {
                     return None;
@@ -294,11 +295,14 @@ impl Graph {
                 recording,
                 volume,
                 pitch,
+                ..
             } => Does::Recording {
                 bank: Bank::named(recording)?,
                 tune: Tune::of(*volume, *pitch),
             },
-            Kind::Random { branches, repeats } => Does::Random {
+            Kind::Random {
+                branches, repeats, ..
+            } => Does::Random {
                 branches: branches
                     .iter()
                     .map(|b| {
@@ -308,15 +312,15 @@ impl Graph {
                     .collect(),
                 repeats: *repeats,
             },
-            Kind::Turns { branches } => {
+            Kind::Turns { branches, .. } => {
                 let branches = branches.iter();
                 Does::Turns(branches.map(|b| self.add(graph, &b.from, made)).collect())
             }
-            Kind::Row { branches } => {
+            Kind::Row { branches, .. } => {
                 let branches = branches.iter();
                 Does::Row(branches.map(|b| self.add(graph, &b.from, made)).collect())
             }
-            Kind::Layers { branches } => {
+            Kind::Layers { branches, .. } => {
                 let branches = branches.iter();
                 let layer = |b: &'g crate::graph::Layer| {
                     (self.add(graph, &b.from, made), Tune::of(b.volume, 0.0))
@@ -327,6 +331,7 @@ impl Graph {
                 by: name,
                 branches,
                 otherwise,
+                ..
             } => Does::Switch {
                 by: by(name, true)?,
                 branches: branches
@@ -335,7 +340,9 @@ impl Graph {
                     .collect(),
                 otherwise: self.add(graph, otherwise, made),
             },
-            Kind::Blend { by: name, branches } => Does::Blend {
+            Kind::Blend {
+                by: name, branches, ..
+            } => Does::Blend {
                 by: by(name, false)?,
                 branches: branches
                     .iter()
@@ -346,6 +353,7 @@ impl Graph {
                 from,
                 volume,
                 pitch,
+                ..
             } => Does::Vary {
                 of: self.add(graph, from, made),
                 volume: volume.abs(),
@@ -355,6 +363,7 @@ impl Graph {
                 from,
                 by: name,
                 points,
+                ..
             } => {
                 let mut points = points.clone();
                 points.sort_by(|a, b| a.at.total_cmp(&b.at));
@@ -367,11 +376,14 @@ impl Graph {
             Kind::Delay {
                 from,
                 seconds: span,
+                ..
             } => Does::Delay {
                 of: self.add(graph, from, made),
                 seconds: seconds(span),
             },
-            Kind::Repeat { from, times, gap } => Does::Repeat {
+            Kind::Repeat {
+                from, times, gap, ..
+            } => Does::Repeat {
                 of: self.add(graph, from, made),
                 times: *times,
                 gap: seconds(gap),

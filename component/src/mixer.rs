@@ -120,7 +120,7 @@ pub struct BusFile {
 }
 
 /// Brings what is louder than `above` closer to it.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompressorFile {
     /// Decibels.
@@ -132,6 +132,8 @@ pub struct CompressorFile {
     pub release: f32,
     /// Decibels added after it.
     pub makeup: f32,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// A saved mix. Any number are on at once and add up.
@@ -213,6 +215,7 @@ impl Default for CompressorFile {
             attack: 0.01,
             release: 0.2,
             makeup: 0.0,
+            extra: Map::new(),
         }
     }
 }
@@ -421,6 +424,97 @@ impl MixerFile {
             .find(|name| !taken(name))
             .unwrap_or_default()
     }
+}
+
+/// Something to look at in a mixer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Problem {
+    pub at: Place,
+    pub what: Fault,
+}
+
+/// By their places in the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Mixer,
+    Bus(usize),
+    Mix(usize),
+    /// A saved mix, and what it does to a bus.
+    Change(usize, usize),
+    Duck(usize),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fault {
+    /// It has no bus.
+    Empty,
+    /// It has no name.
+    NoName,
+    /// Another one before it has its name.
+    SameName(String),
+    /// It names a bus that there is none of.
+    NoBus(String),
+    /// It plays into itself, by way of others.
+    Circle,
+}
+
+/// What is wrong with `mixer`. A bus that plays into none there is, or in a
+/// circle, plays into the first; what is said of a bus that there is none of is
+/// left out.
+pub fn check(mixer: &MixerFile) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    let mut found = |at, what| problems.push(Problem { at, what });
+    if mixer.buses.is_empty() {
+        found(Place::Mixer, Fault::Empty);
+    }
+    let misnamed = |name: &str, is_first: bool| {
+        if name.trim().is_empty() {
+            Some(Fault::NoName)
+        } else {
+            (!is_first).then(|| Fault::SameName(name.to_owned()))
+        }
+    };
+    let unknown = |name: &str| {
+        let is_missing = mixer.bus(name).is_none();
+        is_missing.then(|| Fault::NoBus(name.to_owned()))
+    };
+    for (at, bus) in mixer.buses.iter().enumerate() {
+        let here = Place::Bus(at);
+        if let Some(fault) = misnamed(&bus.name, mixer.bus(&bus.name) == Some(at)) {
+            found(here, fault);
+        }
+        // What the first one plays into is not looked at.
+        if at == 0 {
+            continue;
+        }
+        if let Some(fault) = unknown(&bus.into) {
+            found(here, fault);
+        }
+        let above = std::iter::successors(Some(at), |at| mixer.parent(*at));
+        let is_heard = above.take(mixer.buses.len()).any(|at| at == 0);
+        if !is_heard || mixer.bus(&bus.into) == Some(at) {
+            found(here, Fault::Circle);
+        }
+    }
+    for (at, mix) in mixer.mixes.iter().enumerate() {
+        let first = mixer.mixes.iter().position(|m| same(&m.name, &mix.name));
+        if let Some(fault) = misnamed(&mix.name, first == Some(at)) {
+            found(Place::Mix(at), fault);
+        }
+        for (n, change) in mix.changes.iter().enumerate() {
+            if let Some(fault) = unknown(&change.bus) {
+                found(Place::Change(at, n), fault);
+            }
+        }
+    }
+    for (at, duck) in mixer.ducking.iter().enumerate() {
+        for bus in [&duck.listens, &duck.lowers] {
+            if let Some(fault) = unknown(bus) {
+                found(Place::Duck(at), fault);
+            }
+        }
+    }
+    problems
 }
 
 // ── The project's file ──────────────────────────────────────────────────────
@@ -642,6 +736,50 @@ mod tests {
         file.remove_bus(file.bus("Score").unwrap());
         assert!(file.ducking.is_empty());
         assert_eq!(file.mixes[0].changes.len(), 3);
+    }
+
+    #[test]
+    fn what_is_wrong_is_found_where_it_is() {
+        assert_eq!(check(&MixerFile::default()), []);
+        let mut paused = MixerFile::default().mixes.remove(0);
+        paused.changes.truncate(1);
+        let faulty = MixerFile {
+            buses: vec![
+                bus("Out", "nowhere"),
+                bus("Effects", "out"),
+                bus("Lost", "Master"),
+                bus(" effects", "Out"),
+                bus("", "Out"),
+                bus("A", "B"),
+                bus("B", "A"),
+                bus("Self", "self"),
+            ],
+            mixes: vec![paused.clone(), paused],
+            ducking: vec![DuckFile {
+                listens: "Out".into(),
+                ..DuckFile::default()
+            }],
+            ..MixerFile::default()
+        };
+        let found = check(&faulty).into_iter().map(|p| (p.at, p.what));
+        let want = [
+            (Place::Bus(2), Fault::NoBus("Master".into())),
+            (Place::Bus(3), Fault::SameName(" effects".into())),
+            (Place::Bus(4), Fault::NoName),
+            (Place::Bus(5), Fault::Circle),
+            (Place::Bus(6), Fault::Circle),
+            (Place::Bus(7), Fault::Circle),
+            (Place::Mix(1), Fault::SameName("Paused".into())),
+            (Place::Duck(0), Fault::NoBus("Music".into())),
+        ];
+        assert_eq!(found.collect::<Vec<_>>(), want);
+        let empty = MixerFile {
+            buses: Vec::new(),
+            mixes: Vec::new(),
+            ducking: Vec::new(),
+            ..MixerFile::default()
+        };
+        assert_eq!(check(&empty)[0].what, Fault::Empty);
     }
 
     #[test]

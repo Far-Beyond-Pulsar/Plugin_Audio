@@ -16,11 +16,11 @@ use crate::document::Document;
 use crate::fields::{self, Range, choice, group, range};
 use crate::form::{Form, about, row};
 
-const WEIGHT: Range = range(0.0, 10.0, 0.5, 1, "");
-const SHIFT: Range = range(0.0, 12.0, 0.1, 1, "st");
-const QUIETER: Range = range(0.0, 24.0, 0.5, 1, "dB");
-const WAIT: Range = range(0.0, 60.0, 0.05, 2, "s");
-const TIMES: Range = range(0.0, 50.0, 1.0, 0, "");
+pub(super) const WEIGHT: Range = range(0.0, 10.0, 0.5, 1, "");
+pub(super) const SHIFT: Range = range(0.0, 12.0, 0.1, 1, "st");
+pub(super) const QUIETER: Range = range(0.0, 24.0, 0.5, 1, "dB");
+pub(super) const WAIT: Range = range(0.0, 60.0, 0.05, 2, "s");
+pub(super) const TIMES: Range = range(0.0, 50.0, 1.0, 0, "");
 
 pub struct PropertiesPanel {
     of: WeakEntity<GraphPanel>,
@@ -352,14 +352,14 @@ impl PropertiesPanel {
                 };
                 vec![self.setting(id, weight, window, cx)]
             }
-            Kind::Layers { branches } => {
+            Kind::Layers { branches, .. } => {
                 let volume = Setting {
                     what: format!("layer.{at}"),
                     label: "Audio.Graph.Volume",
                     range: fields::VOLUME,
                     value: branches[at].volume,
                     set: Box::new(move |kind, value| {
-                        if let Kind::Layers { branches } = kind
+                        if let Kind::Layers { branches, .. } = kind
                             && let Some(branch) = branches.get_mut(at)
                         {
                             branch.volume = value;
@@ -499,7 +499,7 @@ impl PropertiesPanel {
                 cx,
                 |kind| {
                     if let Kind::Follow { points, .. } = kind {
-                        let last = points.last().copied().unwrap_or_default();
+                        let last = points.last().cloned().unwrap_or_default();
                         let at = last.at + 1.0;
                         points.push(Point { at, ..last });
                     }
@@ -527,6 +527,7 @@ impl PropertiesPanel {
                 volume,
                 pitch,
                 looping,
+                ..
             } => {
                 let (what, node) = (format!("node.{id}.file"), id.to_owned());
                 let set = move |graph: &mut SoundGraph, path: &str| {

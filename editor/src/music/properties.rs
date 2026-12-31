@@ -16,14 +16,14 @@ use crate::document::Document;
 use crate::fields::{self, Range, group, range};
 use crate::form::{Form, Parametric as _, about, row, tried_range};
 
-const TEMPO: Range = range(20.0, 300.0, 1.0, 2, "BPM");
-const BEATS: Range = range(1.0, 16.0, 1.0, 0, "");
-const BARS: Range = range(0.0, 64.0, 1.0, 0, "");
-const EVERY: Range = range(1.0, 16.0, 1.0, 0, "");
-const TIMES: Range = range(0.0, 16.0, 1.0, 0, "");
-const PICKUP: Range = range(0.0, 10.0, 0.01, 3, "s");
-const RING: Range = range(0.0, 20.0, 0.1, 1, "s");
-const FADE: Range = range(0.0, 10.0, 0.05, 2, "s");
+pub(super) const TEMPO: Range = range(20.0, 300.0, 1.0, 2, "BPM");
+pub(super) const BEATS: Range = range(1.0, 16.0, 1.0, 0, "");
+pub(super) const BARS: Range = range(0.0, 64.0, 1.0, 0, "");
+pub(super) const EVERY: Range = range(1.0, 16.0, 1.0, 0, "");
+pub(super) const TIMES: Range = range(0.0, 16.0, 1.0, 0, "");
+pub(super) const PICKUP: Range = range(0.0, 10.0, 0.01, 3, "s");
+pub(super) const RING: Range = range(0.0, 20.0, 0.1, 1, "s");
+pub(super) const FADE: Range = range(0.0, 10.0, 0.05, 2, "s");
 
 pub struct PropertiesPanel {
     of: WeakEntity<MusicPanel>,

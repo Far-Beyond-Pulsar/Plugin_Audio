@@ -8,7 +8,7 @@ use audio_component::graph::{
 };
 use audio_component::recorded::Bank;
 use audio_component::surface::Surface;
-use serde_json::json;
+use serde_json::{Map, json};
 
 /// What names the output where nodes are named. No node of a file is called
 /// so.
@@ -73,11 +73,13 @@ pub fn made(definition: &str) -> Kind {
             recording: recording.to_owned(),
             volume: 0.0,
             pitch: 0.0,
+            extra: Map::new(),
         };
     }
     let kind = serde_json::from_value(json!({"kind": definition}));
     let mut kind = kind.unwrap_or(Kind::Layers {
         branches: Vec::new(),
+        extra: Map::new(),
     });
     // What changes a sound does something from the start.
     match &mut kind {
@@ -114,10 +116,11 @@ pub fn follow(kind: &mut Kind, parameter: &Parameter) {
                 branches.extend(cases.map(|is| Case {
                     from: None,
                     is: is.clone(),
+                    ..Case::default()
                 }));
             }
         }
-        Kind::Blend { by, branches } => {
+        Kind::Blend { by, branches, .. } => {
             parameter.name.clone_into(by);
             if branches.is_empty() {
                 let fade = (high - low) * 0.25;
@@ -125,6 +128,7 @@ pub fn follow(kind: &mut Kind, parameter: &Parameter) {
                     from: None,
                     within,
                     fade,
+                    ..Band::default()
                 }));
             }
         }
@@ -184,11 +188,17 @@ pub fn add_branch(kind: &mut Kind, from: Input) {
             from,
             ..Chance::default()
         }),
-        Kind::Turns { branches } | Kind::Row { branches } => branches.push(Plain { from }),
-        Kind::Layers { branches } => branches.push(Layer { from, volume: 0.0 }),
+        Kind::Turns { branches, .. } | Kind::Row { branches, .. } => branches.push(Plain {
+            from,
+            ..Plain::default()
+        }),
+        Kind::Layers { branches, .. } => branches.push(Layer {
+            from,
+            ..Layer::default()
+        }),
         Kind::Switch { branches, .. } => branches.push(Case {
             from,
-            is: String::new(),
+            ..Case::default()
         }),
         Kind::Blend { branches, .. } => {
             // Where the last one ends.
@@ -198,6 +208,7 @@ pub fn add_branch(kind: &mut Kind, from: Input) {
                 from,
                 within: [last.within[1], last.within[1] + width],
                 fade: last.fade,
+                ..Band::default()
             });
         }
         _ => {}
@@ -213,21 +224,22 @@ pub fn remove_branch(kind: &mut Kind, at: usize) {
     }
     match kind {
         Kind::Random { branches, .. } => remove(branches, at),
-        Kind::Turns { branches } | Kind::Row { branches } => remove(branches, at),
-        Kind::Layers { branches } => remove(branches, at),
+        Kind::Turns { branches, .. } | Kind::Row { branches, .. } => remove(branches, at),
+        Kind::Layers { branches, .. } => remove(branches, at),
         Kind::Switch { branches, .. } => remove(branches, at),
         Kind::Blend { branches, .. } => remove(branches, at),
         _ => {}
     }
 }
 
-/// Have what is connected to the branch at `at` play before the one above.
+/// Have the branch at `at`, of a kind that plays them in turn, play before the
+/// one above.
 pub fn raise_branch(kind: &mut Kind, at: usize) {
-    let mut inputs = kind.inputs_mut();
-    if at > 0 && at < inputs.len() {
-        let from = inputs[at].take();
-        *inputs[at] = inputs[at - 1].take();
-        *inputs[at - 1] = from;
+    if let Kind::Turns { branches, .. } | Kind::Row { branches, .. } = kind
+        && at > 0
+        && at < branches.len()
+    {
+        branches.swap(at - 1, at);
     }
 }
 

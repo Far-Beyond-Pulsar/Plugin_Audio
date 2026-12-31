@@ -32,6 +32,10 @@ impl Content for MixerFile {
         mixer::read(path)
     }
 
+    fn parse(text: &str) -> Result<Self, String> {
+        Self::parse(text)
+    }
+
     fn to_text(&self) -> String {
         self.to_text()
     }
