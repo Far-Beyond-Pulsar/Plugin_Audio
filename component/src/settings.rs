@@ -136,6 +136,9 @@ pub struct AudioConfig {
     /// Positional sources are heard from where they are; off, they only fade
     /// with distance (mono output, or one-sided hearing).
     pub stereo_panning: bool,
+    /// How much moving sources and listeners shift the pitch of positional
+    /// sounds: 0, as it starts, not at all, 1 as they would in air.
+    pub doppler: f32,
     /// Sounds go around walls and are duller through them.
     pub walls: bool,
     /// How much of the place they are in is heard: 1 is as it would be.
@@ -161,6 +164,7 @@ impl Default for AudioConfig {
             speaker_layout: SpeakerSetup::Automatic,
             channel_order: String::new(),
             stereo_panning: true,
+            doppler: 0.0,
             walls: true,
             reverb: 1.0,
             thunder: 1.0,
@@ -214,6 +218,9 @@ impl AudioConfig {
             stereo_panning: get("stereo_panning")
                 .and_then(|v| v.as_bool().ok())
                 .unwrap_or(defaults.stereo_panning),
+            doppler: get("doppler")
+                .and_then(|v| v.as_float().ok())
+                .map_or(defaults.doppler, |v| v.clamp(0.0, 4.0) as f32),
             walls: get("walls")
                 .and_then(|v| v.as_bool().ok())
                 .unwrap_or(defaults.walls),
@@ -372,6 +379,22 @@ pub fn register(cfg: &'static ConfigManager) {
             .field_type(FieldType::Checkbox),
         )
         .setting(
+            "doppler",
+            SchemaEntry::new(
+                "How much moving shifts the pitch of positional sounds, higher as they near the \
+                 view and lower as they leave. 1 is as it would be, 0 is not at all",
+                f64::from(defaults.doppler),
+            )
+            .label("Doppler")
+            .page("Spatial")
+            .field_type(FieldType::Slider {
+                min: 0.0,
+                max: 4.0,
+                step: 0.1,
+            })
+            .validator(Validator::float_range(0.0, 4.0)),
+        )
+        .setting(
             "walls",
             SchemaEntry::new(
                 "Positional sources are heard through doorways and around corners, duller and \
@@ -523,6 +546,7 @@ mod tests {
             (SPEAKER_LAYOUT, ConfigValue::String("5.1".into())),
             (CHANNEL_ORDER, ConfigValue::String("FR FL".into())),
             ("stereo_panning", ConfigValue::Bool(false)),
+            ("doppler", ConfigValue::Float(1.0)),
             ("walls", ConfigValue::Bool(false)),
             ("reverb", ConfigValue::Float(0.5)),
             ("thunder", ConfigValue::Float(0.5)),

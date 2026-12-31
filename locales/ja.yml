@@ -31,6 +31,8 @@
 "Speakers": "スピーカー"
 "Headphones": "ヘッドホン"
 "Stereo Panning": "ステレオパン"
+"Doppler": "ドップラー効果"
+"How much moving shifts the pitch of positional sounds, higher as they near the view and lower as they leave. 1 is as it would be, 0 is not at all": "移動によって定位音の高さがどれだけ変わるか。視点に近づくと高く、離れると低くなります。1 は現実どおり、0 は変化なし"
 "Positional sources are heard from where they are around the view. Off, both ears hear the same, fading only with distance": "定位音源は、視点から見たその位置の方向から聞こえます。オフの場合は両耳に同じ音が聞こえ、距離で小さくなるだけです"
 "Walls Block Sound": "壁が音を遮る"
 "Positional sources are heard through doorways and around corners, duller and from where the sound comes in, and only weakly through walls. Off, walls let everything through. A source can be left out on its own": "定位音源は出入口や角を回り込んで、こもった音で音の入ってくる方向から聞こえ、壁越しにはかすかにしか聞こえません。オフの場合、壁はすべての音を通します。音源ごとに対象外にすることもできます"

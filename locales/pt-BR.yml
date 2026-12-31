@@ -31,6 +31,8 @@
 "Speakers": "Caixas de som"
 "Headphones": "Fones de ouvido"
 "Stereo Panning": "Panorâmica estéreo"
+"Doppler": "Doppler"
+"How much moving shifts the pitch of positional sounds, higher as they near the view and lower as they leave. 1 is as it would be, 0 is not at all": "Quanto o movimento altera o tom dos sons posicionais, mais agudo ao se aproximarem da visão e mais grave ao se afastarem. 1 é como na realidade, 0 não altera"
 "Positional sources are heard from where they are around the view. Off, both ears hear the same, fading only with distance": "As fontes posicionais são ouvidas de onde estão ao redor da visão. Desativado, os dois ouvidos ouvem o mesmo, atenuando apenas com a distância"
 "Walls Block Sound": "Paredes bloqueiam o som"
 "Positional sources are heard through doorways and around corners, duller and from where the sound comes in, and only weakly through walls. Off, walls let everything through. A source can be left out on its own": "As fontes posicionais são ouvidas por portas e ao redor de cantos, mais abafadas e de onde o som entra, e só fracamente através de paredes. Desativado, as paredes deixam tudo passar. Uma fonte pode ser excluída individualmente"
