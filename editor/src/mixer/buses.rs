@@ -214,7 +214,7 @@ impl MixerPanel {
     }
 
     /// A number of the bus at `at`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn bus_number(
         &mut self,
         at: usize,

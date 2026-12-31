@@ -64,7 +64,6 @@ macro_rules! name_type {
                 serialize_json_with = pulsar_world_registry::asset_path::to_json::<$name>,
                 deserialize_json_with = pulsar_world_registry::asset_path::from_json::<$name>
             )]
-            #[allow(dead_code)]
             type Registered = $name;
         };
     };

@@ -1386,7 +1386,7 @@ fn open_device(shared: &Arc<Shared>, failed: &Sender<DeviceEvent>) -> Result<Dev
     let default = device
         .default_output_config()
         .map_err(|error| error.to_string())?;
-    let mut config = negotiate(&device, &name, default.clone(), wanted.channels, &surround);
+    let mut config = negotiate(&device, &name, default, wanted.channels, &surround);
     let start = |config: &cpal::SupportedStreamConfig| {
         start_stream(&device, &name, config, &wanted, shared, failed)
     };

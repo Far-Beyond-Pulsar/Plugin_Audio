@@ -166,7 +166,7 @@ impl PropertiesPanel {
     }
 
     /// Two numbers, from and to.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn span(
         &mut self,
         id: &str,
