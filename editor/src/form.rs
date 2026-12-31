@@ -100,7 +100,7 @@ impl<C: Content> Form<C> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn number<P: 'static>(
         &mut self,
         what: String,

@@ -52,7 +52,7 @@ fn remove(id: SharedString, enabled: bool) -> Button {
 }
 
 impl MixerPanel {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn number_row(
         &mut self,
         what: String,

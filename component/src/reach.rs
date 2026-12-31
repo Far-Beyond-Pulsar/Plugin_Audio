@@ -19,7 +19,7 @@ pub fn of_source(source: &dyn Any) -> Option<f32> {
 /// To where the zone has faded out. One without a radius is everywhere.
 pub fn of_zone(zone: &dyn Any) -> Option<f32> {
     let zone = zone.downcast_ref::<AmbientSoundComponent>()?;
-    (zone.play_on_start && zone.radius > 0.0).then(|| zone.radius + zone.zone_fade)
+    (zone.play_on_start && zone.radius > 0.0).then_some(zone.radius + zone.zone_fade)
 }
 
 /// A sound that something else makes is heard as far as that says.
