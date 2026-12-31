@@ -162,6 +162,33 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         },
     );
 
+    // A sound file that was written is heard as it is now.
+    #[cfg(feature = "playback")]
+    p.add(
+        engine_backend::scene::game_hooks::AssetChangedRegistration {
+            origin: p.origin(),
+            name: "audio.sound",
+            on_changed: |_, path| usize::from(audio_component::engine::file_changed(path)),
+        },
+    );
+    // The editor tells of the files above as they change on disk.
+    #[cfg(feature = "editor")]
+    p.add(engine_fs::watchers::AssetChangeKind {
+        origin: p.origin(),
+        id: "audio.files",
+        kind_of: |path| {
+            let extension = path.extension()?.to_str()?;
+            let mut known = audio_component::SoundAssetPath::recordings().chain([
+                audio_component::graph::EXTENSION,
+                audio_component::music::EXTENSION,
+                audio_component::mixer::EXTENSION,
+            ]);
+            known
+                .any(|known| known.eq_ignore_ascii_case(extension))
+                .then_some(ui_types_common::AssetKind::Audio)
+        },
+    });
+
     // The `audio::` functions of scripts and Blueprints.
     p.add(pulsar_world_registry::ScriptFunctionsRegistration {
         origin: p.origin(),

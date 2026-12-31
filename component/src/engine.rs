@@ -21,7 +21,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -35,6 +35,7 @@ use quasar_dsp::{Speaker, SpeakerId};
 
 use crate::asset::Asset;
 use crate::channel_map;
+use crate::component::SoundAssetPath;
 use crate::cue::{self, Graph, Loading, Read};
 use crate::graph::{self, SoundGraph};
 use crate::mixer;
@@ -221,6 +222,8 @@ enum Loaded {
 
 struct Entry {
     loaded: Loaded,
+    /// The file was written while a loader read it: it is read once more.
+    stale: bool,
     /// When it was last asked for, for dropping the oldest.
     used: u64,
 }
@@ -249,7 +252,45 @@ impl Sounds {
             self.bytes += clip.bytes();
         }
         let used = self.clock;
-        self.entries.insert(asset, Entry { loaded, used });
+        let stale = false;
+        let entry = Entry {
+            loaded,
+            stale,
+            used,
+        };
+        self.entries.insert(asset, entry);
+    }
+
+    /// Forget what was read of the file at `path`. What plays keeps the sound
+    /// it has.
+    fn forget(&mut self, path: &Path) {
+        let bytes = &mut self.bytes;
+        self.entries.retain(|asset, entry| {
+            let Asset::File(file) = asset else {
+                return true;
+            };
+            // As authored it is relative to the project or to its `assets`.
+            if !path.ends_with(file.trim()) {
+                return true;
+            }
+            match &entry.loaded {
+                Loaded::Loading(_) => {
+                    entry.stale = true;
+                    true
+                }
+                Loaded::Whole(clip) => {
+                    *bytes -= clip.bytes();
+                    false
+                }
+                _ => false,
+            }
+        });
+    }
+
+    /// Whether what a loader just read is out of date already.
+    fn take_stale(&mut self, asset: &Asset) -> bool {
+        let entry = self.entries.get_mut(asset);
+        entry.is_some_and(|entry| std::mem::take(&mut entry.stale))
     }
 
     /// Drop whole sounds nothing is playing, the longest unused first, while
@@ -474,6 +515,32 @@ impl Channels {
 
 const NEVER: u64 = u64::MAX;
 
+/// The engines that run, to tell them of files that were written.
+static ENGINES: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
+/// Counts the writes to sound files.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// Another number once a sound file has been written.
+pub fn changes() -> u64 {
+    CHANGES.load(Ordering::Acquire)
+}
+
+/// The sound file at `path` was written: every engine reads it again when it
+/// is next played. Whether it is a sound file.
+pub fn file_changed(path: &Path) -> bool {
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    let is_sound = extension.is_some_and(|extension| {
+        SoundAssetPath::recordings().any(|known| known.eq_ignore_ascii_case(extension))
+    });
+    if is_sound {
+        for engine in lock(&ENGINES).iter().filter_map(Weak::upgrade) {
+            lock(&engine.sounds).forget(path);
+        }
+        CHANGES.fetch_add(1, Ordering::AcqRel);
+    }
+    is_sound
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -667,6 +734,11 @@ impl AudioEngine {
             files: Mutex::new(Some(files)),
             closing: AtomicBool::new(false),
         });
+        {
+            let mut engines = lock(&ENGINES);
+            engines.retain(|engine| engine.strong_count() > 0);
+            engines.push(Arc::downgrade(&shared));
+        }
         let streams = Streams::default();
         let (device, events) = channel();
         let mut engine = Self {
@@ -1001,6 +1073,12 @@ fn load_thread(
             Loaded::Failed
         });
         let mut sounds = lock(&shared.sounds);
+        if sounds.take_stale(&asset) {
+            if let Some(files) = &*lock(&shared.files) {
+                let _ = files.send(asset);
+            }
+            continue;
+        }
         let waiting = match sounds.get(&asset) {
             Some(Loaded::Loading(waiting)) => std::mem::take(waiting),
             _ => Vec::new(),
@@ -1988,6 +2066,69 @@ pub(crate) mod tests {
             Channels::wanted(SpeakerSetup::Automatic, false, true),
             Channels::Most
         );
+    }
+
+    /// A file that is written while the engine has it: what plays goes on,
+    /// and what plays next is the new sound.
+    #[test]
+    fn a_file_that_is_written_again_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let level = |level: f32| move |_, _| level;
+        let asset = file(dir.path(), "shot.wav", 1.0, 1, level(0.1));
+        let path = dir.path().join("shot.wav");
+        let engine = AudioEngine::start(Listening::Caller);
+        let heard = |control: &Arc<VoiceControl>| {
+            let mut out = [[0.0; 2]; BLOCK];
+            until("it is heard", || {
+                engine.render(&mut out);
+                control.is_mixed()
+            });
+            engine.render(&mut out);
+            out[BLOCK - 1][0]
+        };
+        let first = play(&engine, &asset, true);
+        let quiet = heard(&first);
+        first.stop(0.0);
+
+        file(dir.path(), "shot.wav", 1.0, 1, level(0.4));
+        assert!(file_changed(&path));
+        assert!(!file_changed(&dir.path().join("shot.png")));
+        assert_eq!(lock(&engine.shared.sounds).bytes, 0);
+        let second = play(&engine, &asset, true);
+        let loud = heard(&second);
+        assert!(loud > 3.0 * quiet, "{quiet} then {loud}");
+    }
+
+    #[test]
+    fn a_file_that_could_not_be_read_is_tried_again_once_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.wav");
+        engine_fs::virtual_fs::write_file(&path, b"not yet").unwrap();
+        let asset = path.to_str().unwrap();
+        let engine = AudioEngine::start(Listening::Caller);
+        let sound = play(&engine, asset, false);
+        until("it ends", || sound.is_finished());
+        tone(dir.path(), "late.wav", 0.5);
+        file_changed(&path);
+        play(&engine, asset, false);
+        until("it loads", || {
+            matches!(
+                lock(&engine.shared.sounds).get(&asset.into()),
+                Some(Loaded::Whole(_))
+            )
+        });
+    }
+
+    #[test]
+    fn a_file_written_while_it_is_read_is_read_once_more() {
+        let mut sounds = Sounds::default();
+        let asset: Asset = "audio/shot.wav".into();
+        sounds.insert(asset.clone(), Loaded::Loading(Vec::new()));
+        sounds.forget(Path::new("/project/assets/audio/other.wav"));
+        assert!(!sounds.take_stale(&asset));
+        sounds.forget(Path::new("/project/assets/audio/shot.wav"));
+        assert!(sounds.take_stale(&asset));
+        assert!(!sounds.take_stale(&asset), "once");
     }
 
     /// The left ear's samples of `frames` blocks of the mix, from when the

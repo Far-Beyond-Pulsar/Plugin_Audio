@@ -1,6 +1,6 @@
 //! A sound file's tab: its wave, and playing it from any place in it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +22,8 @@ use crate::fields::decibels;
 
 /// How often the playhead moves.
 const FRAME: Duration = Duration::from_millis(33);
+/// How often a tab looks whether its file was written.
+const LOOK_AGAIN: Duration = Duration::from_millis(500);
 
 /// What is known of the file.
 enum Contents {
@@ -51,7 +53,9 @@ pub struct SoundPanel {
     volume: Entity<SliderState>,
     /// Where the wave was last drawn, to tell what a click on it means.
     wave: Bounds<Pixels>,
-    _reading: Task<()>,
+    reading: Task<()>,
+    /// Reads the file again once it was written.
+    _watching: Task<()>,
     _volume_changes: Subscription,
 }
 
@@ -64,24 +68,22 @@ impl SoundPanel {
                 .step(0.01)
                 .default_value(1.0)
         });
-        let name = file_name(&path);
-        let asset = path.to_string_lossy().into_owned();
-        let reading = cx.in_task(
-            TaskDescription::new(format!("Read sound: {name}"), "audio", TaskDuration::Short),
-            move |_| {
-                engine::open(&asset).map(|reader| (reader.info(), Arc::new(reader.overview())))
-            },
-            |this, read, cx| {
-                this.contents = match read {
-                    Ok((info, overview)) if !overview.levels.is_empty() => {
-                        Contents::Sound(info, overview)
+        let reading = Self::read(&path, cx);
+        let watching = cx.spawn(async move |this, cx| {
+            let mut seen = engine::changes();
+            loop {
+                cx.background_executor().timer(LOOK_AGAIN).await;
+                let now = engine::changes();
+                if std::mem::replace(&mut seen, now) != now {
+                    let read_again = this.update(cx, |this, cx| {
+                        this.reading = Self::read(&this.path, cx);
+                    });
+                    if read_again.is_err() {
+                        return;
                     }
-                    Ok(_) => Contents::Unreadable(t!("Audio.Empty").to_string()),
-                    Err(error) => Contents::Unreadable(error),
-                };
-                cx.notify();
-            },
-        );
+                }
+            }
+        });
         Self {
             path,
             focus: cx.focus_handle(),
@@ -97,8 +99,31 @@ impl SoundPanel {
             }),
             volume,
             wave: Bounds::default(),
-            _reading: reading,
+            reading,
+            _watching: watching,
         }
+    }
+
+    /// Read what is shown of the file at `path`.
+    fn read(path: &Path, cx: &mut Context<Self>) -> Task<()> {
+        let name = file_name(path);
+        let asset = path.to_string_lossy().into_owned();
+        cx.in_task(
+            TaskDescription::new(format!("Read sound: {name}"), "audio", TaskDuration::Short),
+            move |_| {
+                engine::open(&asset).map(|reader| (reader.info(), Arc::new(reader.overview())))
+            },
+            |this, read, cx| {
+                this.contents = match read {
+                    Ok((info, overview)) if !overview.levels.is_empty() => {
+                        Contents::Sound(info, overview)
+                    }
+                    Ok(_) => Contents::Unreadable(t!("Audio.Empty").to_string()),
+                    Err(error) => Contents::Unreadable(error),
+                };
+                cx.notify();
+            },
+        )
     }
 
     fn seconds(&self) -> f64 {
