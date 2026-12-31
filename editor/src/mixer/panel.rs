@@ -545,6 +545,8 @@ mod tests {
     use core::prelude::v1::test;
 
     use audio_component::mixer;
+    use plugin_editor_api::EditsAsset as _;
+    use ui::input::{InputEvent, InputState};
 
     use super::*;
 
@@ -662,6 +664,158 @@ mod tests {
         assert!(checked.works(), "{:?}", checked.problems);
         // Drawing it changed nothing else.
         assert_eq!(now.buses, mixer.buses);
+    }
+
+    /// The panel of a new mixer in `dir`.
+    fn new_mixer<'a>(
+        dir: &Path,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<MixerPanel>, &'a mut VisualTestContext) {
+        let path = dir.join("Game.mixer");
+        let text = MixerFile::default().to_text();
+        engine_fs::virtual_fs::write_file(&path, text.as_bytes()).unwrap();
+        open(&path, cx)
+    }
+
+    /// Show the bus at `at`, and put the cursor in its box called `what`.
+    fn typing_in(
+        panel: &Entity<MixerPanel>,
+        at: usize,
+        what: &str,
+        cx: &mut VisualTestContext,
+    ) -> Entity<InputState> {
+        panel.update(cx, |panel, cx| panel.show_bus(at, cx));
+        draw(cx);
+        let what = format!("bus.{at}.{what}");
+        let typed = panel.read_with(cx, |panel, _| panel.fields.typed(&what));
+        cx.update(|window, cx| typed.update(cx, |typed, cx| typed.focus(window, cx)));
+        draw(cx);
+        typed
+    }
+
+    fn type_text(typed: &Entity<InputState>, text: &'static str, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            typed.update(cx, |typed, cx| {
+                typed.set_value_silent(text, window, cx);
+                cx.emit(InputEvent::Change);
+            });
+        });
+        draw(cx);
+    }
+
+    fn text_in(typed: &Entity<InputState>, cx: &VisualTestContext) -> String {
+        typed.read_with(cx, |typed, _| typed.value().to_string())
+    }
+
+    /// Write `mixer` as an assistant does.
+    fn replace(panel: &Entity<MixerPanel>, mixer: &MixerFile, cx: &mut VisualTestContext) {
+        let document = document_of(panel, cx);
+        document
+            .update(cx, |document, cx| {
+                document.replace_asset(&mixer.to_text(), cx)
+            })
+            .unwrap();
+        crate::document::tests::until_written(&document, cx);
+        draw(cx);
+    }
+
+    /// Press enter in the box, and leave the window.
+    fn enter_and_leave(typed: &Entity<InputState>, cx: &mut VisualTestContext) {
+        let enter = InputEvent::PressEnter { secondary: false };
+        for event in [enter, InputEvent::Blur] {
+            typed.update(cx, |_, cx| cx.emit(event));
+            draw(cx);
+        }
+    }
+
+    fn content(panel: &Entity<MixerPanel>, cx: &VisualTestContext) -> MixerFile {
+        panel.read_with(cx, |panel, cx| panel.document.read(cx).content().clone())
+    }
+
+    #[gpui::test]
+    fn a_bus_that_is_renamed_while_its_name_is_typed_keeps_the_new_name(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (panel, cx) = new_mixer(dir.path(), cx);
+        let typed = typing_in(&panel, 1, "name", cx);
+        for (name, text) in [("World", None), ("Songs", Some("Worl"))] {
+            if let Some(text) = text {
+                type_text(&typed, text, cx);
+                assert_eq!(text_in(&typed, cx), text, "drawing it takes nothing away");
+            }
+            let mut wanted = content(&panel, cx);
+            wanted.rename_bus(1, name);
+            replace(&panel, &wanted, cx);
+            assert_eq!(text_in(&typed, cx), name);
+            enter_and_leave(&typed, cx);
+            assert_eq!(content(&panel, cx), wanted);
+        }
+    }
+
+    #[gpui::test]
+    fn a_name_that_is_typed_goes_to_no_other_bus_when_its_own_moves_or_goes(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (panel, cx) = new_mixer(dir.path(), cx);
+        let last = MixerFile::default().buses.len() - 1;
+        let changes: [(usize, fn(&mut MixerFile)); 4] = [
+            (1, |mixer| mixer.buses.swap(1, 2)),
+            (1, |mixer| mixer.remove_bus(1)),
+            (2, |mixer| mixer.remove_bus(1)),
+            // The page shows another bus then.
+            (last, |mixer| mixer.remove_bus(mixer.buses.len() - 1)),
+        ];
+        for (at, change) in changes {
+            for text in [None, Some("Typed")] {
+                replace(&panel, &MixerFile::default(), cx);
+                let typed = typing_in(&panel, at, "name", cx);
+                if let Some(text) = text {
+                    type_text(&typed, text, cx);
+                }
+                let mut wanted = MixerFile::default();
+                change(&mut wanted);
+                replace(&panel, &wanted, cx);
+                if let Some(bus) = wanted.buses.get(at) {
+                    assert_eq!(text_in(&typed, cx), bus.name);
+                }
+                enter_and_leave(&typed, cx);
+                assert_eq!(content(&panel, cx), wanted, "{at} {text:?}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn a_name_is_taken_when_its_box_is_left(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (panel, cx) = new_mixer(dir.path(), cx);
+        cx.update(|window, _| window.activate_window());
+        // The second is another bus's name.
+        for (text, name) in [("Songs", "Songs"), ("Voice", "Songs")] {
+            let typed = typing_in(&panel, 1, "name", cx);
+            type_text(&typed, text, cx);
+            let elsewhere = panel.read_with(cx, |panel, _| panel.focus.clone());
+            cx.update(|window, cx| elsewhere.focus(window, cx));
+            draw(cx);
+            draw(cx);
+            assert_eq!(content(&panel, cx).buses[1].name, name);
+            assert_eq!(text_in(&typed, cx), name);
+        }
+    }
+
+    #[gpui::test]
+    fn a_number_that_is_changed_while_it_is_typed_shows_the_new_one(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (panel, cx) = new_mixer(dir.path(), cx);
+        let typed = typing_in(&panel, 1, "Audio.Mixer.High", cx);
+        for (text, held) in [("7", 7.0), ("7.", 7.0), ("-", 7.0), ("-3", -3.0)] {
+            type_text(&typed, text, cx);
+            assert_eq!(content(&panel, cx).buses[1].high, held);
+            assert_eq!(text_in(&typed, cx), text, "it stays as it is typed");
+        }
+        let mut wanted = content(&panel, cx);
+        wanted.buses[1].high = 6.0;
+        replace(&panel, &wanted, cx);
+        assert_eq!(text_in(&typed, cx), "6.0");
     }
 
     #[gpui::test]

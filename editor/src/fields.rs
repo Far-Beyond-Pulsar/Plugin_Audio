@@ -2,6 +2,7 @@
 //! as they are first shown and kept in step with what they show, and rows,
 //! groups and choices of them.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -109,6 +110,10 @@ pub fn fader_place(level: f32) -> f32 {
 struct Number {
     slider: Entity<SliderState>,
     typed: Entity<InputState>,
+    /// The value that was last shown.
+    shown: f32,
+    /// What was typed was written since then.
+    wrote: Rc<Cell<bool>>,
     _events: [Subscription; 3],
 }
 
@@ -119,6 +124,9 @@ struct Fader {
 
 struct Name {
     typed: Entity<InputState>,
+    /// The name that the box was last given: another text in it was typed.
+    /// `None` once that was taken, and the box is given the name there is.
+    given: Rc<RefCell<Option<String>>>,
     _events: Subscription,
 }
 
@@ -148,7 +156,30 @@ fn is_typed_in(input: &Entity<InputState>, window: &Window, cx: &App) -> bool {
     focus.contains_focused(window, cx)
 }
 
+/// Have `typed` show `text`. The cursor of a box that is typed in stays.
+fn show(typed: &Entity<InputState>, text: String, window: &mut Window, cx: &mut App) {
+    if typed.read(cx).value() == text {
+        return;
+    }
+    let is_typed_in = is_typed_in(typed, window, cx);
+    typed.update(cx, |typed, cx| {
+        let cursor = typed.cursor_position();
+        typed.set_value_silent(text, window, cx);
+        if is_typed_in {
+            typed.set_cursor_position(cursor, window, cx);
+        }
+    });
+}
+
 impl Fields {
+    /// The box of the name or the number called `what`.
+    #[cfg(test)]
+    pub fn typed(&self, what: &str) -> Entity<InputState> {
+        let name = self.names.get(what).map(|name| &name.typed);
+        let number = || self.numbers.get(what).map(|number| &number.typed);
+        name.or_else(number).expect(what).clone()
+    }
+
     /// A number called `what` that stands at `value`, as a slider and a box
     /// to type in. `change` is told what it is moved to; it is the one that
     /// `what` was first shown with.
@@ -173,7 +204,9 @@ impl Fields {
                     change(value.clamp(range.min, range.max), cx);
                 }
             });
-            let (slid, wrote, stepped) = (Rc::clone(&edit), Rc::clone(&edit), edit);
+            let (slid, write, stepped) = (Rc::clone(&edit), Rc::clone(&edit), edit);
+            let wrote = Rc::new(Cell::new(false));
+            let own = Rc::clone(&wrote);
             Number {
                 _events: [
                     cx.subscribe(&slider, move |_, _, event: &SliderEvent, cx| {
@@ -184,7 +217,9 @@ impl Fields {
                         if matches!(event, InputEvent::Change)
                             && let Ok(value) = typed.read(cx).value().trim().parse()
                         {
-                            wrote(value, cx);
+                            write(value, cx);
+                            own.set(true);
+                            cx.notify();
                         }
                     }),
                     cx.subscribe_in(&typed, window, {
@@ -212,16 +247,20 @@ impl Fields {
                 ],
                 slider,
                 typed,
+                shown: value,
+                wrote,
             }
         });
         if range.slides {
             move_to(&number.slider, range.place(value), window, cx);
         }
-        let text = format!("{value:.*}", range.decimals);
-        if !is_typed_in(&number.typed, window, cx) && number.typed.read(cx).value() != text {
-            number
-                .typed
-                .update(cx, |typed, cx| typed.set_value_silent(text, window, cx));
+        // What is typed stays as it is, until something else changes the number.
+        let is_changed = std::mem::replace(&mut number.shown, value) != value;
+        let is_others = is_changed && !number.wrote.get();
+        number.wrote.set(false);
+        if is_others || !is_typed_in(&number.typed, window, cx) {
+            let text = format!("{value:.*}", range.decimals);
+            show(&number.typed, text, window, cx);
         }
         let unit = div()
             .w(px(26.0))
@@ -318,7 +357,8 @@ impl Fields {
     }
 
     /// A name to type, taken once it is left or entered. `change` says
-    /// whether it will do.
+    /// whether it will do. When the name changes while it is typed in, the box
+    /// shows that one: `what` may be another thing's place by now.
     pub fn name<P: 'static>(
         &mut self,
         what: impl Into<SharedString>,
@@ -330,24 +370,29 @@ impl Fields {
     ) -> AnyElement {
         let name = self.names.entry(what.into()).or_insert_with(|| {
             let typed = cx.new(|cx| InputState::new(window, cx).default_value(value.to_owned()));
+            let given = Rc::new(RefCell::new(Some(value.to_owned())));
+            let last = Rc::clone(&given);
             Name {
                 _events: cx.subscribe(&typed, move |_, typed, event: &InputEvent, cx| {
                     if !matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                         return;
                     }
-                    let name = typed.read(cx).value().trim().to_owned();
-                    if !name.is_empty() {
-                        change(&name, cx);
+                    let text = typed.read(cx).value();
+                    let is_typed = last.take().is_some_and(|given| text != given);
+                    if is_typed && !text.trim().is_empty() {
+                        change(text.trim(), cx);
                     }
                     cx.notify();
                 }),
                 typed,
+                given,
             }
         });
-        if !is_typed_in(&name.typed, window, cx) && name.typed.read(cx).value() != value {
-            let value = value.to_owned();
-            name.typed
-                .update(cx, |typed, cx| typed.set_value_silent(value, window, cx));
+        // Not by whether it has the focus: a box that is left is drawn once more
+        // before it hears of that, and still has what was typed.
+        if name.given.borrow().as_deref() != Some(value) {
+            name.given.replace(Some(value.to_owned()));
+            show(&name.typed, value.to_owned(), window, cx);
         }
         Input::new(&name.typed)
             .small()
