@@ -79,7 +79,6 @@ fn channel_from_json(value: serde_json::Value) -> ReflectResult<SourceChannel> {
     serialize_json_with = channel_to_json,
     deserialize_json_with = channel_from_json
 )]
-#[allow(dead_code)]
 type RegisteredSourceChannel = SourceChannel;
 
 /// A sound at its object's position: quieter with distance and placed left or

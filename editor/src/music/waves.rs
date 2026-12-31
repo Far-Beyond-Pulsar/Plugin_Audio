@@ -14,7 +14,7 @@ use ui_common::in_task::InTask as _;
 pub struct Waves(HashMap<String, Wave>);
 
 enum Wave {
-    Reading(#[allow(dead_code)] Task<()>),
+    Reading(#[expect(dead_code)] Task<()>),
     Read(Arc<Overview>),
     Unreadable,
 }

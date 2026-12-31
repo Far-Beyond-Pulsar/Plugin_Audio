@@ -173,10 +173,8 @@ impl Held {
                         *now = *wanted;
                     }
                 }
-                (Value::Text(now), Value::Text(wanted)) => {
-                    if now != wanted {
-                        now.clone_from(wanted);
-                    }
+                (Value::Text(now), Value::Text(wanted)) if now != wanted => {
+                    now.clone_from(wanted);
                 }
                 // The game's is of another kind: it is not this one.
                 _ => {}
@@ -726,6 +724,10 @@ impl Cue {
         goes_on
     }
 
+    #[expect(
+        clippy::unnecessary_fold,
+        reason = "every item must be visited, `all` stops early"
+    )]
     fn go_on(&mut self, made: &Made, playing: &mut Playing<'_>) -> bool {
         Held::follow(made.held(), &mut self.values, playing);
         let is_ready = |engine: &AudioEngine, files: &[Asset]| {
@@ -1174,6 +1176,10 @@ impl Stage<'_, '_> {
     }
 
     /// False once `act` is over.
+    #[expect(
+        clippy::unnecessary_fold,
+        reason = "every item must be visited, `any` stops early"
+    )]
     fn go_on(&mut self, act: &mut Act, tune: Tune) -> bool {
         match act {
             Act::Part(part) => part.go_on(self.playing, self.commands, tune),

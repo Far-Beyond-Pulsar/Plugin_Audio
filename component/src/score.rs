@@ -139,6 +139,10 @@ impl Section {
     }
 
     /// Asks for all of its files.
+    #[expect(
+        clippy::unnecessary_fold,
+        reason = "every item must be visited, `all` stops early"
+    )]
     fn is_ready(&self, engine: &AudioEngine) -> bool {
         let files = self.layers.iter().flat_map(|layer| &layer.files);
         files.fold(true, |ready, file| engine.is_ready(file) && ready)

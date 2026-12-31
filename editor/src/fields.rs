@@ -152,7 +152,7 @@ impl Fields {
     /// A number called `what` that stands at `value`, as a slider and a box
     /// to type in. `change` is told what it is moved to; it is the one that
     /// `what` was first shown with.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn number<P: 'static>(
         &mut self,
         what: impl Into<SharedString>,
