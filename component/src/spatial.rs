@@ -65,6 +65,37 @@ pub fn placed(
     }
 }
 
+/// Metres a second sound goes in air.
+pub const SPEED_OF_SOUND: f32 = 343.0;
+
+/// Faster than this, between two ticks, is a jump (a camera cut, a teleport,
+/// a portal) and not a movement.
+const JUMP: f32 = SPEED_OF_SOUND / 2.0;
+
+/// What the pitch of a source is multiplied by because it and the listener
+/// moved in the last `seconds`: higher while they close, lower while they
+/// part. `amount` scales the effect, 0 for none and 1 as it would be.
+pub fn doppler(listener: [[f64; 3]; 2], source: [[f64; 3]; 2], seconds: f32, amount: f32) -> f32 {
+    if !(seconds > 0.0) || amount <= 0.0 {
+        return 1.0;
+    }
+    let velocity = |[before, now]: [[f64; 3]; 2]| -> [f32; 3] {
+        std::array::from_fn(|i| (now[i] - before[i]) as f32 / seconds)
+    };
+    let (ears, moving) = (velocity(listener), velocity(source));
+    if length(ears) > JUMP || length(moving) > JUMP {
+        return 1.0;
+    }
+    // From the source to the listener.
+    let to: [f32; 3] = std::array::from_fn(|i| (listener[1][i] - source[1][i]) as f32);
+    if length(to) <= 1e-3 {
+        return 1.0;
+    }
+    let to = normalized(to);
+    let factor = (SPEED_OF_SOUND - dot(ears, to)) / (SPEED_OF_SOUND - dot(moving, to));
+    (1.0 + (factor - 1.0) * amount).clamp(0.5, 2.0)
+}
+
 /// How much of an ambient zone is heard `distance` from its centre: all of it
 /// within `radius`, none beyond `radius + fade`. A `radius` of zero or less is
 /// heard everywhere.
@@ -163,6 +194,121 @@ mod tests {
         let config = AudioConfig::default();
         let heard = placed(Some(&tilted), [4.0, 0.0, 0.0], 1.0, 1.0, 50.0, &config);
         assert!(heard.to[1] > 0.999, "{heard:?}");
+    }
+
+    /// A source that keeps its place beside the listener is heard the same
+    /// wherever in a large world the two are.
+    #[test]
+    fn far_from_the_world_origin_a_source_is_heard_as_at_it() {
+        let config = AudioConfig::default();
+        let near = placed(Some(&listener()), [3.0, 1.0, -2.0], 0.8, 1.0, 50.0, &config);
+        for offset in [1.0e7, -4.0e7, 1.5e11] {
+            let moved = ViewPose {
+                position: [offset; 3],
+                ..listener()
+            };
+            let source = [offset + 3.0, offset + 1.0, offset - 2.0];
+            let heard = placed(Some(&moved), source, 0.8, 1.0, 50.0, &config);
+            assert!(
+                (heard.level - near.level).abs() < 1e-4,
+                "{offset}: {heard:?}"
+            );
+            let off: f32 = heard
+                .to
+                .iter()
+                .zip(near.to)
+                .map(|(a, b)| (a - b).abs())
+                .sum();
+            assert!(off < 1e-4, "{offset}: {heard:?}");
+            assert!((distance(&moved, source) - 14.0f32.sqrt()).abs() < 1e-4);
+        }
+    }
+
+    /// Around the listener and past them, and as the listener turns: the
+    /// direction follows without jumps, and the level only the distance.
+    #[test]
+    fn a_source_and_a_head_on_the_move_are_heard_where_they_are() {
+        let config = AudioConfig::default();
+        let at =
+            |listener: &ViewPose, source| placed(Some(listener), source, 1.0, 1.0, 100.0, &config);
+        let steps = 360;
+        let angle = |step: i32| (step as f64 / steps as f64) * std::f64::consts::TAU;
+        let (mut last, level) = (None::<Placed>, at(&listener(), [0.0, 0.0, -10.0]).level);
+        for step in 0..=steps {
+            let (sin, cos) = angle(step).sin_cos();
+            // Ahead, then to the right, behind, to the left.
+            let heard = at(&listener(), [10.0 * sin, 0.0, -10.0 * cos]);
+            assert!((heard.level - level).abs() < 1e-5, "{step}: {heard:?}");
+            assert!((heard.to[0] - sin as f32).abs() < 1e-5, "{step}: {heard:?}");
+            assert!((heard.to[2] + cos as f32).abs() < 1e-5, "{step}: {heard:?}");
+            // The head turned right by the same angle hears it go left.
+            let turned = ViewPose {
+                forward: [sin as f32, 0.0, -cos as f32],
+                ..listener()
+            };
+            let ahead = at(&turned, [0.0, 0.0, -10.0]);
+            assert!((ahead.to[0] + sin as f32).abs() < 1e-5, "{step}: {ahead:?}");
+            assert!((ahead.to[2] + cos as f32).abs() < 1e-5, "{step}: {ahead:?}");
+            if let Some(last) = last {
+                let jump: f32 = heard
+                    .to
+                    .iter()
+                    .zip(last.to)
+                    .map(|(a, b)| (a - b).abs())
+                    .sum();
+                assert!(jump < 0.05, "{step}: {jump}");
+            }
+            last = Some(heard);
+        }
+        // Past the listener on a straight line: loudest abreast of them.
+        let levels: Vec<f32> = (-200..=200)
+            .map(|x| at(&listener(), [x as f64 * 0.25, 0.0, -5.0]).level)
+            .collect();
+        let loudest = levels.iter().copied().fold(0.0, f32::max);
+        assert_eq!(levels[200], loudest);
+        assert!(levels[..=200].windows(2).all(|p| p[0] <= p[1]));
+        assert!(levels[200..].windows(2).all(|p| p[0] >= p[1]));
+    }
+
+    #[test]
+    fn closing_raises_the_pitch_and_parting_lowers_it() {
+        let still = [[0.0; 3]; 2];
+        // 34.3 m/s is a tenth of the speed of sound, over a 0.1 s tick.
+        let closing = [[103.43, 0.0, 0.0], [100.0, 0.0, 0.0]];
+        let parting = [[100.0, 0.0, 0.0], [103.43, 0.0, 0.0]];
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-4, "{a} {b}");
+        near(doppler(still, closing, 0.1, 1.0), 1.0 / 0.9);
+        near(doppler(still, parting, 0.1, 1.0), 1.0 / 1.1);
+        // The listener going towards a still source.
+        near(
+            doppler(
+                [[0.0; 3], [3.43, 0.0, 0.0]],
+                [[100.0, 0.0, 0.0]; 2],
+                0.1,
+                1.0,
+            ),
+            1.1,
+        );
+        // Passing abreast, or going the same way at the same speed.
+        near(
+            doppler(still, [[-1.0, 10.0, 0.0], [1.0, 10.0, 0.0]], 0.1, 1.0),
+            (343.0) / (343.0 + 20.0 * 1.0 / 101.0_f32.sqrt()),
+        );
+        near(
+            doppler(parting, [[110.0, 0.0, 0.0], [113.43, 0.0, 0.0]], 0.1, 1.0),
+            1.0,
+        );
+        // Half the effect, none, and a jump across the level.
+        near(
+            doppler(still, closing, 0.1, 0.5),
+            1.0 + (1.0 / 0.9 - 1.0) * 0.5,
+        );
+        near(doppler(still, closing, 0.1, 0.0), 1.0);
+        near(
+            doppler(still, [[900.0, 0.0, 0.0], [100.0, 0.0, 0.0]], 0.1, 1.0),
+            1.0,
+        );
+        near(doppler(still, closing, 0.0, 1.0), 1.0);
     }
 
     #[test]

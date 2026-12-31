@@ -31,6 +31,8 @@
 "Speakers": "Altavoces"
 "Headphones": "Auriculares"
 "Stereo Panning": "Paneo estéreo"
+"Doppler": "Doppler"
+"How much moving shifts the pitch of positional sounds, higher as they near the view and lower as they leave. 1 is as it would be, 0 is not at all": "Cuánto cambia el movimiento el tono de los sonidos posicionales, más agudo al acercarse a la vista y más grave al alejarse. 1 es como en la realidad, 0 no lo cambia"
 "Positional sources are heard from where they are around the view. Off, both ears hear the same, fading only with distance": "Las fuentes posicionales se oyen desde donde están alrededor de la vista. Desactivado, ambos oídos oyen lo mismo y solo se atenúa con la distancia"
 "Walls Block Sound": "Las paredes bloquean el sonido"
 "Positional sources are heard through doorways and around corners, duller and from where the sound comes in, and only weakly through walls. Off, walls let everything through. A source can be left out on its own": "Las fuentes posicionales se oyen a través de puertas y tras las esquinas, más apagadas y desde donde entra el sonido, y solo débilmente a través de las paredes. Desactivado, las paredes lo dejan pasar todo. Se puede excluir una fuente concreta"

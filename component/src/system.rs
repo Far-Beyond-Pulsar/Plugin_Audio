@@ -43,7 +43,7 @@ use crate::music::Time;
 use crate::recorded::Recording;
 use crate::settings::{AudioConfig, HeardOn};
 use crate::space::{self, Space, Walls, Way};
-use crate::spatial::{distance, placed, zone_level};
+use crate::spatial::{SPEED_OF_SOUND, distance, doppler, placed, zone_level};
 use crate::talk::played::{Talkers, own_voice};
 use crate::thunder::OnItsWay;
 use crate::timeline;
@@ -60,6 +60,10 @@ struct Playing {
     bus: u32,
     way: Way,
     walls: Walls,
+    /// Where a point source was at the last tick, and what its movement and
+    /// the listener's make of its pitch ([`doppler`]).
+    was_at: Option<[f64; 3]>,
+    shift: f32,
 }
 
 /// One session's audio.
@@ -117,6 +121,8 @@ struct AudioSession {
     dice: u64,
     /// [`crate::pace`] of the world at the last tick.
     time_pitch: f32,
+    /// Where the listener was at the last tick.
+    listened_at: Option<[f64; 3]>,
 }
 
 /// When the next beat, bar and end of a section are in the music that began
@@ -159,6 +165,7 @@ impl Playing {
             seconds: ears.seconds,
             parameter: &parameter,
             pitch: finite(sound.pitch, 1.0) * ears.time_pitch,
+            doppler: self.shift,
             priority: finite(sound.priority, 0.0),
             bus: self.bus,
             channel: sound.channel,
@@ -189,8 +196,9 @@ const NO_CLICK: f32 = 0.05;
 const REST_OF_ECHO: f32 = 0.5;
 /// How much louder another sound has to be to have its walls heard instead.
 const MORE_IMPORTANT: f32 = 1.25;
-/// Metres a second.
-const SPEED: f32 = 343.0;
+/// Seconds over which the Doppler shift follows the movement, so uneven ticks
+/// do not make the pitch tremble.
+const DOPPLER_EASE: f32 = 0.1;
 
 /// Where sounds are heard from in a tick.
 struct Ears<'a> {
@@ -275,7 +283,7 @@ impl Ears<'_> {
                                 placed.level = placed.level.min(most);
                                 *thrown = Thrown {
                                     placed,
-                                    late: ((long - way) / SPEED).clamp(0.0, LATEST),
+                                    late: ((long - way) / SPEED_OF_SOUND).clamp(0.0, LATEST),
                                     air: dull,
                                 };
                             }
@@ -418,6 +426,7 @@ impl AudioSession {
             graphs: graph::changes(),
             dice: 0,
             time_pitch: 1.0,
+            listened_at: None,
         }
     }
 
@@ -687,6 +696,8 @@ impl AudioSession {
             sound,
             way: Way::default(),
             walls: Walls::default(),
+            was_at: None,
+            shift: 1.0,
         };
         self.playing.push(playing);
         // As it is heard from its first sample on.
@@ -1023,6 +1034,28 @@ impl AudioSession {
             .filter(move |playing| playing.player == Player::Handle(handle))
     }
 
+    /// What moving does to each point source's pitch, from where it and the
+    /// listener were at the last tick. A source that shares its reading with
+    /// others keeps the pitch they have together ([`cue`]).
+    fn shift(&mut self, listener: Option<&ViewPose>, seconds: f32) {
+        let ears = listener.map(|listener| listener.position);
+        let before = std::mem::replace(&mut self.listened_at, ears);
+        let ease = (seconds / DOPPLER_EASE).min(1.0);
+        for playing in &mut self.playing {
+            let Place::Point { position, .. } = playing.sound.place else {
+                continue;
+            };
+            let was = playing.was_at.replace(position);
+            let to = match (before, ears, was) {
+                (Some(before), Some(now), Some(was)) => {
+                    doppler([before, now], [was, position], seconds, self.config.doppler)
+                }
+                _ => 1.0,
+            };
+            playing.shift += (to - playing.shift) * ease;
+        }
+    }
+
     /// Every playing sound from where its object and the view are now.
     /// Returns the handles whose sounds have ended.
     fn follow(&mut self, world: &World, listener: Option<&ViewPose>, seconds: f32) -> Vec<i64> {
@@ -1046,6 +1079,7 @@ impl AudioSession {
                 *position = position_of(world, instance);
             }
         }
+        self.shift(listener, seconds);
         self.go_on(0..self.playing.len(), listener, seconds);
         let over = self.playing.extract_if(.., |playing| playing.cue.is_over());
         over.filter_map(|playing| match playing.player {
@@ -1350,6 +1384,50 @@ mod tests {
             assert!(game.session.engine.stats().mixed <= 16, "{n}");
         }
         assert!(loops.iter().all(|handle| is_playing(&game.world, *handle)));
+    }
+
+    /// A head that goes towards a sound and then past it hears it from ahead
+    /// and higher, then from behind and lower, and level again at rest.
+    #[test]
+    fn moving_past_a_sound_turns_it_round_and_shifts_its_pitch() {
+        let dir = tempfile::tempdir().unwrap();
+        let asset = tone(dir.path(), "hum.wav", 2.0);
+        let mut game = Game::new();
+        game.listener.position = [0.0, 0.0, 50.0];
+        let at_origin = Place::Point {
+            position: [0.0; 3],
+            min_distance: 1.0,
+            max_distance: 500.0,
+            ignores_walls: true,
+        };
+        let sound = game.play(&asset, 1.0, true, at_origin);
+        until("it is heard", || {
+            game.tick();
+            game.is_heard(sound)
+        });
+        // Once the project's settings have been read.
+        game.session.config.doppler = 1.0;
+        // 34.3 m/s down -Z, a tenth of the speed of sound, a tick at a time.
+        let mut go = |z: f64| {
+            game.listener.position[2] = z;
+            let listener = game.listener;
+            game.session.shift(Some(&listener), 0.1);
+            game.session
+                .go_on(0..game.session.playing.len(), Some(&listener), 0.1);
+            let voice = control(&game.session.playing[0]);
+            (voice.pitch(), voice.placed().to)
+        };
+        go(20.0);
+        let (pitch, to) = go(16.57);
+        assert!((pitch - 1.1).abs() < 1e-3, "nearing: {pitch}");
+        // Ahead of the head, which looks down -Z.
+        assert!(to[2] < -0.99, "{to:?}");
+        go(-16.57);
+        let (pitch, to) = go(-20.0);
+        assert!((pitch - 0.9).abs() < 1e-3, "leaving: {pitch}");
+        assert!(to[2] > 0.99, "{to:?}");
+        let (pitch, _) = go(-20.0);
+        assert!((pitch - 1.0).abs() < 1e-3, "at rest: {pitch}");
     }
 
     #[test]
@@ -1943,7 +2021,10 @@ mod tests {
         let wall = found.iter().find(|wall| wall.placed.to[0] > 0.5).unwrap();
         // It comes from (4, -4), where the sound is seen in the wall.
         let further = 32.0f32.sqrt() - 4.0;
-        assert!((wall.late - further / SPEED).abs() < 1e-4, "{wall:?}");
+        assert!(
+            (wall.late - further / SPEED_OF_SOUND).abs() < 1e-4,
+            "{wall:?}"
+        );
         assert!((wall.placed.to[0] - 0.5f32.sqrt()).abs() < 0.01);
         let straight = control(&game.session.playing[0]).placed().level;
         assert!((0.5..0.75).contains(&(wall.placed.level / straight)));
