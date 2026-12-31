@@ -31,6 +31,8 @@
 "Speakers": "扬声器"
 "Headphones": "耳机"
 "Stereo Panning": "立体声声像"
+"Doppler": "多普勒效应"
+"How much moving shifts the pitch of positional sounds, higher as they near the view and lower as they leave. 1 is as it would be, 0 is not at all": "移动对定位声音音高的影响：靠近视点时升高，远离时降低。1 为与现实一致，0 为无"
 "Positional sources are heard from where they are around the view. Off, both ears hear the same, fading only with distance": "定位声源会从其相对视角的位置传来。关闭时，两耳听到的声音相同，仅随距离减弱"
 "Walls Block Sound": "墙壁阻隔声音"
 "Positional sources are heard through doorways and around corners, duller and from where the sound comes in, and only weakly through walls. Off, walls let everything through. A source can be left out on its own": "定位声源可经门洞和转角传来，声音较闷，方向为声音传入处；穿过墙壁时只能微弱听到。关闭时，墙壁不阻隔任何声音。单个声源可单独排除"
