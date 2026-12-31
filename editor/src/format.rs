@@ -55,7 +55,9 @@ fn format<C: Written>(origin: &'static str) -> AssetFormat {
 fn check<C: Written>(at: &AssetFile, text: &str) -> Result<CheckedAsset, String> {
     // As it is after an undo, too: the tools refuse a text for a field that is
     // not in what is returned.
-    let shared = C::parse(text)?.shared();
+    let shared = C::parse(text)
+        .map_err(|why| with_place(text, why))?
+        .shared();
     let given: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
     if let Some(at) = too_large(&given, &shared, "") {
         return Err(format!("the number at `{at}` is too large"));
@@ -73,6 +75,37 @@ fn check<C: Written>(at: &AssetFile, text: &str) -> Result<CheckedAsset, String>
         text: content.to_text(),
         problems,
     })
+}
+
+/// `why` the text could not be read. Where the parser refuses a number that is
+/// too large, it does not say which field has it.
+fn with_place(text: &str, why: String) -> String {
+    if !why.contains("number out of range") {
+        return why;
+    }
+    let given = serde_json::from_str::<Value>(text).unwrap_or_default();
+    match beyond_f32(&given, "") {
+        Some(at) => format!("the number at `{at}` is too large"),
+        None => why,
+    }
+}
+
+/// Where `given` has the first number that is beyond what an `f32` holds.
+fn beyond_f32(given: &Value, at: &str) -> Option<String> {
+    match given {
+        Value::Number(number) => {
+            let number = number.as_f64()?;
+            (number.abs() > f64::from(f32::MAX)).then(|| at.to_owned())
+        }
+        Value::Object(fields) => fields
+            .iter()
+            .find_map(|(name, field)| beyond_f32(field, &format!("{at}/{}", escaped(name)))),
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(n, item)| beyond_f32(item, &format!("{at}/{n}"))),
+        _ => None,
+    }
 }
 
 /// Where `given` has a number that `held`, which was read from it, has none for:
