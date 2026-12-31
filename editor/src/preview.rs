@@ -156,6 +156,7 @@ impl<C: Audible> Preview<C> {
             seconds,
             parameter: &|name| tried.get(name).cloned(),
             pitch: 1.0,
+            doppler: 1.0,
             priority: 1.0,
             bus: 0,
             channel: 0,
