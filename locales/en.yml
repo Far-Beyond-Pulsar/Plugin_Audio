@@ -31,6 +31,8 @@
 "Speakers": "Speakers"
 "Headphones": "Headphones"
 "Stereo Panning": "Stereo Panning"
+"Doppler": "Doppler"
+"How much moving shifts the pitch of positional sounds, higher as they near the view and lower as they leave. 1 is as it would be, 0 is not at all": "How much moving shifts the pitch of positional sounds, higher as they near the view and lower as they leave. 1 is as it would be, 0 is not at all"
 "Positional sources are heard from where they are around the view. Off, both ears hear the same, fading only with distance": "Positional sources are heard from where they are around the view. Off, both ears hear the same, fading only with distance"
 "Walls Block Sound": "Walls Block Sound"
 "Positional sources are heard through doorways and around corners, duller and from where the sound comes in, and only weakly through walls. Off, walls let everything through. A source can be left out on its own": "Positional sources are heard through doorways and around corners, duller and from where the sound comes in, and only weakly through walls. Off, walls let everything through. A source can be left out on its own"

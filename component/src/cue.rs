@@ -484,6 +484,9 @@ pub struct Playing<'a> {
     /// What the game set, by names in lower case.
     pub parameter: &'a dyn Fn(&str) -> Option<Value>,
     pub pitch: f32,
+    /// What the movement of its source and the listener multiplies the pitch
+    /// by ([`crate::spatial::doppler`]).
+    pub doppler: f32,
     pub priority: f32,
     pub bus: u32,
     pub channel: u32,
@@ -943,7 +946,13 @@ impl Part {
         self.gain = tune.gain;
         self.control.set_priority(playing.priority);
         self.control.set_bus(playing.bus);
-        let (pitch, channel) = (tune.pitch * playing.pitch, playing.channel);
+        // Voices that share a reading of a file have one pitch.
+        let moving = if self.control.company() > 1 {
+            1.0
+        } else {
+            playing.doppler
+        };
+        let (pitch, channel) = (tune.pitch * playing.pitch * moving, playing.channel);
         if (pitch, channel) != (self.pitch, self.channel) {
             (self.pitch, self.channel) = (pitch, channel);
             self.control.set_channel(channel);
@@ -1337,6 +1346,7 @@ pub(crate) mod tests {
                 seconds: TICK as f32 / RATE as f32,
                 parameter: &|name| parameters.get(name).cloned(),
                 pitch: 1.0,
+                doppler: 1.0,
                 priority: 1.0,
                 bus: 0,
                 channel: 0,

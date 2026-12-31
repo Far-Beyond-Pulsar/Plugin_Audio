@@ -31,6 +31,8 @@
 "Speakers": "Lautsprecher"
 "Headphones": "Kopfhörer"
 "Stereo Panning": "Stereo-Panorama"
+"Doppler": "Doppler"
+"How much moving shifts the pitch of positional sounds, higher as they near the view and lower as they leave. 1 is as it would be, 0 is not at all": "Wie stark Bewegung die Tonhöhe räumlicher Klänge verschiebt: höher, wenn sie sich der Ansicht nähern, tiefer, wenn sie sich entfernen. 1 wie in Wirklichkeit, 0 gar nicht"
 "Positional sources are heard from where they are around the view. Off, both ears hear the same, fading only with distance": "Räumliche Quellen sind von dort zu hören, wo sie sich um die Ansicht befinden. Aus: beide Ohren hören dasselbe, nur mit der Entfernung leiser"
 "Walls Block Sound": "Wände dämpfen Klang"
 "Positional sources are heard through doorways and around corners, duller and from where the sound comes in, and only weakly through walls. Off, walls let everything through. A source can be left out on its own": "Räumliche Quellen sind durch Türöffnungen und um Ecken dumpfer und aus der Richtung zu hören, aus der der Klang hereinkommt, durch Wände nur schwach. Aus: Wände lassen alles durch. Eine einzelne Quelle kann ausgenommen werden"

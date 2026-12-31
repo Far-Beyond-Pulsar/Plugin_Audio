@@ -307,6 +307,21 @@ impl MixerPanel {
             let milliseconds = format!("{:.0}", latency.total().as_secs_f64() * 1000.0);
             t!("Audio.Mixer.Latency", milliseconds = milliseconds).to_string()
         }));
+        let row = row
+            .children(device.format().map(|format| {
+                t!(
+                    "Audio.Mixer.Format",
+                    channels = format.channels,
+                    rate = format.rate,
+                    sample = format.sample
+                )
+                .to_string()
+            }))
+            .children(
+                Some(device.underruns())
+                    .filter(|gaps| *gaps > 0)
+                    .map(|gaps| t!("Audio.Mixer.Gaps", count = gaps).to_string()),
+            );
         let test = if device.is_speaker_test() {
             t!("Audio.Mixer.SpeakerTestStop")
         } else {

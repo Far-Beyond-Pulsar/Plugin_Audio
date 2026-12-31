@@ -6,20 +6,22 @@
 //! - Loader threads read short sounds whole ([`Asset`]), several at once,
 //!   and keep them for the next time ([`Sounds`]): a file once, with
 //!   all its channels, whatever plays it.
-//! - The streaming thread decodes long sounds while they play. Those that
-//!   start together from the same place share one reading ([`Feed`]).
+//! - Feeder threads decode long sounds while they play, so a slow read holds
+//!   up only its own file. Those that start together from the same place
+//!   share one reading ([`Feed`]).
 //! - The device thread owns the output. A device that fails or is no longer
 //!   the system's default is replaced under the playing sounds; while there
 //!   is none, time passes for them all the same.
 //!
 //! Every thread is a service in the engine's thread registry. Dropping the
-//! [`AudioEngine`] silences everything and joins them.
+//! [`AudioEngine`] silences everything and joins them, except the feeders,
+//! which a read that hangs would hold.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -130,8 +132,76 @@ fn alike(commands: Vec<PlayCommand>) -> Vec<Vec<PlayCommand>> {
     groups
 }
 
-/// The way to the streaming thread: a file, by its reference, to decode.
-type Streams = Sender<(Asset, StreamFeeder)>;
+/// The threads that decode long files as they play. A read of a slow drive or
+/// a share blocks its thread, so there are several.
+const FEEDERS: usize = 4;
+
+/// A file being decoded as it plays, and when to look at it next.
+struct Feeding {
+    due: Instant,
+    asset: Asset,
+    feeder: StreamFeeder,
+}
+
+/// The files to decode, taken in turn by the feeder threads. One whose read
+/// is slow holds only the thread that reads it; the others go on.
+#[derive(Default)]
+struct Feeders {
+    queue: Mutex<VecDeque<Feeding>>,
+    woken: Condvar,
+    closed: AtomicBool,
+}
+
+impl Feeders {
+    fn add(&self, asset: Asset, feeder: StreamFeeder) {
+        self.put(Feeding {
+            due: Instant::now(),
+            asset,
+            feeder,
+        });
+    }
+
+    fn put(&self, feeding: Feeding) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        lock(&self.queue).push_back(feeding);
+        self.woken.notify_one();
+    }
+
+    /// The next one due, waiting for it. `None` once closed.
+    fn next(&self, ctx: &TaskContext) -> Option<Feeding> {
+        let mut queue = lock(&self.queue);
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            ctx.heartbeat();
+            let now = Instant::now();
+            if let Some(at) = queue.iter().position(|feeding| feeding.due <= now) {
+                return queue.remove(at);
+            }
+            let soonest = queue.iter().map(|feeding| feeding.due - now).min();
+            ctx.set_idle(soonest.is_none());
+            queue = self
+                .woken
+                .wait_timeout(queue, soonest.unwrap_or(IDLE))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            ctx.set_idle(false);
+        }
+    }
+
+    /// Drop the files and let the threads end. One stuck in a read ends when
+    /// the read returns.
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        lock(&self.queue).clear();
+        self.woken.notify_all();
+    }
+}
+
+type Streams = Arc<Feeders>;
 
 /// What is known of a sound file.
 enum Loaded {
@@ -225,12 +295,24 @@ impl Latency {
     }
 }
 
+/// What an open output takes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputFormat {
+    pub channels: usize,
+    /// Frames a second.
+    pub rate: u32,
+    /// The device's samples, as `cpal` names them (`f32`, `i16`).
+    pub sample: String,
+}
+
 /// What the output tells of itself and is told, shared with its thread.
 pub struct OutputMonitor {
     /// Microseconds; `NEVER` while not known.
     mix: AtomicU64,
     device: AtomicU64,
     speaker_test: AtomicBool,
+    underruns: AtomicU64,
+    format: Mutex<Option<OutputFormat>>,
 }
 
 impl Default for OutputMonitor {
@@ -239,6 +321,8 @@ impl Default for OutputMonitor {
             mix: AtomicU64::new(NEVER),
             device: AtomicU64::new(NEVER),
             speaker_test: AtomicBool::new(false),
+            underruns: AtomicU64::new(0),
+            format: Mutex::new(None),
         }
     }
 }
@@ -274,8 +358,29 @@ impl OutputMonitor {
         self.mix.store(micros(mix), Ordering::Relaxed);
     }
 
+    /// Times since the output was first opened that it was given silence or
+    /// ran out of sound, so a gap was heard.
+    pub fn underruns(&self) -> u64 {
+        self.underruns.load(Ordering::Relaxed)
+    }
+
+    fn ran_dry(&self) {
+        self.underruns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// What the open output takes. `None` while there is none, or one that
+    /// places sounds itself and says nothing.
+    pub fn format(&self) -> Option<OutputFormat> {
+        lock(&self.format).clone()
+    }
+
+    fn opened(&self, format: OutputFormat) {
+        *lock(&self.format) = Some(format);
+    }
+
     /// There is no output any more.
     fn forget(&self) {
+        *lock(&self.format) = None;
         self.mix.store(NEVER, Ordering::Relaxed);
         self.device.store(NEVER, Ordering::Relaxed);
     }
@@ -565,7 +670,7 @@ impl AudioEngine {
             files: Mutex::new(Some(files)),
             closing: AtomicBool::new(false),
         });
-        let (streams, new_streams) = channel();
+        let streams = Streams::default();
         let (device, events) = channel();
         let mut engine = Self {
             shared,
@@ -578,12 +683,18 @@ impl AudioEngine {
             let shared = Arc::clone(&engine.shared);
             move |ctx| device_thread(&shared, &events, &failed, ctx)
         });
-        engine.service("Audio streaming", "Pulsar-Audio-Stream", ThreadRole::Io, {
-            move |ctx| stream_thread(&new_streams, ctx)
-        });
+        for n in 1..=FEEDERS {
+            let feeders = engine.streams.clone();
+            let name = format!("Pulsar-Audio-Stream-{n}");
+            engine.feeder(&name, move |ctx| {
+                if let Some(feeders) = feeders {
+                    stream_thread(&feeders, ctx);
+                }
+            });
+        }
         let wanted = Arc::new(Mutex::new(wanted));
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-        for n in 1..=(cores / 4).clamp(1, 4) {
+        for n in 1..=(cores / 4).clamp(2, 4) {
             let shared = Arc::clone(&engine.shared);
             let wanted = Arc::clone(&wanted);
             let streams = engine.streams.clone();
@@ -616,6 +727,13 @@ impl AudioEngine {
             Ok(service) => self.services.push(service),
             Err(error) => tracing::error!("could not start the {thread} thread: {error}"),
         }
+    }
+
+    /// A feeder thread. It is not waited for when the engine closes: a read
+    /// that hangs must not hang who closes it.
+    fn feeder(&mut self, thread: &str, work: impl FnOnce(&TaskContext) + Send + 'static) {
+        self.service("Audio streaming", thread, ThreadRole::Io, work);
+        self.services.pop();
     }
 
     /// Start a sound: now when its file is known, else once it is.
@@ -819,7 +937,9 @@ impl Drop for AudioEngine {
     fn drop(&mut self) {
         self.shared.closing.store(true, Ordering::Release);
         *lock(&self.shared.files) = None;
-        self.streams = None;
+        if let Some(streams) = self.streams.take() {
+            streams.close();
+        }
         let _ = self.device.send(DeviceEvent::Close);
         for service in self.services.drain(..) {
             let _ = service.join();
@@ -855,7 +975,7 @@ fn open_stream(command: &PlayCommand, streams: &Streams) -> Option<Sound> {
     };
     let (reader, feeder) = stream(command.start.looping, move || open(&file));
     // Without its feeder the sound would wait for ever.
-    streams.send((command.asset.clone(), feeder)).ok()?;
+    streams.add(command.asset.clone(), feeder);
     Some(Sound::Stream(reader))
 }
 
@@ -944,38 +1064,20 @@ fn load(asset: &Asset, listening: Listening, offline: bool) -> Result<Loaded, St
     Ok(Loaded::Whole(Arc::new(clip)))
 }
 
-fn stream_thread(new: &Receiver<(Asset, StreamFeeder)>, ctx: &TaskContext) {
-    let mut streams: Vec<(Asset, StreamFeeder)> = Vec::new();
-    let mut busy = false;
-    loop {
-        ctx.heartbeat();
-        // One piece of each in turn, so a slow file holds up the others for
-        // no more than a piece; then wait for the mixer to use some.
-        let wait = match (busy, streams.is_empty()) {
-            (true, _) => Duration::ZERO,
-            (false, false) => STREAM_CHECK,
-            (false, true) => IDLE,
-        };
-        ctx.set_idle(!busy);
-        match new.recv_timeout(wait) {
-            Ok(stream) => streams.push(stream),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
-        }
-        ctx.set_idle(false);
-        busy = false;
-        streams.retain_mut(|(asset, feeder)| match feeder.feed() {
-            Ok(StreamStep::Fed) => {
-                busy = true;
-                true
-            }
-            Ok(StreamStep::Full) => true,
-            Ok(StreamStep::Closed) => false,
+fn stream_thread(feeders: &Feeders, ctx: &TaskContext) {
+    while let Some(mut feeding) = feeders.next(ctx) {
+        // One piece, then on to the next file.
+        match feeding.feeder.feed() {
+            Ok(StreamStep::Fed) => feeding.due = Instant::now(),
+            // Wait for the mixer to use some.
+            Ok(StreamStep::Full) => feeding.due = Instant::now() + STREAM_CHECK,
+            Ok(StreamStep::Closed) => continue,
             Err(error) => {
-                tracing::warn!("audio: '{asset}' stopped: {error}");
-                false
+                tracing::warn!("audio: '{}' stopped: {error}", feeding.asset);
+                continue;
             }
-        });
+        }
+        feeders.put(feeding);
     }
 }
 
@@ -1051,7 +1153,10 @@ impl Player {
         match self.shared.mixer.try_lock() {
             Ok(mut mixer) => self.output.fill(&mut mixer, out),
             Err(TryLockError::Poisoned(mixer)) => self.output.fill(&mut mixer.into_inner(), out),
-            Err(TryLockError::WouldBlock) => out.fill(0.0),
+            Err(TryLockError::WouldBlock) => {
+                self.shared.output.ran_dry();
+                out.fill(0.0);
+            }
         }
         self.identify(out);
     }
@@ -1270,6 +1375,11 @@ fn start_stream(
         .map_err(|error| error.to_string())?;
     shared.hear(|hearing| hearing.speakers = speakers);
     stream.play().map_err(|error| error.to_string())?;
+    shared.output.opened(OutputFormat {
+        channels,
+        rate: config.sample_rate(),
+        sample: config.sample_format().to_string(),
+    });
     Ok(stream)
 }
 
@@ -1400,6 +1510,7 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
         player.set_order(order);
     }
     let mut mixed = vec![0.0f32; CONVERT / channels * channels];
+    let shared = Arc::clone(shared);
     device.build_output_stream(
         config,
         move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
@@ -1415,6 +1526,9 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
             }
         },
         move |error| {
+            if error.kind() == cpal::ErrorKind::Xrun {
+                shared.output.ran_dry();
+            }
             if crate::microphones::is_over(&error) {
                 let _ = failed.send(DeviceEvent::Failed(error.to_string()));
             }
@@ -1589,15 +1703,27 @@ pub(crate) mod tests {
         channels: u32,
         sample: impl Fn(u32, u32) -> f32,
     ) -> String {
-        let frames = (seconds * RATE as f32) as u32;
+        file_at(dir, name, RATE, seconds, channels, sample)
+    }
+
+    /// [`file`] at `rate` frames a second.
+    pub(crate) fn file_at(
+        dir: &Path,
+        name: &str,
+        rate: u32,
+        seconds: f32,
+        channels: u32,
+        sample: impl Fn(u32, u32) -> f32,
+    ) -> String {
+        let frames = (seconds * rate as f32) as u32;
         let bytes = frames * channels * 2;
         let mut file = b"RIFF".to_vec();
         file.extend((36 + bytes).to_le_bytes());
         file.extend(b"WAVEfmt ");
         file.extend(16u32.to_le_bytes());
         file.extend([1, 0, channels as u8, 0]);
-        file.extend(RATE.to_le_bytes());
-        file.extend((RATE * channels * 2).to_le_bytes());
+        file.extend(rate.to_le_bytes());
+        file.extend((rate * channels * 2).to_le_bytes());
         file.extend([channels as u8 * 2, 0, 16, 0]);
         file.extend(b"data");
         file.extend(bytes.to_le_bytes());
@@ -1890,6 +2016,183 @@ pub(crate) mod tests {
             Channels::wanted(SpeakerSetup::Automatic, false, true),
             Channels::Most
         );
+    }
+
+    /// The left ear's samples of `frames` blocks of the mix, from when the
+    /// sound has been heard for `skip` of them.
+    fn left_ear(
+        engine: &AudioEngine,
+        voice: &VoiceControl,
+        skip: usize,
+        frames: usize,
+    ) -> Vec<f32> {
+        let mut out = [[0.0; 2]; BLOCK];
+        until("the sound is heard", || {
+            engine.render(&mut out);
+            voice.is_mixed()
+        });
+        for _ in 0..skip {
+            engine.render(&mut out);
+        }
+        let mut heard = Vec::new();
+        while heard.len() < frames {
+            engine.render(&mut out);
+            heard.extend(out.iter().map(|frame| frame[0]));
+        }
+        heard
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+    }
+
+    /// The frequency of a tone, from how often it crosses upwards through
+    /// zero at `rate` samples a second.
+    fn frequency(samples: &[f32], rate: u32) -> f32 {
+        let crossings: Vec<f32> = samples
+            .windows(2)
+            .enumerate()
+            .filter(|(_, pair)| pair[0] < 0.0 && pair[1] >= 0.0)
+            .map(|(at, pair)| at as f32 + pair[0] / (pair[0] - pair[1]))
+            .collect();
+        let span = crossings.last().unwrap() - crossings.first().unwrap();
+        (crossings.len() - 1) as f32 * rate as f32 / span
+    }
+
+    /// A tone of `hertz` at half scale, recorded at `rate`.
+    fn sine(dir: &Path, name: &str, rate: u32, hertz: f32, channels: u32) -> String {
+        file_at(dir, name, rate, 4.0, channels, |_, frame| {
+            (frame as f32 * hertz / rate as f32 * std::f32::consts::TAU).sin() * 0.5
+        })
+    }
+
+    #[test]
+    fn a_file_at_another_rate_sounds_at_its_own_pitch_and_loudness() {
+        let dir = tempfile::tempdir().unwrap();
+        let heard = |name: &str, rate: u32, channels: u32| {
+            let asset = sine(dir.path(), name, rate, 1_000.0, channels);
+            let engine = AudioEngine::start(Listening::Caller);
+            let voice = play(&engine, &asset, true);
+            left_ear(&engine, &voice, 40, RATE as usize)
+        };
+        let reference = heard("at48.wav", RATE, 1);
+        for (name, rate, channels) in [
+            ("at22.wav", 22_050, 1),
+            ("at44.wav", 44_100, 1),
+            ("at96.wav", 96_000, 1),
+            ("two.wav", 44_100, 2),
+        ] {
+            let heard = heard(name, rate, channels);
+            let hertz = frequency(&heard, RATE);
+            assert!((hertz - 1_000.0).abs() < 1.0, "{name}: {hertz} Hz");
+            let ratio = rms(&heard) / rms(&reference);
+            // How loud a stereo file is played is the pan's to say.
+            assert!(
+                channels == 2 || (ratio - 1.0).abs() < 0.02,
+                "{name}: {ratio}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_device_at_another_rate_is_given_the_same_tone() {
+        let dir = tempfile::tempdir().unwrap();
+        let asset = sine(dir.path(), "tone.wav", RATE, 1_000.0, 1);
+        for rate in [44_100, 96_000] {
+            let engine = AudioEngine::start(Listening::Caller);
+            let voice = play(&engine, &asset, true);
+            until("it is heard", || {
+                engine.render(&mut [[0.0; 2]; BLOCK]);
+                voice.is_mixed()
+            });
+            let mut player = Player::new(&engine.shared, rate, 2);
+            let mut out = vec![0.0f32; rate as usize * 2];
+            player.fill(&mut out);
+            let left: Vec<f32> = out[rate as usize..].iter().step_by(2).copied().collect();
+            let hertz = frequency(&left, rate);
+            assert!((hertz - 1_000.0).abs() < 1.0, "{rate}: {hertz} Hz");
+        }
+    }
+
+    #[test]
+    fn half_the_volume_is_half_the_signal_and_many_loud_sounds_stay_in_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let asset = sine(dir.path(), "tone.wav", RATE, 440.0, 1);
+        let at = |volume: f32| {
+            let engine = AudioEngine::start(Listening::Caller);
+            let voice = VoiceControl::new(Placed::centred(volume), 1.0, 1.0);
+            engine.play(PlayCommand {
+                asset: asset.as_str().into(),
+                control: Arc::clone(&voice),
+                start: Start {
+                    looping: true,
+                    ..Start::default()
+                },
+                after: None,
+            });
+            rms(&left_ear(&engine, &voice, 40, RATE as usize / 2))
+        };
+        let ratio = at(0.25) / at(0.5);
+        assert!((ratio - 0.5).abs() < 0.01, "{ratio}");
+
+        let engine = AudioEngine::start(Listening::Caller);
+        let voices: Vec<_> = (0..32).map(|_| play(&engine, &asset, true)).collect();
+        for voice in &voices {
+            voice.place(Placed::centred(1.0));
+        }
+        let heard = left_ear(&engine, &voices[31], 40, RATE as usize);
+        let most = heard.iter().fold(0.0f32, |most, s| most.max(s.abs()));
+        assert!(most.is_finite() && most <= 1.0, "{most}");
+        assert!(rms(&heard) > 0.3, "the limiter does not silence them");
+    }
+
+    #[test]
+    fn a_slow_read_holds_up_only_its_own_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = tone(dir.path(), "long.wav", 30.0);
+        let engine = AudioEngine::start(Listening::Caller);
+        // A file whose open never returns while the test runs, as on a share
+        // that stopped answering.
+        let (release, held) = channel::<()>();
+        let held = Mutex::new(held);
+        let entered = Arc::new(AtomicBool::new(false));
+        let inside = Arc::clone(&entered);
+        let (_reader, feeder) = stream(false, move || {
+            inside.store(true, Ordering::Release);
+            let _ = lock(&held).recv_timeout(Duration::from_secs(20));
+            Err("given up".to_owned())
+        });
+        let feeders = engine.streams.clone().unwrap();
+        feeders.add("stuck.wav".into(), feeder);
+        until("a feeder is stuck in the read", || {
+            entered.load(Ordering::Acquire)
+        });
+        let music = play(&engine, &long, false);
+        let mut out = [[0.0; 2]; BLOCK];
+        until("the other long sound plays", || {
+            engine.render(&mut out);
+            music.is_mixed()
+        });
+        let closing = Instant::now();
+        drop(engine);
+        assert!(
+            closing.elapsed() < Duration::from_secs(10),
+            "closing does not wait for the read"
+        );
+        drop(release);
+    }
+
+    #[test]
+    fn a_callback_that_finds_the_mix_busy_is_counted_as_a_gap() {
+        let engine = AudioEngine::start(Listening::Caller);
+        let mut player = Player::new(&engine.shared, RATE, 2);
+        let mut out = vec![0.0f32; 512];
+        player.fill(&mut out);
+        assert_eq!(engine.output().underruns(), 0);
+        let held = lock(&engine.shared.mixer);
+        player.fill(&mut out);
+        drop(held);
+        assert_eq!(engine.output().underruns(), 1);
     }
 
     fn whole(frames: usize) -> Loaded {
