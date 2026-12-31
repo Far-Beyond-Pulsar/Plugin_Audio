@@ -185,6 +185,32 @@ mod tests {
         assert!((from([4.0, 0.0, 0.0]).level - level).abs() < 1e-5);
     }
 
+    /// Numbers of a level are `f64`, and a listener far from its middle hears
+    /// what they would hear there: on the other side of a planet, or of the way
+    /// to its moon.
+    #[test]
+    fn a_sound_far_from_the_middle_of_the_level_is_heard_the_same() {
+        let config = AudioConfig::default();
+        for far in [6_371_000.0, -384_400_000.0] {
+            let middle = [far, 0.5 * far, -far];
+            for source in [[4.0, 0.25, -1.0], [-0.25, 0.0, 0.0], [0.001, 30.0, 7.0]] {
+                let moved = |at: [f64; 3]| [0, 1, 2].map(|axis| at[axis] + middle[axis]);
+                let there = ViewPose {
+                    position: moved(listener().position),
+                    ..listener()
+                };
+                let near = placed(Some(&listener()), source, 0.8, 1.0, 50.0, &config);
+                let heard = placed(Some(&there), moved(source), 0.8, 1.0, 50.0, &config);
+                let sides = heard.to.iter().zip(near.to);
+                let off: f32 = sides.map(|(a, b)| (a - b).abs()).sum();
+                assert!(
+                    off < 1e-5 && (heard.level - near.level).abs() < 1e-5,
+                    "{source:?} at {far}: {heard:?}, not {near:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_tilted_head_hears_what_is_beside_it_from_above() {
         let tilted = ViewPose {
