@@ -1430,6 +1430,80 @@ mod tests {
         assert!((pitch - 1.0).abs() < 1e-3, "at rest: {pitch}");
     }
 
+    /// A source and the head aboard one moving, turning thing (a ship, or a
+    /// planet far from the level's middle) are heard as if it stood still:
+    /// from the same side, as loud, and at its own pitch.
+    #[test]
+    fn aboard_a_moving_parent_a_source_is_heard_as_at_rest() {
+        use pulsar_scene_model::components::{Parent, Transform, TransformValue};
+        use pulsar_scene_model::hierarchy_transform::world_matrix_of;
+
+        let dir = tempfile::tempdir().unwrap();
+        let asset = tone(dir.path(), "hum.wav", 2.0);
+        // Metres the parent goes in a tick of 0.1 s: a ship, then an orbit.
+        for (stride, far) in [(10.0, 1.0e3), (3_000.0, 1.5e11)] {
+            let mut game = Game::new();
+            let parent = game.world.spawn();
+            let source = game.world.spawn();
+            let head = game.world.spawn();
+            let at = |position: [f64; 3], yaw| {
+                Transform::new(TransformValue {
+                    position,
+                    rotation: [0.0, yaw, 0.0],
+                    ..TransformValue::default()
+                })
+            };
+            game.world.insert(parent, at([far, 0.0, 0.0], 0.0));
+            for (child, offset) in [(source, [4.0, 1.0, -3.0]), (head, [0.0; 3])] {
+                game.world.insert(child, Parent(parent));
+                game.world.insert(child, at(offset, 0.0));
+            }
+            let aboard = |world: &World| {
+                let matrix = world_matrix_of(world, head).unwrap();
+                let axis = |v| matrix.transform_vector3(v).as_vec3().to_array();
+                ViewPose {
+                    position: matrix.w_axis.truncate().to_array(),
+                    forward: axis(glam::DVec3::NEG_Z),
+                    up: axis(glam::DVec3::Y),
+                }
+            };
+            game.listener = aboard(&game.world);
+            game.source(
+                source,
+                AudioSourceComponent {
+                    sound_asset: crate::component::SoundAssetPath(asset.clone()),
+                    ignores_walls: true,
+                    ..AudioSourceComponent::default()
+                },
+            );
+            until("it is heard", || {
+                game.tick();
+                game.session.playing.iter().any(is_mixed)
+            });
+            // Once the project's settings have been read.
+            game.session.config.doppler = 1.0;
+
+            let mut at_rest = None;
+            for step in 0..20 {
+                let gone = far + stride * f64::from(step);
+                game.world.insert(parent, at([gone, 0.0, 0.0], step as f32));
+                let listener = aboard(&game.world);
+                game.session.follow(&game.world, Some(&listener), 0.1);
+                let voice = control(&game.session.playing[0]);
+                let (level, to) = (voice.placed().level, voice.placed().to);
+                let (rest_level, rest_to) = *at_rest.get_or_insert((level, to));
+                assert!(
+                    (level - rest_level).abs() < 1e-3,
+                    "{stride} {step}: {level}"
+                );
+                let off: f32 = to.iter().zip(rest_to).map(|(a, b)| (a - b).abs()).sum();
+                assert!(off < 1e-3, "{stride} {step}: {to:?}, not {rest_to:?}");
+                let pitch = voice.pitch();
+                assert!((pitch - 1.0).abs() < 1e-3, "{stride} {step}: {pitch}");
+            }
+        }
+    }
+
     #[test]
     fn a_driven_voice_loops_follows_its_numbers_and_ends() {
         let dir = tempfile::tempdir().unwrap();
