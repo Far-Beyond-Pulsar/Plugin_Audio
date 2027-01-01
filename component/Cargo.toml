@@ -135,6 +135,7 @@ objc2-core-audio = { workspace = true, optional = true, features = ["std", "Audi
 objc2-core-audio-types = { workspace = true, optional = true, features = ["std", "CoreAudioBaseTypes"] }
 
 [dev-dependencies]
+pulsar_fuzz = { workspace = true }
 # A level's walls, given as a plugin gives them.
 inventory = { workspace = true }
 tempfile = { workspace = true }
