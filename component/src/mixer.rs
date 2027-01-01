@@ -303,6 +303,9 @@ impl Default for MixerFile {
     }
 }
 
+/// The most buses a mixer file holds.
+const MOST_BUSES: usize = 256;
+
 /// Whether two names are the same bus's or mix's.
 pub fn same(a: &str, b: &str) -> bool {
     a.trim().to_lowercase() == b.trim().to_lowercase()
@@ -316,6 +319,11 @@ impl MixerFile {
                 "it is from a newer version of the engine ({}, this one reads {VERSION})",
                 file.version
             ));
+        }
+        // A bus looks its parent up by name, level by level, so a very long
+        // file of them would hold the loader for hours.
+        if file.buses.len() > MOST_BUSES {
+            return Err(format!("it has more than {MOST_BUSES} buses"));
         }
         Ok(file)
     }
@@ -566,6 +574,14 @@ fn with_saved_volumes(saved: &toml::Table) -> MixerFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mixer_of_thousands_of_buses_is_refused() {
+        let buses: Vec<_> = (0..5000).map(|n| format!("{{\"name\":\"{n}\"}}")).collect();
+        let text = format!("{{\"version\":{VERSION},\"buses\":[{}]}}", buses.join(","));
+        let refused = MixerFile::parse(&text).unwrap_err();
+        assert!(refused.contains("buses"), "{refused}");
+    }
 
     fn names(file: &MixerFile) -> Vec<(String, usize)> {
         file.in_order()
