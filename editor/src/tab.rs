@@ -246,6 +246,16 @@ macro_rules! tab {
                     .is_changed()
             }
 
+            fn can_save_tab(&self, cx: &gpui::App) -> bool {
+                let document = $crate::tab::Editor::tab(self).document.read(cx);
+                document.can_edit()
+            }
+
+            fn save_tab(&mut self, _: &mut gpui::Window, cx: &mut gpui::App) -> ui::dock::SaveTab {
+                let document = $crate::tab::Editor::tab(self).document.clone();
+                document.update(cx, |document, cx| document.save_then(cx))
+            }
+
             fn panel_file_path(&self, cx: &gpui::App) -> Option<std::path::PathBuf> {
                 let document = $crate::tab::Editor::tab(self).document.read(cx);
                 document.path().map(std::path::PathBuf::from)

@@ -14,7 +14,7 @@ use plugin_editor_api::{Redo, Undo};
 use quasar_audio::{Loudness, RATE, Reading, SpscConsumer};
 use rust_i18n::t;
 use ui::button::{Button, ButtonVariants as _};
-use ui::confirm::ConfirmHost;
+use ui::confirm::{ConfirmHost, Confirmation};
 use ui::dock::{Panel, PanelEvent};
 use ui::tab::{Tab as TabButton, TabBar};
 use ui::{ActiveTheme as _, IconName, Sizable as _, StyledExt as _, TitleBar, h_flex, v_flex};
@@ -161,6 +161,50 @@ impl MixerPanel {
             confirm: ConfirmHost::new(cx),
             _follow: follow,
         }
+    }
+
+    /// Make closing the Audio Mixer window ask while the mixer has unsaved
+    /// changes, and let the editor's quit offer to save them.
+    pub(super) fn guard_window(panel: &Entity<Self>, window: &mut Window, cx: &mut App) {
+        let (reported, saving) = (panel.downgrade(), panel.downgrade());
+        ui_common::close_hooks::report_savable(
+            window,
+            move |cx| {
+                let document = reported.upgrade()?.read(cx).document.read(cx);
+                (document.can_edit() && document.is_changed())
+                    .then(|| t!("Audio.Mixer.Tool").to_string().into())
+            },
+            move |_, cx| {
+                saving
+                    .update(cx, |this, cx| {
+                        this.document
+                            .update(cx, |document, cx| document.save_then(cx))
+                    })
+                    .unwrap_or_else(|_| Task::ready(Err("the window is gone".to_owned())))
+            },
+            cx,
+        );
+        // The platform's close. The title bar's button asks in `render`.
+        let guarded = panel.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            guarded
+                .update(cx, |this, cx| this.may_close(window, cx))
+                .unwrap_or(true)
+        });
+    }
+
+    /// Whether the window may close now; with unsaved changes it asks first.
+    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.document.read(cx).is_changed() {
+            return true;
+        }
+        let what = Confirmation::discard_unsaved(&[t!("Audio.Mixer.Tool").to_string().into()]);
+        self.confirm.ask(what, window, cx, |this, window, cx| {
+            this.document.update(cx, |document, cx| document.revert(cx));
+            ui_common::close_hooks::close_window_now(window, cx);
+        });
+        cx.notify();
+        false
     }
 
     /// Bring the meters to what plays. `false` when nothing does.
@@ -489,6 +533,15 @@ impl Panel for MixerPanel {
         self.document.read(cx).is_changed()
     }
 
+    fn can_save_tab(&self, cx: &App) -> bool {
+        self.document.read(cx).can_edit()
+    }
+
+    fn save_tab(&mut self, _: &mut Window, cx: &mut App) -> ui::dock::SaveTab {
+        self.document
+            .update(cx, |document, cx| document.save_then(cx))
+    }
+
     fn panel_file_path(&self, cx: &App) -> Option<PathBuf> {
         self.document.read(cx).path().map(PathBuf::from)
     }
@@ -498,9 +551,17 @@ impl Render for MixerPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let buses = self.document.read(cx).content().buses.len();
         self.bus = self.bus.min(buses.saturating_sub(1));
+        let this = cx.weak_entity();
         let title = self.is_window.then(|| {
             let text = t!("Audio.Mixer.Tool").to_string();
-            TitleBar::new().child(div().child(text))
+            TitleBar::new()
+                .on_close_window(move |_, window, cx| {
+                    let may = this.update(cx, |this, cx| this.may_close(window, cx));
+                    if may.unwrap_or(true) {
+                        ui_common::close_hooks::close_window_now(window, cx);
+                    }
+                })
+                .child(div().child(text))
         });
         let (toolbar, banner) = (self.toolbar(cx).into_any_element(), self.banner(cx));
         let strips = self.strips(window, cx).into_any_element();
