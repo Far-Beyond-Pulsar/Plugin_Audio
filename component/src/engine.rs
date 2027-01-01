@@ -1047,7 +1047,24 @@ pub fn open(asset: &str) -> Result<SoundReader, String> {
     let named = |error: String| format!("'{}': {error}", path.display());
     let file = engine_fs::virtual_fs::open_read(&path).map_err(|e| named(e.to_string()))?;
     let extension = path.extension().and_then(|extension| extension.to_str());
-    SoundReader::open(file, extension).map_err(named)
+    let reader = unpanicked(|| SoundReader::open(file, extension)).map_err(named)?;
+    // Bringing a sound to the mixer's rate takes memory by how far off its own is.
+    let rate = reader.info().file_rate;
+    if !RATES.contains(&rate) {
+        return Err(named(format!("a sample rate of {rate} Hz is not played")));
+    }
+    Ok(reader)
+}
+
+/// The sample rates a file may name.
+const RATES: std::ops::RangeInclusive<u32> = 1_000..=768_000;
+
+/// What `read` says of a sound file. A damaged one can break a decoder's
+/// arithmetic, which panics in a debug build: that is an error of the file, too,
+/// and the thread goes on.
+fn unpanicked<T>(read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+        .unwrap_or_else(|_| Err("the file is damaged".to_owned()))
 }
 
 /// A stream of the file `command` names, decoded from now on.
@@ -1146,16 +1163,14 @@ fn load(asset: &Asset, listening: Listening, offline: bool) -> Result<Loaded, St
     if !offline && info.seconds().is_none_or(|seconds| seconds > WHOLE_SECONDS) {
         return Ok(Loaded::Long(info.channels, info.frames));
     }
-    let clip = reader
-        .read_all()
-        .map_err(|error| format!("'{asset}': {error}"))?;
+    let clip = unpanicked(|| reader.read_all()).map_err(|error| format!("'{asset}': {error}"))?;
     Ok(Loaded::Whole(Arc::new(clip)))
 }
 
 fn stream_thread(feeders: &Feeders, ctx: &TaskContext) {
     while let Some(mut feeding) = feeders.next(ctx) {
         // One piece, then on to the next file.
-        match feeding.feeder.feed() {
+        match unpanicked(|| feeding.feeder.feed()) {
             Ok(StreamStep::Fed) => feeding.due = Instant::now(),
             // Wait for the mixer to use some.
             Ok(StreamStep::Full) => feeding.due = Instant::now() + STREAM_CHECK,
@@ -1791,6 +1806,21 @@ pub(crate) mod tests {
     use quasar_audio::Placed;
 
     use super::*;
+
+    /// A rate no sound has would take gigabytes to bring to the mixer's, and a
+    /// damaged MP3 breaks its reader's arithmetic. Both are errors of the file.
+    #[test]
+    fn damaged_sound_files_are_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow = file_at(dir.path(), "slow.wav", 1, 10.0, 1, |_, _| 0.0);
+        assert!(open(&slow).is_err_and(|error| error.contains("sample rate")));
+
+        let broken = dir.path().join("broken.mp3");
+        std::fs::write(&broken, include_bytes!("fixtures/broken.mp3")).unwrap();
+        let _ = open(broken.to_str().unwrap()).and_then(|reader| {
+            unpanicked(|| reader.read_all()).map(drop)
+        });
+    }
 
     /// A 16-bit mono WAV file of a steady tone.
     pub(crate) fn tone(dir: &Path, name: &str, seconds: f32) -> String {
