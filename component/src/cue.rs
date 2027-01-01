@@ -192,7 +192,16 @@ pub struct Graph {
     round: usize,
     tune: Tune,
     files: Vec<Asset>,
+    /// How many nodes are being made, each for the one before it.
+    deep: usize,
 }
+
+/// The longest chain of nodes that is made. What lies further is silent.
+const MOST_DEEP: usize = 256;
+
+/// The most steps one cue starts in one go. Nodes that share their inputs can
+/// ask for more than any memory holds.
+const MOST_STEPS_AT_ONCE: usize = 1024;
 
 impl Graph {
     /// What is wrong with it ([`check`]) is silent.
@@ -204,6 +213,7 @@ impl Graph {
             round: 0,
             tune: Tune::of(graph.output.volume, 0.0),
             files: graph.files().into_iter().map(Asset::from).collect(),
+            deep: 0,
         };
         made.root = made.add(graph, &graph.output.from, &mut HashMap::new());
         made.round = made.steps.len();
@@ -244,8 +254,14 @@ impl Graph {
             return *step;
         }
         let node = graph.nodes.get(id)?;
+        if self.deep >= MOST_DEEP {
+            return None;
+        }
         made.insert(id, None);
-        let does = self.does(graph, &node.kind, made)?;
+        self.deep += 1;
+        let does = self.does(graph, &node.kind, made);
+        self.deep -= 1;
+        let does = does?;
         let step = Some(self.push(id.to_owned(), does));
         made.insert(id, step);
         step
@@ -553,6 +569,8 @@ struct Stage<'a, 'p> {
     commands: &'a mut Vec<PlayCommand>,
     fade_in: f32,
     stops: bool,
+    /// How many more steps may start ([`MOST_STEPS_AT_ONCE`]).
+    left: usize,
 }
 
 impl Cue {
@@ -766,6 +784,7 @@ impl Cue {
                     commands: &mut commands,
                     fade_in: if is_new { self.fade_in } else { 0.0 },
                     stops: self.stops,
+                    left: MOST_STEPS_AT_ONCE,
                 };
                 let tune = graph.tune;
                 if is_new {
@@ -1021,6 +1040,7 @@ impl Stage<'_, '_> {
     /// nothing to hear of it.
     fn begin(&mut self, step: Of, due: Due, tune: Tune) -> Option<Act> {
         let at = step?;
+        self.left = self.left.checked_sub(1)?;
         let graph = self.graph;
         let step = &graph.steps[at];
         match &step.does {
@@ -1641,6 +1661,39 @@ pub(crate) mod tests {
     }
 
     /// An empty file, or a full mixer: the threads have other things to do.
+    #[test]
+    fn a_graph_that_doubles_at_every_node_starts_a_bounded_number_of_sounds() {
+        let mut player = Player::new();
+        let mut nodes = serde_json::Map::new();
+        for at in 0..60 {
+            let next = json!({"from": format!("n{}", at + 1)});
+            let node = json!({"kind": "layers", "branches": [next, next]});
+            nodes.insert(format!("n{at}"), node);
+        }
+        let file = steady(player.dir.path(), "a", 1.0);
+        nodes.insert("n60".into(), json!({"kind": "file", "file": file}));
+        let graph = json!({"output": {"from": "n0"}, "nodes": nodes});
+        let graph = Graph::new(&SoundGraph::parse(&graph.to_string()).unwrap());
+        until("its file is read", || {
+            graph.files().iter().all(|file| player.engine.is_ready(file))
+        });
+        let mut cue = Cue::of(Arc::new(graph));
+        player.tell(&mut cue);
+        assert!(player.starting.len() <= MOST_STEPS_AT_ONCE);
+    }
+
+    #[test]
+    fn a_chain_of_any_length_does_not_use_up_the_stack() {
+        let mut nodes = serde_json::Map::new();
+        for at in 0..100_000 {
+            let from = format!("n{}", at + 1);
+            let node = json!({"kind": "delay", "from": from, "seconds": [0.0, 0.0]});
+            nodes.insert(format!("n{at}"), node);
+        }
+        let graph = json!({"output": {"from": "n0"}, "nodes": nodes});
+        Graph::new(&SoundGraph::parse(&graph.to_string()).unwrap());
+    }
+
     #[test]
     fn what_cannot_be_played_is_not_tried_again_all_the_time() {
         let mut player = Player::new();
