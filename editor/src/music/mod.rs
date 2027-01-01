@@ -73,6 +73,16 @@ impl MadeOfFiles for Music {
     fn move_files(&mut self, to: fn(&str) -> String) {
         self.move_files(to);
     }
+
+    fn parse_text(text: &str) -> Result<Self, String> {
+        Self::parse(text)
+    }
+
+    fn builder() -> &'static pulsar_nebula::Builder {
+        static BUILDER: pulsar_nebula::Builder =
+            crate::cook::builder::<Music>(env!("CARGO_PKG_NAME"), crate::cook::MUSIC_BUILDER);
+        &BUILDER
+    }
 }
 
 impl Parametric for Music {
