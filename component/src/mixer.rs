@@ -308,6 +308,9 @@ pub fn same(a: &str, b: &str) -> bool {
     a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
+/// The most buses of a mixer.
+const MOST_BUSES: usize = 256;
+
 impl MixerFile {
     pub fn parse(text: &str) -> Result<Self, String> {
         let file: Self = serde_json::from_str(text).map_err(|error| error.to_string())?;
@@ -316,6 +319,10 @@ impl MixerFile {
                 "it is from a newer version of the engine ({}, this one reads {VERSION})",
                 file.version
             ));
+        }
+        // Ordering them looks at every pair, and a desk has a few dozen.
+        if file.buses.len() > MOST_BUSES {
+            return Err(format!("it has more than {MOST_BUSES} buses"));
         }
         Ok(file)
     }
@@ -580,6 +587,16 @@ mod tests {
             into: into.into(),
             ..BusFile::default()
         }
+    }
+
+    #[test]
+    fn a_mixer_with_buses_without_end_is_refused() {
+        let buses: Vec<_> = (0..20_000)
+            .map(|n| format!(r#"{{"name":"b{n}","into":"b{}"}}"#, n.max(1) - 1))
+            .collect();
+        let text = format!(r#"{{"version":{VERSION},"buses":[{}]}}"#, buses.join(","));
+        let why = MixerFile::parse(&text).err().expect("refused");
+        assert!(why.contains("more than"), "{why}");
     }
 
     #[test]

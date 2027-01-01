@@ -1675,7 +1675,10 @@ pub(crate) mod tests {
         let graph = json!({"output": {"from": "n0"}, "nodes": nodes});
         let graph = Graph::new(&SoundGraph::parse(&graph.to_string()).unwrap());
         until("its file is read", || {
-            graph.files().iter().all(|file| player.engine.is_ready(file))
+            graph
+                .files()
+                .iter()
+                .all(|file| player.engine.is_ready(file))
         });
         let mut cue = Cue::of(Arc::new(graph));
         player.tell(&mut cue);
