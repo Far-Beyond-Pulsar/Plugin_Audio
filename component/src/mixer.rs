@@ -590,6 +590,18 @@ mod tests {
     }
 
     #[test]
+    fn damaged_copies_of_a_mix_file_never_crash_the_reader() {
+        let valid = of_a_project_without_one().to_text().into_bytes();
+        let mut damaged = pulsar_fuzz::json(&valid);
+        damaged.extend(pulsar_fuzz::bytes(&valid, 200));
+        pulsar_fuzz::survives(&damaged, |file| {
+            if let Ok(mix) = MixerFile::parse(&String::from_utf8_lossy(file)) {
+                let _ = mix.to_text();
+            }
+        });
+    }
+
+    #[test]
     fn a_mixer_with_buses_without_end_is_refused() {
         let buses: Vec<_> = (0..20_000)
             .map(|n| format!(r#"{{"name":"b{n}","into":"b{}"}}"#, n.max(1) - 1))

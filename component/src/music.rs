@@ -527,6 +527,30 @@ mod tests {
     }
 
     #[test]
+    fn damaged_copies_of_a_piece_never_crash_the_reader() {
+        let valid = serde_json::to_vec(&json!({
+            "version": 1, "tempo": 96.0, "beats": 3, "start": "Calm",
+            "parameters": [{"name": "Danger", "value": 0.0, "range": [0.0, 1.0]}],
+            "rules": [{"from": "Calm", "on": "end", "every": 1, "through": "Calm"}],
+            "sections": [{
+                "name": "Calm", "bars": 8, "pickup": 0.5, "tail": 1.0, "times": 0,
+                "then": {"section": "Calm"},
+                "layers": [{"name": "Drums", "files": ["a.ogg"],
+                            "when": {"by": "Danger", "within": [0.25, 1.0]}}],
+            }],
+        }))
+        .unwrap();
+        assert!(Music::parse(std::str::from_utf8(&valid).unwrap()).is_ok());
+        let mut damaged = pulsar_fuzz::json(&valid);
+        damaged.extend(pulsar_fuzz::bytes(&valid, 200));
+        pulsar_fuzz::survives(&damaged, |file| {
+            if let Ok(piece) = Music::parse(&String::from_utf8_lossy(file)) {
+                let _ = (check(&piece), piece.to_text());
+            }
+        });
+    }
+
+    #[test]
     fn a_piece_is_kept_as_it_was_written() {
         let piece = json!({
             "version": 1, "tempo": 96.0, "beats": 3, "volume": -3.0, "start": "Intro",

@@ -568,6 +568,29 @@ mod tests {
     }
 
     #[test]
+    fn damaged_copies_of_a_sound_graph_never_crash_the_reader() {
+        let valid = serde_json::to_vec(&json!({
+            "version": 1,
+            "parameters": [{"name": "Speed", "value": 2.0, "range": [0.0, 10.0], "smooth": 0.5}],
+            "output": {"from": "pick", "volume": -3.0},
+            "nodes": {
+                "pick": {"kind": "switch", "by": "Speed",
+                         "branches": [{"from": "wood", "is": "a"}], "otherwise": "wood"},
+                "wood": {"kind": "recording", "recording": "step_wood", "pitch": -2.0},
+            },
+        }))
+        .unwrap();
+        assert!(SoundGraph::parse(std::str::from_utf8(&valid).unwrap()).is_ok());
+        let mut damaged = pulsar_fuzz::json(&valid);
+        damaged.extend(pulsar_fuzz::bytes(&valid, 200));
+        pulsar_fuzz::survives(&damaged, |file| {
+            if let Ok(graph) = SoundGraph::parse(&String::from_utf8_lossy(file)) {
+                let _ = (check(&graph), graph.to_text());
+            }
+        });
+    }
+
+    #[test]
     fn a_graph_is_kept_as_it_was_written() {
         let steps = json!({
             "version": 1,
