@@ -53,6 +53,7 @@ pub fn open(_: &mut Window, cx: &mut App) {
     };
     let opened = cx.open_window(options, |window, cx| {
         let panel = cx.new(|cx| MixerPanel::of_project(window, cx));
+        MixerPanel::guard_window(&panel, window, cx);
         cx.new(|cx| ui::Root::new(panel.into(), window, cx))
     });
     match opened {

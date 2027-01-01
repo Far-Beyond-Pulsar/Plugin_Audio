@@ -19,6 +19,7 @@ use ui::button::{Button, ButtonVariants as _};
 use ui::collab::{Change, ModelShare, SharedModel, share_model};
 use ui::confirm::Confirmation;
 use ui::{Disableable as _, IconName, Sizable as _};
+use ui_common::document_io::Seen;
 use ui_common::in_task::InTask as _;
 
 /// Changes to one thing that are closer together are undone together: a drag.
@@ -88,6 +89,8 @@ pub struct Document<C: Content> {
     /// that what arrives overwrites no edit. A newer read replaces this one,
     /// and closing the document drops it.
     reading: Option<Task<()>>,
+    /// What the file held when it was last read or written here.
+    seen: Seen,
 }
 
 /// The open documents, by file.
@@ -140,6 +143,7 @@ impl<C: Content> Document<C> {
             others: false,
             writing: 0,
             reading: None,
+            seen: Default::default(),
         }
     }
 
@@ -350,9 +354,27 @@ impl<C: Content> Document<C> {
     /// before. The document stays unsaved until the file has it, and when the
     /// write fails.
     pub fn save(&mut self, cx: &mut Context<Self>) {
+        // How it went is in the toolbar.
+        drop(self.start_save(false, cx));
+    }
+
+    /// [`Self::save`], for a caller that waits to hear how it went. A file
+    /// someone else wrote since it was read is left alone: only a save in the
+    /// tab replaces it.
+    pub fn save_then(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        self.start_save(true, cx)
+    }
+
+    fn start_save(
+        &mut self,
+        keep_theirs: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), String>> {
         let Some(path) = self.path.clone().filter(|_| self.can_edit()) else {
-            return;
+            let why = self.trouble();
+            return Task::ready(Err(why.unwrap_or_else(|| "nothing can be saved".to_owned())));
         };
+        let seen = self.seen.clone();
         ui_common::close_hooks::wait_for_writes_on_quit(cx);
         let content = self.content.clone();
         let text = content.to_text();
@@ -361,22 +383,36 @@ impl<C: Content> Document<C> {
         let paths = vec![path.clone()];
         let written =
             editor_task_queue::writes::write_to(paths, format!("Save {name}"), move || {
+                if keep_theirs {
+                    seen.check(&path, text.as_bytes())?;
+                }
                 engine_fs::virtual_fs::write_file_atomically(&path, text.as_bytes())
                     .map_err(|error| error.to_string())
+                    .inspect(|()| seen.note(text.as_bytes()))
                     // Also logged: while the editor quits no document hears of it.
                     .inspect_err(|error| tracing::error!("audio: {}: {error}", path.display()))
             });
         // Held until the file has it or refused it: closing the last view does
         // not lose which.
         let document = cx.entity();
+        let (answer, answered) = smol::channel::bounded(1);
         cx.spawn(async move |_, cx| {
             let written = written
                 .await
                 .unwrap_or_else(|_| Err("the save did not finish".to_owned()));
-            document.update(cx, |document, cx| document.saved(content, written, cx));
+            document.update(cx, |document, cx| {
+                document.saved(content, written.clone(), cx)
+            });
+            let _ = answer.try_send(written);
         })
         .detach();
         self.changed(cx);
+        cx.foreground_executor().spawn(async move {
+            answered
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err("the save did not finish".to_owned()))
+        })
     }
 
     /// The write of `content` ended.
@@ -405,11 +441,13 @@ impl<C: Content> Document<C> {
             return;
         };
         let name = self.name().unwrap_or_default();
+        let seen = self.seen.clone();
         self.reading = Some(cx.in_task(
             TaskDescription::new(format!("Read {name}"), "audio", TaskDuration::Short),
             move |_| {
                 // What a save is still writing is what the file holds.
                 editor_task_queue::writes::wait_for(&path);
+                seen.note_file(&path);
                 C::read(&path)
             },
             |this, read, cx| {
