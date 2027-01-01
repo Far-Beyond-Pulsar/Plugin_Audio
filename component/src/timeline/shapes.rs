@@ -78,6 +78,14 @@ fn ask<T>(asset: &str, answer: impl FnOnce(&Shape) -> T) -> T {
 fn read(asset: String) {
     let title = format!("Reading {asset}");
     let description = TaskDescription::new(title, "audio", TaskDuration::Short);
+    // A file whose read panics or is cancelled is failed, as one that does not
+    // open: not waited for, and read again once it is written.
+    let unread = asset.clone();
+    let unsent = editor_task_queue::OnDrop::new(move || {
+        if let Some(shape) = lock().files.get_mut(&unread) {
+            shape.failed = true;
+        }
+    });
     editor_task_queue::global().submit(description, move |_| {
         let set = |change: &dyn Fn(&mut Shape)| {
             let mut shapes = lock();
@@ -86,7 +94,8 @@ fn read(asset: String) {
             }
             shapes.trim(&asset);
         };
-        match engine::open(&asset) {
+        let opened = engine::open(&asset);
+        let result = match opened {
             Ok(reader) => {
                 let seconds = reader.info().seconds();
                 set(&|shape| shape.seconds = seconds);
@@ -101,7 +110,9 @@ fn read(asset: String) {
                 set(&|shape| shape.failed = true);
                 Err(error)
             }
-        }
+        };
+        unsent.disarm();
+        result
     });
 }
 

@@ -46,7 +46,7 @@ use crate::worn;
 
 /// Sounds that can play at once, heard or not. Each costs a few hundred
 /// bytes and tens of nanoseconds a block while it is not heard.
-const MOST_PLAYING: usize = 4096;
+pub(crate) const MOST_PLAYING: usize = 4096;
 /// A sound up to this long is decoded whole; a longer one while it plays.
 const WHOLE_SECONDS: f64 = 10.0;
 /// How long the game may go without a tick before every sound is held: a
@@ -619,7 +619,7 @@ impl Shared {
                 feed.after(leader, at)
             };
         }
-        batch.play_feed(feed);
+        told_if_refused(batch.play_feed(feed));
     }
 
     fn load(&self, sounds: &mut Sounds, asset: Asset, waiting: Vec<PlayCommand>) {
@@ -648,7 +648,17 @@ fn voice(batch: &mut Batch<'_>, command: PlayCommand, sound: Sound) {
             voice.after(leader, at)
         };
     }
-    batch.play(voice);
+    told_if_refused(batch.play(voice));
+}
+
+/// A sound past [`MOST_PLAYING`] ends at once, a loop too: say so, one time.
+fn told_if_refused(played: bool) {
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    if !played && !TOLD.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            "audio: over {MOST_PLAYING} sounds at once, those past it are not played at all"
+        );
+    }
 }
 
 /// What wakes the device's thread.
@@ -1184,6 +1194,12 @@ enum Playing {
     /// Sounds in places.
     #[cfg(windows)]
     Places { _cinema: Cinema },
+    /// No device: a test stands in for one, and says what the system's
+    /// default output is now called.
+    #[cfg(test)]
+    Fake {
+        default: &'static Mutex<&'static str>,
+    },
 }
 
 /// Gives a device the mix, on its thread.
@@ -1270,7 +1286,18 @@ impl Device {
             // The system knows, and places the sounds for it.
             #[cfg(windows)]
             Playing::Places { .. } => false,
+            #[cfg(test)]
+            Playing::Fake { .. } => false,
         }
+    }
+
+    /// Whether the system's default output is now another one.
+    fn is_replaced(&self) -> bool {
+        #[cfg(test)]
+        if let Playing::Fake { default } = self.playing {
+            return *lock(default) != self.name;
+        }
+        default_device().is_ok_and(|(_, name)| name != self.name)
     }
 }
 
@@ -1632,7 +1659,7 @@ fn device_thread(
         ctx.heartbeat();
         if shared.listening == Listening::Device && Instant::now() >= check {
             let gone = device.as_ref().is_some_and(|open| {
-                default_device().is_ok_and(|(_, name)| name != open.name)
+                open.is_replaced()
                     || is_placed(shared) != open.is_placed
                     || matches!(&open.playing, Playing::Channels { wanted, .. }
                         if *wanted != lock(&shared.hearing).wanted())
@@ -2028,6 +2055,93 @@ pub(crate) mod tests {
         reopen.opened(now);
         assert_eq!(reopen.failed(now + DEVICE_STEADY), Duration::ZERO);
         assert_eq!(reopen.failed(now + DEVICE_STEADY), DEVICE_CHECK);
+    }
+
+    /// The output is unplugged, cannot be opened for a while, and later the
+    /// system's default changes: each time one is opened again, sounds go on
+    /// in between, and what loops is heard on the new one.
+    #[test]
+    fn a_lost_or_switched_output_is_opened_again_and_nothing_stays_silent() {
+        static DEFAULT: Mutex<&str> = Mutex::new("speakers");
+        static OPENED: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+        static UNPLUGGED: AtomicBool = AtomicBool::new(false);
+        static STREAM: Mutex<Option<Sender<DeviceEvent>>> = Mutex::new(None);
+        fn open(shared: &Arc<Shared>, failed: &Sender<DeviceEvent>) -> Result<Device, String> {
+            if UNPLUGGED.load(Ordering::SeqCst) {
+                return Err("the system has none".to_owned());
+            }
+            let name = *lock(&DEFAULT);
+            *lock(&STREAM) = Some(failed.clone());
+            lock(&OPENED).push(name);
+            Ok(Device {
+                playing: Playing::Fake { default: &DEFAULT },
+                name: name.to_owned(),
+                is_placed: is_placed(shared),
+            })
+        }
+        let fail = || {
+            let stream = lock(&STREAM).clone().expect("an open stream");
+            let error = cpal::ErrorKind::DeviceNotAvailable.to_string();
+            stream.send(DeviceEvent::Failed(error)).unwrap();
+        };
+        let opened = || lock(&OPENED).len();
+        // What a device at `rate` would be given next.
+        let hears = |engine: &AudioEngine, rate: u32| {
+            let mut player = Player::new(&engine.shared, rate, 2);
+            let mut out = vec![0.0f32; 2 * BLOCK];
+            let mut loudest = 0.0f32;
+            for _ in 0..16 {
+                player.fill(&mut out);
+                loudest = out.iter().fold(loudest, |most, s| most.max(s.abs()));
+            }
+            loudest
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let hum = tone(dir.path(), "hum.wav", 0.5);
+        let blip = tone(dir.path(), "blip.wav", 0.2);
+        let engine = AudioEngine::start_with(Listening::Device, false, open);
+        until("it opens", || opened() == 1);
+        engine.preload(&blip.as_str().into());
+        let looping = play(&engine, &hum, true);
+        until("both load", || {
+            is_loaded(&engine, &hum) && is_loaded(&engine, &blip)
+        });
+
+        fail();
+        until("it is opened again", || opened() == 2);
+        assert!(hears(&engine, 48_000) > 0.1);
+
+        UNPLUGGED.store(true, Ordering::SeqCst);
+        fail();
+        let one_shot = play(&engine, &blip, false);
+        until("with no output a sound still ends", || {
+            one_shot.is_finished()
+        });
+        assert!(!looping.is_finished());
+        assert_eq!(opened(), 2);
+
+        UNPLUGGED.store(false, Ordering::SeqCst);
+        until("the one plugged in is opened", || opened() == 3);
+        assert!(hears(&engine, 44_100) > 0.1);
+
+        *lock(&DEFAULT) = "headphones";
+        until("the new default is opened", || opened() == 4);
+        assert_eq!(lock(&OPENED).last(), Some(&"headphones"));
+        assert!(hears(&engine, 96_000) > 0.1);
+        assert!(!looping.is_finished());
+    }
+
+    /// A lost device ends the stream; a gap in the sound does not.
+    #[test]
+    fn only_errors_that_end_a_stream_reopen_it() {
+        use cpal::ErrorKind::*;
+        for kind in [DeviceNotAvailable, StreamInvalidated, BackendError] {
+            assert!(crate::microphones::is_over(&kind.into()), "{kind:?}");
+        }
+        for kind in [Xrun, RealtimeDenied] {
+            assert!(!crate::microphones::is_over(&kind.into()), "{kind:?}");
+        }
     }
 
     #[test]
