@@ -214,6 +214,11 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         id: audio_editor::PROVIDER,
         create: || std::sync::Arc::new(audio_editor::SoundProvider),
     });
+    // Packaging cooks its graphs and music as Nebula jobs.
+    #[cfg(feature = "editor")]
+    for builder in audio_editor::builders(p.origin()) {
+        p.add(builder);
+    }
 
     // Phones and Macs ask the players of a game with voice chat.
     #[cfg(feature = "editor")]

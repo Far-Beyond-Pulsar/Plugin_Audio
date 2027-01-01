@@ -2,6 +2,13 @@
 //! where the package puts them.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use audio_component::graph::SoundGraph;
+use audio_component::music::Music;
+use pulsar_nebula::proto::LaneKind;
+use pulsar_nebula::{Builder, JobContext, Resources};
+use serde::{Deserialize, Serialize};
 
 use plugin_editor_api::CookContext;
 use plugin_editor_api::file_types::{CookOutput, CookedFile};
@@ -11,9 +18,12 @@ use crate::document::Content;
 /// What is made of recordings that are files of the project.
 pub trait MadeOfFiles: Content {
     fn files(&self) -> BTreeSet<&str>;
-
     /// Point every file at where `to` puts it.
     fn move_files(&mut self, to: fn(&str) -> String);
+    /// The content of a file's text.
+    fn parse_text(text: &str) -> Result<Self, String>;
+    /// The builder that cooks it.
+    fn builder() -> &'static Builder;
 }
 
 /// Where the package holds the project file `relative`: under `assets/`, the
@@ -23,25 +33,74 @@ fn shipped(relative: &str) -> String {
     format!("assets/{}", relative.trim_start_matches("assets/"))
 }
 
-/// The recordings go with it.
-pub fn cook<C: MadeOfFiles>(context: &CookContext<'_>) -> Result<CookOutput, String> {
-    let path = context.source_path;
-    let mut content = C::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+/// A file's text and where the package holds it.
+#[derive(Serialize, Deserialize)]
+struct Input {
+    content_path: PathBuf,
+    text: String,
+}
+
+/// The builder `id` that cooks a `C`.
+pub const fn builder<C: MadeOfFiles>(origin: &'static str, id: &'static str) -> Builder {
+    Builder {
+        origin,
+        id,
+        version: 1,
+        lane: LaneKind::Cpu,
+        build: build::<C>,
+    }
+}
+
+/// The builders of this crate, as the plugin's root registers them.
+pub fn builders(origin: &'static str) -> [Builder; 2] {
+    [
+        builder::<SoundGraph>(origin, SOUND_GRAPH_BUILDER),
+        builder::<Music>(origin, MUSIC_BUILDER),
+    ]
+}
+
+pub const SOUND_GRAPH_BUILDER: &str = "audio.cook_sound_graph";
+pub const MUSIC_BUILDER: &str = "audio.cook_music";
+
+fn build<C: MadeOfFiles>(
+    _: &JobContext<'_>,
+    _: &Resources,
+    input: &[u8],
+) -> Result<Vec<u8>, String> {
+    let input: Input = pulsar_nebula::decode(input)?;
+    pulsar_nebula::encode(&transform::<C>(input)?)
+}
+
+/// The file, naming its recordings where the package puts them, and what they
+/// are.
+fn transform<C: MadeOfFiles>(input: Input) -> Result<CookOutput, String> {
+    let mut content = C::parse_text(&input.text)?;
     let files = content.files().into_iter().map(str::to_owned).collect();
     content.move_files(shipped);
     let file = CookedFile {
-        path: context.content_path.to_path_buf(),
+        path: input.content_path,
         bytes: content.to_text().into_bytes(),
     };
     Ok(CookOutput::new(vec![file], files))
+}
+
+/// The recordings go with it. A Nebula job, here or on the cluster.
+pub fn cook<C: MadeOfFiles>(context: &CookContext<'_>) -> Result<CookOutput, String> {
+    let path = context.source_path;
+    let failed = |error: String| format!("{}: {error}", path.display());
+    let text = engine_fs::virtual_fs::read_to_string(path).map_err(|e| failed(e.to_string()))?;
+    let input = Input {
+        content_path: context.content_path.to_path_buf(),
+        text,
+    };
+    let title = format!("Cook {}", context.content_path.display());
+    pulsar_nebula::call(C::builder(), title, &input).map_err(failed)
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
-    use audio_component::graph::SoundGraph;
-    use audio_component::music::Music;
     use serde_json::json;
 
     use super::*;

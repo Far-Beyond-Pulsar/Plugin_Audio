@@ -58,6 +58,18 @@ impl MadeOfFiles for SoundGraph {
     fn move_files(&mut self, to: fn(&str) -> String) {
         self.move_files(to);
     }
+
+    fn parse_text(text: &str) -> Result<Self, String> {
+        Self::parse(text)
+    }
+
+    fn builder() -> &'static pulsar_nebula::Builder {
+        static BUILDER: pulsar_nebula::Builder = crate::cook::builder::<SoundGraph>(
+            env!("CARGO_PKG_NAME"),
+            crate::cook::SOUND_GRAPH_BUILDER,
+        );
+        &BUILDER
+    }
 }
 
 impl Parametric for SoundGraph {

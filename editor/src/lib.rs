@@ -21,4 +21,5 @@ mod preview;
 mod provider;
 mod tab;
 
+pub use cook::builders;
 pub use provider::{PROVIDER, SoundProvider};
