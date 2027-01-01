@@ -1337,6 +1337,77 @@ mod tests {
         }
     }
 
+    /// The engine's own CPU time with many looping sources in reach, and how
+    /// many of them are heard. A measurement, not a check; run it in release:
+    /// `cargo test --release ... many_sources_measured -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, which prints a table"]
+    fn many_sources_measured() {
+        const TICKS: usize = 240;
+        let dir = tempfile::tempdir().unwrap();
+        let asset = tone(dir.path(), "hum.wav", 0.5);
+        println!(
+            "| sources | playing | heard | virtual | refused | update ms (mean, p99) | mix ms per tick (mean, p99) |"
+        );
+        println!("|---|---|---|---|---|---|---|");
+        for count in [100usize, 1000, 5000] {
+            let mut game = Game::new();
+            for n in 0..count {
+                // Rings around the listener, all of them in reach.
+                let angle = n as f64 * 2.4;
+                let radius = 2.0 + (n % 50) as f64;
+                let place = Place::Point {
+                    position: [angle.cos() * radius, 0.0, angle.sin() * radius],
+                    min_distance: 2.0,
+                    max_distance: 100.0,
+                    ignores_walls: false,
+                };
+                game.play(&asset, 1.0, true, place);
+            }
+            let most = game.session.config.max_voices;
+            game.session.engine.set_most_heard(most);
+            let expected = count.min(crate::engine::MOST_PLAYING);
+            until("they all play", || {
+                game.tick();
+                game.session.engine.stats().playing == expected
+            });
+            // One frame of a 60 Hz game.
+            let mut frame = vec![[0.0f32; 2]; quasar_audio::RATE as usize / 60];
+            let (mut update, mut mix) = (Vec::new(), Vec::new());
+            for _ in 0..TICKS {
+                let requests = take_requests(&mut game.world);
+                let began = std::time::Instant::now();
+                game.session.tick(
+                    &mut game.world,
+                    requests,
+                    Moved::default(),
+                    Vec::new(),
+                    Some(&game.listener),
+                    None,
+                );
+                update.push(began.elapsed().as_secs_f64() * 1e3);
+                let began = std::time::Instant::now();
+                game.session.engine.render(&mut frame);
+                mix.push(began.elapsed().as_secs_f64() * 1e3);
+            }
+            let spread = |times: &mut Vec<f64>| {
+                times.sort_by(f64::total_cmp);
+                let mean = times.iter().sum::<f64>() / times.len() as f64;
+                format!("{mean:.3}, {:.3}", times[times.len() * 99 / 100])
+            };
+            let stats = game.session.engine.stats();
+            println!(
+                "| {count} | {} | {} | {} | {} | {} | {} |",
+                stats.playing,
+                stats.mixed,
+                stats.playing - stats.mixed,
+                count - stats.playing,
+                spread(&mut update),
+                spread(&mut mix),
+            );
+        }
+    }
+
     /// Of a sound that is one recording.
     fn control(playing: &Playing) -> &quasar_audio::VoiceControl {
         &playing.cue.parts()[0].control
