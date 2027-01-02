@@ -17,6 +17,8 @@
 //! [`AudioEngine`] silences everything and joins them, except the feeders,
 //! which a read that hangs would hold.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -1817,9 +1819,8 @@ pub(crate) mod tests {
 
         let broken = dir.path().join("broken.mp3");
         std::fs::write(&broken, include_bytes!("fixtures/broken.mp3")).unwrap();
-        let _ = open(broken.to_str().unwrap()).and_then(|reader| {
-            unpanicked(|| reader.read_all()).map(drop)
-        });
+        let _ = open(broken.to_str().unwrap())
+            .and_then(|reader| unpanicked(|| reader.read_all()).map(drop));
     }
 
     /// A 16-bit mono WAV file of a steady tone.

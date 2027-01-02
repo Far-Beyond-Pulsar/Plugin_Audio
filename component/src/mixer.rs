@@ -607,7 +607,7 @@ mod tests {
             .map(|n| format!(r#"{{"name":"b{n}","into":"b{}"}}"#, n.max(1) - 1))
             .collect();
         let text = format!(r#"{{"version":{VERSION},"buses":[{}]}}"#, buses.join(","));
-        let why = MixerFile::parse(&text).err().expect("refused");
+        let why = MixerFile::parse(&text).expect_err("refused");
         assert!(why.contains("more than"), "{why}");
     }
 

@@ -1827,7 +1827,7 @@ mod tests {
         until("they are heard", || {
             game.tick();
             let playing = &game.session.playing;
-            playing.len() == 3 && playing.iter().all(|p| is_mixed(p))
+            playing.len() == 3 && playing.iter().all(is_mixed)
         });
         let heard = peaks(&mut game);
         let each = heard[0] / level(0);
@@ -1891,7 +1891,7 @@ mod tests {
         game.source(entity, source);
         until("it is heard", || {
             game.tick();
-            game.session.playing.iter().any(|p| is_mixed(p))
+            game.session.playing.iter().any(is_mixed)
         });
         let whole = level(&mut game);
         let before = control(&game.session.playing[0]).seconds();
