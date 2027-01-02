@@ -1032,18 +1032,21 @@ impl Drop for AudioEngine {
 // ── Files ───────────────────────────────────────────────────────────────────
 
 /// The file an authored reference names, or where the project would have it
-/// when there is none.
-fn resolve(asset: &str) -> PathBuf {
-    mixer::find(asset).unwrap_or_else(|| {
+/// when there is none. An error says why it is not opened at all.
+fn resolve(asset: &str) -> Result<PathBuf, String> {
+    if let Some(why) = mixer::refused(asset) {
+        return Err(why);
+    }
+    Ok(mixer::find(asset).unwrap_or_else(|| {
         let project = engine_state::get_project_path().unwrap_or_default();
         Path::new(&project).join(asset)
-    })
+    }))
 }
 
 /// Open the sound file `asset` names, through the virtual file system
 /// (packaged games too).
 pub fn open(asset: &str) -> Result<SoundReader, String> {
-    let path = resolve(asset);
+    let path = resolve(asset)?;
     let named = |error: String| format!("'{}': {error}", path.display());
     let file = engine_fs::virtual_fs::open_read(&path).map_err(|e| named(e.to_string()))?;
     let extension = path.extension().and_then(|extension| extension.to_str());
@@ -1136,13 +1139,13 @@ fn load(asset: &Asset, listening: Listening, offline: bool) -> Result<Loaded, St
     let reader = match asset {
         Asset::File(file) if graph::is_graph(file) => {
             let named = |error: String| format!("'{file}': {error}");
-            let read = SoundGraph::read(&resolve(file)).map_err(named)?;
+            let read = SoundGraph::read(&resolve(file)?).map_err(named)?;
             cue::warn(file, &read);
             return Ok(Loaded::Graph(Arc::new(Graph::new(&read))));
         }
         Asset::File(file) if music::is_music(file) => {
             let named = |error: String| format!("'{file}': {error}");
-            let read = Music::read(&resolve(file)).map_err(named)?;
+            let read = Music::read(&resolve(file)?).map_err(named)?;
             score::warn(file, &read);
             return Ok(Loaded::Music(Arc::new(Score::new(&read))));
         }
@@ -1817,9 +1820,8 @@ pub(crate) mod tests {
 
         let broken = dir.path().join("broken.mp3");
         std::fs::write(&broken, include_bytes!("fixtures/broken.mp3")).unwrap();
-        let _ = open(broken.to_str().unwrap()).and_then(|reader| {
-            unpanicked(|| reader.read_all()).map(drop)
-        });
+        let _ = open(broken.to_str().unwrap())
+            .and_then(|reader| unpanicked(|| reader.read_all()).map(drop));
     }
 
     /// A 16-bit mono WAV file of a steady tone.
