@@ -1,5 +1,22 @@
 # Audio (`pulsar.audio`)
 
+Put sound in your level: sounds that come from a place, ambient beds, sound effects, music that follows the game, impacts, footsteps and voice chat, mixed through your project's own buses.
+
+## Getting started
+
+1. Open your project in the Pulsar editor.
+2. Select an object and use **Add Component** to add an `AudioSourceComponent`.
+3. Choose a WAV, Ogg Vorbis, MP3 or FLAC file for it.
+4. Play the level. The editor is silent until the level plays.
+
+## What you need
+
+- [Pulsar-Native](https://github.com/Far-Beyond-Pulsar/Pulsar-Native). The plugin comes with its source (`plugins/vendor/audio`), so there is nothing else to download. It is on by default. To turn it off for a project, add `"pulsar.audio" = false` under `[plugins]` in the project's `Pulsar.toml`.
+- A sound output device to hear anything.
+- Optional: the physics plugin for impact sounds and footsteps, and the viewport icons plugin for the speaker icons.
+
+## Components
+
 | Component | What | Editor icon |
 |---|---|---|
 | `AudioSourceComponent` | a sound at its object: distance falloff and stereo pan from the view | blue speaker |
@@ -414,7 +431,11 @@ Whose noises an NPC minds is up to the NPC plugin: those of its own team it does
 In Quasar, `cargo run --release -p quasar-space --example cost` through 400 rooms: a noise that carries 15 m takes 0.8
 ms off the frame, and 0.02 ms for each who listens; one that carries 48 m 21 ms and 0.08 ms.
 
-## How it plays
+## For developers
+
+Pulsar-Native vendors this repository as a git submodule at `plugins/vendor/audio`. It builds only inside a Pulsar-Native checkout.
+
+### How it plays
 
 The mixing and the ways of sound are [Quasar](https://github.com/Far-Beyond-Pulsar/Quasar)'s, the audio engine this
 plugin is Pulsar's side of; its crates are under `crates/` there. What is the level's, the project's and the device's is

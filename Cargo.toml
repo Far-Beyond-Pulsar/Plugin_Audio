@@ -2,6 +2,9 @@
 name = "audio_plugin"
 version = "0.1.0"
 edition = "2024"
+authors = ["Far Beyond Pulsar"]
+license = "MPL-2.0"
+repository = "https://github.com/Far-Beyond-Pulsar/Plugin_Audio"
 publish = false
 description = "Audio (`pulsar.audio`): the plugin's root crate, the one place it registers everything it contributes"
 
