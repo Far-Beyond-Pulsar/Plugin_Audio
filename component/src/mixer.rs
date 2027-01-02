@@ -472,10 +472,11 @@ pub fn preview(path: &Path, mixer: Option<Arc<MixerFile>>) {
 }
 
 /// The file an authored `reference` names: relative to the project or to its
-/// `assets` folder, as the packager resolves it. `None` when there is none.
+/// `assets` folder, as the packager resolves it. `None` when there is none,
+/// and for a path that is [`refused`].
 pub fn find(reference: &str) -> Option<PathBuf> {
     let reference = Path::new(reference.trim());
-    if reference.as_os_str().is_empty() {
+    if reference.as_os_str().is_empty() || refused(&reference.to_string_lossy()).is_some() {
         return None;
     }
     let root = engine_state::get_project_path().map(PathBuf::from);
@@ -488,6 +489,17 @@ pub fn find(reference: &str) -> Option<PathBuf> {
     places
         .into_iter()
         .find(|path| engine_fs::virtual_fs::is_file(path))
+}
+
+/// Why the file `reference` names is not looked for: it is on a share or a
+/// device that the project is not on, and opening it would contact another
+/// computer.
+pub fn refused(reference: &str) -> Option<String> {
+    let project = engine_state::get_project_path().map(PathBuf::from);
+    let named = Path::new(reference.trim());
+    engine_fs::project_path::on_other_share(project.as_deref(), named).then(|| {
+        format!("'{reference}' is not on the project's drive or share: import it into the project")
+    })
 }
 
 /// A mixer read before a session starts, off the thread that starts it: the
@@ -518,7 +530,12 @@ pub fn load(reference: &str) -> Arc<MixerFile> {
         return Arc::new(of_a_project_without_one());
     }
     let Some(path) = find(reference) else {
-        tracing::warn!("audio: there is no mixer '{reference}'; the default one is used");
+        match refused(reference) {
+            Some(why) => tracing::warn!("audio: {why}; the default mixer is used"),
+            None => {
+                tracing::warn!("audio: there is no mixer '{reference}'; the default one is used")
+            }
+        }
         return Arc::default();
     };
     let edited = EDITED.lock().unwrap_or_else(PoisonError::into_inner);

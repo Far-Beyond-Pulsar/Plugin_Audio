@@ -57,6 +57,16 @@ fn a_sound_is_found_as_written_and_then_under_assets() {
     assert_eq!(frames("assets/audio/rain.wav"), Ok(Some(480)));
     assert_eq!(frames("audio/bell.wav"), Ok(Some(960)), "as written first");
     assert!(frames("audio/gone.wav").is_err());
+    // A name on another computer is refused without being looked for.
+    #[cfg(windows)]
+    for elsewhere in [
+        r"\\example.invalid\share\rain.wav",
+        "//example.invalid/share/rain.sound",
+    ] {
+        assert!(audio_component::mixer::find(elsewhere).is_none());
+        let why = frames(elsewhere).expect_err(elsewhere);
+        assert!(why.contains("not on the project's drive or share"), "{why}");
+    }
 
     let engine = AudioEngine::start(Listening::Nobody);
     let give_up = Instant::now() + Duration::from_secs(20);
