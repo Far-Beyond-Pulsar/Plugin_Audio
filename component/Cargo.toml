@@ -5,6 +5,10 @@ edition = "2024"
 publish = false
 description = "Audio (pulsar.audio): the sound source components, their script methods, the audio system and the audio service thread"
 
+[package.metadata.cargo-shear]
+# Named only by what the macros expand to.
+ignored = ["gpui", "ui_common"]
+
 # The plugin's root crate (`audio_plugin`) submits what this crate defines.
 [lib]
 name = "audio_component"
