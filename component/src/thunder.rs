@@ -10,6 +10,8 @@
 //! treble the air took. So each piece is made for how far it is away, and a
 //! close bolt cracks where a far one rumbles.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::fmt;
 
 use glam::{DVec3, IVec3, Vec3};

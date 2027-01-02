@@ -2,7 +2,6 @@
 //! asset under `assets/`, and a script still names it as it was written.
 #![cfg(feature = "playback")]
 
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use audio_component::cue::Loading;
